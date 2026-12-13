@@ -133,16 +133,16 @@ pub async fn run(opts: Options) -> Result<()> {
         match tokio::net::TcpListener::bind(portal_addr).await {
             Ok(listener) => {
                 if let Err(e) = axum::serve(listener, portal_app.into_make_service_with_connect_info::<SocketAddr>()).await {
-                    eprintln!("portal listener stopped: {e}");
+                    err!("portal listener stopped: {e}");
                 }
             }
-            Err(e) => eprintln!("portal listener could not bind {portal_addr}: {e}"),
+            Err(e) => err!("portal listener could not bind {portal_addr}: {e}"),
         }
     });
 
     let service = api.into_make_service_with_connect_info::<SocketAddr>();
     if let Some(addr) = opts.http {
-        eprintln!("lignite: console on http://{addr} (development listener, no TLS)");
+        err!("lignite: console on http://{addr} (development listener, no TLS)");
         let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
         axum::serve(listener, service).await?;
     } else {
@@ -150,7 +150,7 @@ pub async fn run(opts: Options) -> Result<()> {
         let addr = opts.listen.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], port)));
         ensure_certificate(&app.sys)?;
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(app.sys.path(TLS_CERT), app.sys.path(TLS_KEY)).await.context("loading TLS certificate")?;
-        eprintln!("lignite: console on https://{addr}");
+        err!("lignite: console on https://{addr}");
         axum_server::bind_rustls(addr, tls).serve(service).await?;
     }
     Ok(())
@@ -164,23 +164,23 @@ async fn startup(app: &Arc<App>) -> Result<()> {
             apply::apply(sys, &Config::demo(), None).context("writing the demo configuration")?;
         }
         if !task.demo && !auth::password_is_set(sys) {
-            eprintln!("lignite: no console password is set; run `lignite passwd` to be able to sign in");
+            err!("lignite: no console password is set; run `lignite passwd` to be able to sign in");
         }
         if !sys.exists(apply::CONFIG_PATH) {
-            eprintln!("lignite: no configuration yet; run `lignite init`");
+            err!("lignite: no configuration yet; run `lignite init`");
             return Ok(());
         }
         // A confirm window may have run out while the daemon was down.
         if let Ok(Some(out)) = apply::rollback_if_expired(sys) {
-            eprintln!("lignite: rolled back to generation {} at startup", out.generation);
+            err!("lignite: rolled back to generation {} at startup", out.generation);
         } else if apply::load_state(sys).applied {
             // After a reboot only the boot ruleset is loaded; bring up the rest.
             match apply::reactivate(sys) {
-                Ok(log) => log.iter().for_each(|l| eprintln!("lignite: {l}")),
-                Err(e) => eprintln!("lignite: could not re-activate the configuration: {e:#}"),
+                Ok(log) => log.iter().for_each(|l| err!("lignite: {l}")),
+                Err(e) => err!("lignite: could not re-activate the configuration: {e:#}"),
             }
         } else {
-            eprintln!("lignite: configuration is staged but not applied; review it in the console or run `lignite apply`");
+            err!("lignite: configuration is staged but not applied; review it in the console or run `lignite apply`");
         }
         Ok(())
     })
@@ -197,7 +197,7 @@ fn ensure_certificate(sys: &Sys) -> Result<()> {
     sys.mkdir("/etc/lignite/tls", 0o700)?;
     sys.write(TLS_CERT, &key.cert.pem(), 0o644)?;
     sys.write(TLS_KEY, &key.signing_key.serialize_pem(), 0o600)?;
-    eprintln!("lignite: generated a self-signed certificate at {TLS_CERT}");
+    err!("lignite: generated a self-signed certificate at {TLS_CERT}");
     Ok(())
 }
 
@@ -231,9 +231,9 @@ fn spawn_jobs(app: &Arc<App>) {
             tick.tick().await;
             let a = a.clone();
             let _ = tokio::task::spawn_blocking(move || match apply::rollback_if_expired(&a.sys) {
-                Ok(Some(out)) => eprintln!("lignite: change not confirmed; now on generation {}", out.generation),
+                Ok(Some(out)) => err!("lignite: change not confirmed; now on generation {}", out.generation),
                 Ok(None) => {}
-                Err(e) => eprintln!("lignite: automatic rollback failed: {e:#}"),
+                Err(e) => err!("lignite: automatic rollback failed: {e:#}"),
             })
             .await;
         }
@@ -266,7 +266,7 @@ fn housekeeping(app: &App) {
             // suricata-update reloads the running engine's rules itself.
             let out = app.sys.run("suricata-update", &["--no-test"]);
             if !out.ok {
-                eprintln!("lignite: suricata-update failed: {}", out.reason());
+                err!("lignite: suricata-update failed: {}", out.reason());
             }
         }
     }

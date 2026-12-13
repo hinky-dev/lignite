@@ -55,7 +55,7 @@ pub fn grant(app: &App, cfg: &Config, ip: Ipv4Addr) {
     let timed = format!("{{ {ip} timeout {secs}s }}");
     let out = app.sys.run("nft", &["add", "element", "inet", "lignite", "portal_auth", &timed]);
     if !out.ok {
-        eprintln!("portal: could not admit {ip}: {}", out.reason());
+        err!("portal: could not admit {ip}: {}", out.reason());
     }
 }
 

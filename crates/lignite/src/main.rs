@@ -1,6 +1,25 @@
 //! `lignite`: one binary that is both the management daemon and the
 //! command-line tool for the same configuration.
 
+/// `println!` that does not treat a vanished reader as fatal. The standard
+/// macro panics when stdout is a closed pipe (`lignite status | head -1`); a
+/// router tool must neither print a panic for that nor, worse, die half-way
+/// through an apply because its progress output had nowhere to go.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+/// `eprintln!` with the same tolerance for a closed stderr.
+macro_rules! err {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod apply;
 mod auth;
 mod daemon;
@@ -115,7 +134,7 @@ enum SmbUser {
 fn main() {
     let cli = Cli::parse();
     if let Err(e) = run(cli) {
-        eprintln!("lignite: {e:#}");
+        err!("lignite: {e:#}");
         std::process::exit(1);
     }
 }
@@ -123,7 +142,7 @@ fn main() {
 fn print_issues(issues: &[Issue]) {
     for i in issues {
         let tag = if i.severity == Severity::Error { "error" } else { "warning" };
-        eprintln!("  {tag}: {}: {}", i.path, i.message);
+        err!("  {tag}: {}: {}", i.path, i.message);
     }
 }
 
@@ -182,7 +201,7 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("the starter configuration is not valid for these settings");
             }
             let generation = apply::stage(&sys, &cfg)?;
-            println!("Wrote {} (generation {generation}). Nothing is active yet: run `lignite apply`.", apply::CONFIG_PATH);
+            out!("Wrote {} (generation {generation}). Nothing is active yet: run `lignite apply`.", apply::CONFIG_PATH);
             Ok(())
         }
         Command::Check { file } => {
@@ -192,7 +211,7 @@ fn run(cli: Cli) -> Result<()> {
             if has_errors(&issues) {
                 bail!("configuration has errors");
             }
-            println!("Configuration is valid ({} warning(s)).", issues.len());
+            out!("Configuration is valid ({} warning(s)).", issues.len());
             Ok(())
         }
         Command::Render { file, out } => {
@@ -209,11 +228,11 @@ fn run(cli: Cli) -> Result<()> {
                     for f in &files {
                         target.write(&f.path, &f.content, f.mode)?;
                     }
-                    println!("Wrote {} files under {}.", files.len(), dir.display());
+                    out!("Wrote {} files under {}.", files.len(), dir.display());
                 }
                 None => {
                     for f in &files {
-                        println!("##### {}\n{}", f.path, f.content);
+                        out!("##### {}\n{}", f.path, f.content);
                     }
                 }
             }
@@ -232,7 +251,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             };
             print_issues(&out.issues);
-            println!("Generation {} is active{}.", out.generation, if out.ok { "" } else { " (with problems, see above)" });
+            out!("Generation {} is active{}.", out.generation, if out.ok { "" } else { " (with problems, see above)" });
             if out.confirm_seconds == 0 {
                 return Ok(());
             }
@@ -241,36 +260,36 @@ fn run(cli: Cli) -> Result<()> {
         Command::Confirm => {
             require_root(&sys)?;
             apply::confirm(&sys)?;
-            println!("Configuration kept.");
+            out!("Configuration kept.");
             Ok(())
         }
         Command::Rollback => {
             require_root(&sys)?;
             let out = apply::rollback(&sys)?;
-            println!("Now on generation {}.", out.generation);
+            out!("Now on generation {}.", out.generation);
             Ok(())
         }
         Command::Status => {
             let state = apply::load_state(&sys);
             match state.generation {
-                None => println!("No configuration yet. Run `lignite init`."),
-                Some(g) => println!("Generation {g}, {}.", if state.applied { "applied" } else { "staged (not applied)" }),
+                None => out!("No configuration yet. Run `lignite init`."),
+                Some(g) => out!("Generation {g}, {}.", if state.applied { "applied" } else { "staged (not applied)" }),
             }
             if let Some(p) = state.pending {
                 let back = if p.previous_generation == apply::PRE_LIGNITE { "the pre-Lignite network setup".to_string() } else { format!("generation {}", p.previous_generation) };
-                println!("Waiting for confirmation: {} s left, then {back} returns.", p.deadline.saturating_sub(sys::now()));
+                out!("Waiting for confirmation: {} s left, then {back} returns.", p.deadline.saturating_sub(sys::now()));
             }
             if let Ok(cfg) = apply::load_config(&sys) {
                 print_issues(&validate(&cfg));
                 for z in cfg.zones() {
-                    println!("  {:<10} {:<16} {}", z.name, z.ifname, z.cidr.map(|c| format!("{}/{}", c.addr, c.prefix)).unwrap_or_else(|| "dhcp".into()));
+                    out!("  {:<10} {:<16} {}", z.name, z.ifname, z.cidr.map(|c| format!("{}/{}", c.addr, c.prefix)).unwrap_or_else(|| "dhcp".into()));
                 }
             }
             Ok(())
         }
         Command::Interfaces => {
             for nic in telemetry::physical_interfaces(&sys) {
-                println!(
+                out!(
                     "{:<16} {:<10} {:<18} {:<10} {}",
                     nic.name,
                     nic.driver.as_deref().unwrap_or("-"),
@@ -295,7 +314,7 @@ fn run(cli: Cli) -> Result<()> {
                 first
             };
             auth::set_password(&sys, &password)?;
-            println!("Console password set.");
+            out!("Console password set.");
             Ok(())
         }
         Command::Blocklists => {
@@ -304,11 +323,11 @@ fn run(cli: Cli) -> Result<()> {
             let meta = dnsblock::refresh(&sys, &cfg);
             for l in &meta.lists {
                 match &l.error {
-                    Some(e) => println!("  failed  {}  ({e})", l.url),
-                    None => println!("  {:>7} {}", l.entries, l.url),
+                    Some(e) => out!("  failed  {}  ({e})", l.url),
+                    None => out!("  {:>7} {}", l.entries, l.url),
                 }
             }
-            println!("{} domains blocked.", meta.entries);
+            out!("{} domains blocked.", meta.entries);
             Ok(())
         }
         Command::SmbUser { action } => {
@@ -336,7 +355,7 @@ fn run(cli: Cli) -> Result<()> {
                     if !out.ok {
                         bail!("{}", out.reason());
                     }
-                    println!("Removed file-sharing access for {name}.");
+                    out!("Removed file-sharing access for {name}.");
                 }
             }
             Ok(())
@@ -349,11 +368,11 @@ fn run(cli: Cli) -> Result<()> {
 /// network), the previous configuration is restored.
 fn wait_for_confirmation(sys: &Sys, seconds: u64) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        println!("Not confirmed yet: run `lignite confirm` within {seconds} s or the previous configuration returns.");
+        out!("Not confirmed yet: run `lignite confirm` within {seconds} s or the previous configuration returns.");
         return Ok(());
     }
-    print!("Press Enter within {seconds} s to keep this configuration (anything else rolls back): ");
-    std::io::stdout().flush()?;
+    let _ = write!(std::io::stdout(), "Press Enter within {seconds} s to keep this configuration (anything else rolls back): ");
+    let _ = std::io::stdout().flush();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
@@ -363,18 +382,18 @@ fn wait_for_confirmation(sys: &Sys, seconds: u64) -> Result<()> {
     match rx.recv_timeout(Duration::from_secs(seconds)) {
         Ok(true) => {
             apply::confirm(sys)?;
-            println!("Configuration kept.");
+            out!("Configuration kept.");
         }
         _ => {
-            println!("\nRolling back…");
+            out!("\nRolling back…");
             // The daemon's watchdog may get there first; either way the result is the same.
             let state = apply::load_state(sys);
             if state.pending.is_some() {
                 let out = apply::rollback(sys)?;
-                out.log.iter().for_each(|l| println!("  {l}"));
-                println!("Rolled back.");
+                out.log.iter().for_each(|l| out!("  {l}"));
+                out!("Rolled back.");
             } else {
-                println!("Already rolled back.");
+                out!("Already rolled back.");
             }
         }
     }

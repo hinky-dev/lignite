@@ -288,7 +288,7 @@ struct Run<'a> {
 impl Run<'_> {
     fn note(&mut self, text: impl Into<String>) {
         let text = text.into();
-        eprintln!("apply: {text}");
+        err!("apply: {text}");
         self.log.push(text);
     }
 
