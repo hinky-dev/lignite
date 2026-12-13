@@ -1,0 +1,382 @@
+//! `lignite`: one binary that is both the management daemon and the
+//! command-line tool for the same configuration.
+
+mod apply;
+mod auth;
+mod daemon;
+mod dnsblock;
+mod portal;
+mod sys;
+mod telemetry;
+mod vpn;
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use lignite_core::config::Config;
+use lignite_core::render::{self, Runtime};
+use lignite_core::{has_errors, validate, Issue, Severity};
+use std::io::{BufRead, IsTerminal, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+use sys::Sys;
+
+#[derive(Parser)]
+#[command(name = "lignite", version, about = "Lignite router management")]
+struct Cli {
+    /// Operate on this directory instead of the real filesystem.
+    #[arg(long, global = true, value_name = "DIR")]
+    root: Option<PathBuf>,
+    /// Write files but run no system command.
+    #[arg(long, global = true)]
+    dry_run: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the management daemon (API, web console, captive portal).
+    Daemon {
+        /// Demo mode: sample configuration, invented telemetry, no login, no system changes.
+        #[arg(long)]
+        demo: bool,
+        /// HTTPS listen address (default: 0.0.0.0 and the configured console port).
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<SocketAddr>,
+        /// Serve plain HTTP on this address instead of HTTPS. Development only.
+        #[arg(long, value_name = "ADDR")]
+        http: Option<SocketAddr>,
+    },
+    /// Write a first configuration. Nothing is activated until `lignite apply`.
+    Init {
+        /// Interface facing the internet.
+        #[arg(long)]
+        wan: String,
+        /// Interface facing the local network.
+        #[arg(long)]
+        lan: String,
+        /// The router's address on the local network.
+        #[arg(long, default_value = "192.168.10.1/24")]
+        lan_address: String,
+        /// Replace an existing configuration.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check a configuration file (default: the current configuration).
+    Check { file: Option<PathBuf> },
+    /// Print the files a configuration would generate, or write them under a directory.
+    Render {
+        file: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+    },
+    /// Activate the current configuration (or FILE), then wait for confirmation.
+    Apply {
+        file: Option<PathBuf>,
+        /// Seconds to wait for Enter before rolling back.
+        #[arg(long, default_value_t = apply::DEFAULT_CONFIRM_SECS)]
+        confirm: u64,
+        /// Do not wait: keep the new configuration unconditionally.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Keep a configuration that is waiting for confirmation.
+    Confirm,
+    /// Return to the previous configuration.
+    Rollback,
+    /// Show what is applied and what is pending.
+    Status,
+    /// List physical network interfaces.
+    Interfaces,
+    /// Set the console administrator password.
+    Passwd {
+        /// Read the password from standard input instead of prompting.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Download the DNS blocklists now.
+    Blocklists,
+    /// Manage file-sharing accounts.
+    SmbUser {
+        #[command(subcommand)]
+        action: SmbUser,
+    },
+}
+
+#[derive(Subcommand)]
+enum SmbUser {
+    /// Create the account if needed and set its password.
+    Add { name: String },
+    /// Remove the account's file-sharing access.
+    Remove { name: String },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run(cli) {
+        eprintln!("lignite: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn print_issues(issues: &[Issue]) {
+    for i in issues {
+        let tag = if i.severity == Severity::Error { "error" } else { "warning" };
+        eprintln!("  {tag}: {}: {}", i.path, i.message);
+    }
+}
+
+fn read_config(sys: &Sys, file: &Option<PathBuf>) -> Result<Config> {
+    match file {
+        Some(path) => serde_json::from_str(&std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?).with_context(|| format!("parsing {}", path.display())),
+        None => apply::load_config(sys),
+    }
+}
+
+fn require_root(sys: &Sys) -> Result<()> {
+    // Only the real system needs privileges; a scratch root does not.
+    if sys.exec && sys.root == *"/" && !std::fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0) {
+        bail!("this command must run as root");
+    }
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let demo = matches!(cli.command, Command::Daemon { demo: true, .. });
+    let root = match (&cli.root, demo) {
+        (Some(r), _) => Some(r.clone()),
+        // Demo mode must never touch the real system.
+        (None, true) => Some(std::env::current_dir()?.join("dev-root")),
+        (None, false) => None,
+    };
+    let sys = Sys::new(root, !(cli.dry_run || demo));
+
+    match cli.command {
+        Command::Daemon { demo, listen, http } => {
+            require_root(&sys)?;
+            if http.is_some_and(|a| !a.ip().is_loopback()) && !demo {
+                bail!("--http is for development and only binds loopback addresses outside demo mode");
+            }
+            // ring keeps the build free of a C toolchain beyond cc; the console's
+            // TLS is a self-signed LAN endpoint, so post-quantum key exchange
+            // (the reason rustls now prefers aws-lc-rs) is not a concern yet.
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            provider.install_default().map_err(|_| anyhow!("could not initialise TLS"))?;
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            runtime.block_on(daemon::run(daemon::Options { sys, demo, http, listen }))
+        }
+        Command::Init { wan, lan, lan_address, force } => {
+            require_root(&sys)?;
+            if sys.exists(apply::CONFIG_PATH) && !force {
+                bail!("a configuration already exists; pass --force to replace it");
+            }
+            let mut cfg = Config::starter(&wan, &lan, &lan_address);
+            if let Some(name) = std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()).filter(|h| lignite_core::net::valid_hostname(h)) {
+                cfg.system.hostname = name;
+            }
+            let issues = validate(&cfg);
+            print_issues(&issues);
+            if has_errors(&issues) {
+                bail!("the starter configuration is not valid for these settings");
+            }
+            let generation = apply::stage(&sys, &cfg)?;
+            println!("Wrote {} (generation {generation}). Nothing is active yet: run `lignite apply`.", apply::CONFIG_PATH);
+            Ok(())
+        }
+        Command::Check { file } => {
+            let cfg = read_config(&sys, &file)?;
+            let issues = validate(&cfg);
+            print_issues(&issues);
+            if has_errors(&issues) {
+                bail!("configuration has errors");
+            }
+            println!("Configuration is valid ({} warning(s)).", issues.len());
+            Ok(())
+        }
+        Command::Render { file, out } => {
+            let cfg = read_config(&sys, &file)?;
+            let issues = validate(&cfg);
+            print_issues(&issues);
+            if has_errors(&issues) {
+                bail!("configuration has errors");
+            }
+            let files = render::render(&cfg, &Runtime::default());
+            match out {
+                Some(dir) => {
+                    let target = Sys::new(Some(dir.clone()), false);
+                    for f in &files {
+                        target.write(&f.path, &f.content, f.mode)?;
+                    }
+                    println!("Wrote {} files under {}.", files.len(), dir.display());
+                }
+                None => {
+                    for f in &files {
+                        println!("##### {}\n{}", f.path, f.content);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Command::Apply { file, confirm, yes } => {
+            require_root(&sys)?;
+            let cfg = read_config(&sys, &file)?;
+            let out = match apply::apply(&sys, &cfg, (!yes).then_some(confirm)) {
+                Ok(out) => out,
+                Err(e) => {
+                    if let Some(apply::Invalid(issues)) = e.downcast_ref() {
+                        print_issues(issues);
+                    }
+                    return Err(e);
+                }
+            };
+            print_issues(&out.issues);
+            println!("Generation {} is active{}.", out.generation, if out.ok { "" } else { " (with problems, see above)" });
+            if out.confirm_seconds == 0 {
+                return Ok(());
+            }
+            wait_for_confirmation(&sys, out.confirm_seconds)
+        }
+        Command::Confirm => {
+            require_root(&sys)?;
+            apply::confirm(&sys)?;
+            println!("Configuration kept.");
+            Ok(())
+        }
+        Command::Rollback => {
+            require_root(&sys)?;
+            let out = apply::rollback(&sys)?;
+            println!("Now on generation {}.", out.generation);
+            Ok(())
+        }
+        Command::Status => {
+            let state = apply::load_state(&sys);
+            match state.generation {
+                None => println!("No configuration yet. Run `lignite init`."),
+                Some(g) => println!("Generation {g}, {}.", if state.applied { "applied" } else { "staged (not applied)" }),
+            }
+            if let Some(p) = state.pending {
+                let back = if p.previous_generation == apply::PRE_LIGNITE { "the pre-Lignite network setup".to_string() } else { format!("generation {}", p.previous_generation) };
+                println!("Waiting for confirmation: {} s left, then {back} returns.", p.deadline.saturating_sub(sys::now()));
+            }
+            if let Ok(cfg) = apply::load_config(&sys) {
+                print_issues(&validate(&cfg));
+                for z in cfg.zones() {
+                    println!("  {:<10} {:<16} {}", z.name, z.ifname, z.cidr.map(|c| format!("{}/{}", c.addr, c.prefix)).unwrap_or_else(|| "dhcp".into()));
+                }
+            }
+            Ok(())
+        }
+        Command::Interfaces => {
+            for nic in telemetry::physical_interfaces(&sys) {
+                println!(
+                    "{:<16} {:<10} {:<18} {:<10} {}",
+                    nic.name,
+                    nic.driver.as_deref().unwrap_or("-"),
+                    nic.mac.as_deref().unwrap_or("-"),
+                    nic.speed_mbps.map(|s| format!("{s} Mb/s")).unwrap_or_else(|| "-".into()),
+                    if nic.up { "link up" } else { "no link" }
+                );
+            }
+            Ok(())
+        }
+        Command::Passwd { stdin } => {
+            require_root(&sys)?;
+            let password = if stdin {
+                let mut line = String::new();
+                std::io::stdin().lock().read_line(&mut line)?;
+                line.trim_end_matches(['\r', '\n']).to_string()
+            } else {
+                let first = rpassword::prompt_password("New console password: ")?;
+                if first != rpassword::prompt_password("Repeat: ")? {
+                    bail!("the passwords do not match");
+                }
+                first
+            };
+            auth::set_password(&sys, &password)?;
+            println!("Console password set.");
+            Ok(())
+        }
+        Command::Blocklists => {
+            require_root(&sys)?;
+            let cfg = apply::load_config(&sys)?;
+            let meta = dnsblock::refresh(&sys, &cfg);
+            for l in &meta.lists {
+                match &l.error {
+                    Some(e) => println!("  failed  {}  ({e})", l.url),
+                    None => println!("  {:>7} {}", l.entries, l.url),
+                }
+            }
+            println!("{} domains blocked.", meta.entries);
+            Ok(())
+        }
+        Command::SmbUser { action } => {
+            require_root(&sys)?;
+            let (SmbUser::Add { name } | SmbUser::Remove { name }) = &action;
+            if !lignite_core::net::valid_user(name) {
+                bail!("not a valid account name");
+            }
+            match action {
+                SmbUser::Add { name } => {
+                    if !sys.run("id", &["-u", &name]).ok {
+                        let out = sys.run("useradd", &["--no-create-home", "--shell", "/usr/sbin/nologin", &name]);
+                        if !out.ok {
+                            bail!("could not create the account: {}", out.reason());
+                        }
+                    }
+                    // smbpasswd asks for the password on the terminal itself.
+                    let status = std::process::Command::new("smbpasswd").args(["-a", &name]).status().context("running smbpasswd (is samba installed?)")?;
+                    if !status.success() {
+                        bail!("smbpasswd failed");
+                    }
+                }
+                SmbUser::Remove { name } => {
+                    let out = sys.run("smbpasswd", &["-x", &name]);
+                    if !out.ok {
+                        bail!("{}", out.reason());
+                    }
+                    println!("Removed file-sharing access for {name}.");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Holds the terminal until the administrator proves they can still reach the
+/// router. If the line never comes (say, the SSH session died with the old
+/// network), the previous configuration is restored.
+fn wait_for_confirmation(sys: &Sys, seconds: u64) -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        println!("Not confirmed yet: run `lignite confirm` within {seconds} s or the previous configuration returns.");
+        return Ok(());
+    }
+    print!("Press Enter within {seconds} s to keep this configuration (anything else rolls back): ");
+    std::io::stdout().flush()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = std::io::stdin().lock().read_line(&mut line);
+        let _ = tx.send(read.is_ok_and(|n| n > 0) && line.trim().is_empty());
+    });
+    match rx.recv_timeout(Duration::from_secs(seconds)) {
+        Ok(true) => {
+            apply::confirm(sys)?;
+            println!("Configuration kept.");
+        }
+        _ => {
+            println!("\nRolling back…");
+            // The daemon's watchdog may get there first; either way the result is the same.
+            let state = apply::load_state(sys);
+            if state.pending.is_some() {
+                let out = apply::rollback(sys)?;
+                out.log.iter().for_each(|l| println!("  {l}"));
+                println!("Rolled back.");
+            } else {
+                println!("Already rolled back.");
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,192 @@
+import { createSignal, For, Show } from 'solid-js';
+import { Plus } from 'lucide-solid';
+import { api, type Lease, type Network } from '../api';
+import { cfg, dropZone, layout, renameZone, status, toast, update, zoneReferences } from '../store';
+import { cidrContains, dateTime, parseCidr, speed } from '../format';
+import { positionInRegion, validCidr, validIPv4 } from '../topology';
+import { Field, Modal, toNumber, usePoll } from '../ui';
+
+type Editing = { original: string | null; network: Network; vlan: string; mtu: string; lease: string };
+
+const blank = (): Network => ({ name: '', kind: 'lan', interface: '', vlan: null, address: '', gateway: null, mtu: null, dhcp: null, management: false, ping: true });
+
+export default function Networks() {
+  const [editing, setEditing] = createSignal<Editing | null>(null);
+  const [error, setError] = createSignal('');
+  const nics = usePoll(api.interfaces, 30000);
+  const live = (zone: string) => status()?.interfaces.find(i => i.zone === zone);
+  const ifname = (n: Network) => (n.vlan ? `${n.interface}.${n.vlan}` : n.interface);
+  const open = (n: Network | null) => {
+    const network = structuredClone(n || blank());
+    setEditing({ original: n?.name ?? null, network, vlan: network.vlan ? String(network.vlan) : '', mtu: network.mtu ? String(network.mtu) : '', lease: String(network.dhcp?.leaseHours ?? 12) });
+    setError('');
+  };
+  const patch = (p: Partial<Network>) => setEditing({ ...editing()!, network: { ...editing()!.network, ...p } });
+
+  function suggestPool(address: string | null) {
+    const c = parseCidr(address);
+    if (!c || c.prefix > 24) return { start: '', end: '', leaseHours: 12 };
+    const base = address!.split('/')[0].split('.').slice(0, 3).join('.');
+    return { start: `${base}.100`, end: `${base}.249`, leaseHours: 12 };
+  }
+
+  function save(e: SubmitEvent) {
+    e.preventDefault();
+    const state = editing()!;
+    const n: Network = { ...state.network, name: state.network.name.trim(), interface: state.network.interface.trim() };
+    const others = cfg().networks.filter(x => x.name !== state.original);
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(n.name) || n.name.toLowerCase() === 'any') return setError('Name the network with a letter followed by letters, digits, - or _ (24 characters at most). “Any” is reserved.');
+    if (others.some(x => x.name === n.name) || cfg().vpn.wireguard.some(t => t.name === n.name)) return setError('Another network or VPN tunnel already uses this name.');
+    if (!/^[A-Za-z0-9._-]{1,15}$/.test(n.interface)) return setError('Choose the physical interface this network uses.');
+    if (state.vlan.trim()) {
+      const vlan = toNumber(state.vlan);
+      if (vlan === null || vlan < 1 || vlan > 4094) return setError('VLAN id must be between 1 and 4094, or empty for untagged.');
+      n.vlan = vlan;
+    } else n.vlan = null;
+    if (ifname(n).length > 15) return setError(`The interface name ${ifname(n)} is longer than the 15 characters Linux allows.`);
+    if (others.some(x => ifname(x) === ifname(n))) return setError(`Another network already uses ${ifname(n)}. Give this one a different VLAN id or interface.`);
+    n.address = n.address?.trim() || null;
+    if (n.address && !validCidr(n.address)) return setError('Enter the router address with its prefix length, such as 192.168.10.1/24.');
+    if (!n.address && n.kind === 'lan') return setError('A local network needs a router address, such as 192.168.10.1/24.');
+    n.gateway = n.kind === 'wan' && n.address ? n.gateway?.trim() || null : null;
+    if (n.gateway && !validIPv4(n.gateway)) return setError('The gateway must be an IPv4 address.');
+    if (state.mtu.trim()) {
+      const mtu = toNumber(state.mtu);
+      if (mtu === null || mtu < 576 || mtu > 9216) return setError('MTU must be between 576 and 9216, or empty for the default.');
+      n.mtu = mtu;
+    } else n.mtu = null;
+    if (n.kind === 'wan') n.dhcp = null;
+    if (n.dhcp) {
+      const lease = toNumber(state.lease);
+      if (!validIPv4(n.dhcp.start) || !validIPv4(n.dhcp.end)) return setError('Enter the first and last address of the DHCP pool.');
+      if (!cidrContains(n.address, n.dhcp.start) || !cidrContains(n.address, n.dhcp.end)) return setError('The DHCP pool must lie inside this network’s subnet.');
+      if (lease === null || lease < 1 || lease > 8760) return setError('Lease time must be between 1 and 8760 hours.');
+      n.dhcp = { start: n.dhcp.start.trim(), end: n.dhcp.end.trim(), leaseHours: lease };
+    }
+    update(c => {
+      const index = c.networks.findIndex(x => x.name === state.original);
+      if (index >= 0) { c.networks[index] = n; renameZone(c, state.original!, n.name); } else c.networks.push(n);
+    });
+    setEditing(null);
+  }
+
+  function remove() {
+    const name = editing()!.original!;
+    const reasons = zoneReferences(cfg(), name);
+    if (reasons.length) return setError(`${name} is still used by ${reasons.join(' and ')}. Remove or move those first.`);
+    update(c => { c.networks = c.networks.filter(x => x.name !== name); dropZone(c, name); });
+    setEditing(null);
+  }
+
+  const zoneFor = (lease: Lease) => lease.zone || cfg().networks.find(n => cidrContains(n.address, lease.address))?.name || null;
+  const staticHost = (lease: Lease) => cfg().hosts.find(h => h.mac?.toLowerCase() === lease.mac.toLowerCase());
+  function makeStatic(lease: Lease) {
+    const zone = zoneFor(lease);
+    if (!zone) return toast('This lease does not belong to a configured network.');
+    update(c => {
+      const sameAddress = c.hosts.find(h => h.address === lease.address);
+      if (sameAddress) { sameAddress.mac = lease.mac.toLowerCase(); return; }
+      c.hosts.push({ id: crypto.randomUUID(), name: lease.hostname || lease.address, address: lease.address, zone, mac: lease.mac.toLowerCase(), position: positionInRegion(zone, c.hosts.filter(h => h.zone === zone).length, layout()) });
+    });
+    toast(`${lease.hostname || lease.address} will always get ${lease.address} once you apply.`);
+  }
+
+  return (
+    <>
+      <section class="surface rule-surface flush-top">
+        <div class="section-title"><div class="rule-title"><h2>Networks</h2><span class="count-badge">{cfg().networks.length}</span></div><button class="button primary" onClick={() => open(null)}><Plus size={14} />Add network</button></div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>NAME</th><th>KIND</th><th>INTERFACE</th><th>ROUTER ADDRESS</th><th>DHCP SERVER</th><th>ACCESS</th><th>LINK</th><th /></tr></thead>
+            <tbody>
+              <For each={cfg().networks}>
+                {n => (
+                  <tr>
+                    <td><button class="rule-name" onClick={() => open(n)}>{n.name}</button></td>
+                    <td><span class="zone-chip">{n.kind === 'wan' ? 'Upstream (WAN)' : 'Local'}</span></td>
+                    <td><code>{ifname(n)}</code><Show when={n.vlan}><small class="host-address">VLAN {n.vlan} on {n.interface}</small></Show></td>
+                    <td><code>{n.address || 'DHCP client'}</code><small class="host-address">{live(n.name)?.addresses[0] && live(n.name)!.addresses[0] !== n.address ? `now ${live(n.name)!.addresses[0]}` : n.gateway ? `gateway ${n.gateway}` : ''}</small></td>
+                    <td>{n.dhcp ? <><code>{n.dhcp.start} – {n.dhcp.end}</code><small class="host-address">{n.dhcp.leaseHours} h leases</small></> : <span class="muted-note">Off</span>}</td>
+                    <td>{[n.management && 'Console & SSH', n.ping && 'Ping'].filter(Boolean).join(' · ') || <span class="muted-note">None</span>}</td>
+                    <td><Show when={live(n.name)} fallback={<span class="muted-note">—</span>}><span class="up-badge" classList={{ down: !live(n.name)!.up }}>{live(n.name)!.up ? 'Up' : live(n.name)!.present ? 'Down' : 'Missing'}</span> <span class="link-speed">{speed(live(n.name)!.speedMbps)}</span></Show></td>
+                    <td><button class="text-button" onClick={() => open(n)}>Edit</button></td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+          <Show when={!cfg().networks.length}><div class="empty">No networks yet. Add an upstream (WAN) network and at least one local network.</div></Show>
+        </div>
+        <div class="table-footer"><span>Each network is also a firewall zone. VLAN networks share a physical interface with an 802.1Q tag.</span></div>
+      </section>
+
+      <section class="surface rule-surface">
+        <div class="section-title"><div class="rule-title"><h2>DHCP leases</h2><span class="count-badge">{status()?.leases.length ?? 0}</span></div><span class="tiny-tag">OBSERVED</span></div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>DEVICE</th><th>ADDRESS</th><th>MAC</th><th>NETWORK</th><th>EXPIRES</th><th /></tr></thead>
+            <tbody>
+              <For each={status()?.leases || []}>
+                {l => (
+                  <tr>
+                    <td><span class="rule-name">{l.hostname || 'Unnamed device'}</span></td>
+                    <td><code>{l.address}</code></td>
+                    <td><code>{l.mac}</code></td>
+                    <td>{zoneFor(l) ? <span class="zone-chip">{zoneFor(l)}</span> : <span class="muted-note">—</span>}</td>
+                    <td>{dateTime(l.expires)}</td>
+                    <td><Show when={!staticHost(l)} fallback={<span class="muted-note">Static · {staticHost(l)!.address}</span>}><button class="text-button" onClick={() => makeStatic(l)}>Make static</button></Show></td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+          <Show when={!status()?.leases.length}><div class="empty">{status() ? 'No devices hold a DHCP lease right now.' : 'Loading…'}</div></Show>
+        </div>
+        <div class="table-footer"><span>Make static adds the device as a host with its MAC address, so DHCP always hands it the same address.</span></div>
+      </section>
+
+      <Show when={editing()}>
+        {state => (
+          <Modal title={state().original ? `Edit ${state().original}` : 'Add network'} wide onClose={() => setEditing(null)} intro="Changes stay in your draft until you review and apply them.">
+            <form onSubmit={save}>
+              <div class="form-grid">
+                <label>Name<input required maxlength={24} placeholder="e.g. Guest" value={state().network.name} onInput={e => patch({ name: e.currentTarget.value })} /></label>
+                <label>Kind<select value={state().network.kind} onChange={e => patch({ kind: e.currentTarget.value as Network['kind'], ...(e.currentTarget.value === 'wan' ? { dhcp: null } : {}) })}><option value="lan">Local network</option><option value="wan">Upstream (WAN)</option></select></label>
+                <label>Physical interface
+                  <input required list="lignite-nics" placeholder="e.g. enp1s0f1" value={state().network.interface} onInput={e => patch({ interface: e.currentTarget.value })} />
+                  <datalist id="lignite-nics"><For each={nics.data()?.interfaces || []}>{i => <option value={i.name}>{[i.driver, speed(i.speedMbps), i.up ? 'link up' : 'no link', i.mac].filter(Boolean).join(' · ')}</option>}</For></datalist>
+                </label>
+                <label>VLAN id<input inputmode="numeric" placeholder="untagged" value={state().vlan} onInput={e => setEditing({ ...state(), vlan: e.currentTarget.value })} /></label>
+                <label>{state().network.kind === 'wan' ? 'Address (empty = DHCP client)' : 'Router address'}<input placeholder={state().network.kind === 'wan' ? 'DHCP client' : '192.168.10.1/24'} value={state().network.address || ''} onInput={e => patch({ address: e.currentTarget.value })} /></label>
+                <Show when={state().network.kind === 'wan'} fallback={<label>MTU<input inputmode="numeric" placeholder="default" value={state().mtu} onInput={e => setEditing({ ...state(), mtu: e.currentTarget.value })} /></label>}>
+                  <label>Gateway<input disabled={!state().network.address?.trim()} placeholder={state().network.address?.trim() ? '203.0.113.1' : 'from DHCP'} value={state().network.gateway || ''} onInput={e => patch({ gateway: e.currentTarget.value })} /></label>
+                </Show>
+              </div>
+              <Show when={state().network.kind === 'wan'}><Field label="MTU"><input inputmode="numeric" placeholder="default" value={state().mtu} onInput={e => setEditing({ ...state(), mtu: e.currentTarget.value })} /></Field></Show>
+              <Show when={nics.error()}><p class="muted-note">The router’s interface list is unavailable; type the interface name.</p></Show>
+              <Show when={state().network.kind === 'lan'}>
+                <label class="inspector-check"><input type="checkbox" checked={!!state().network.dhcp} onChange={e => patch({ dhcp: e.currentTarget.checked ? suggestPool(state().network.address) : null })} />Run a DHCP server on this network</label>
+                <Show when={state().network.dhcp}>
+                  <div class="form-grid three">
+                    <label>First address<input required placeholder="192.168.10.100" value={state().network.dhcp!.start} onInput={e => patch({ dhcp: { ...state().network.dhcp!, start: e.currentTarget.value } })} /></label>
+                    <label>Last address<input required placeholder="192.168.10.249" value={state().network.dhcp!.end} onInput={e => patch({ dhcp: { ...state().network.dhcp!, end: e.currentTarget.value } })} /></label>
+                    <label>Lease (hours)<input required inputmode="numeric" value={state().lease} onInput={e => setEditing({ ...state(), lease: e.currentTarget.value })} /></label>
+                  </div>
+                </Show>
+              </Show>
+              <label class="inspector-check"><input type="checkbox" checked={state().network.management} onChange={e => patch({ management: e.currentTarget.checked })} />Allow this console and SSH from this network</label>
+              <Show when={state().network.management && state().network.kind === 'wan'}><div class="connection-warning">This exposes the management console and SSH to the upstream network. Prefer a VPN tunnel for remote administration.</div></Show>
+              <label class="inspector-check"><input type="checkbox" checked={state().network.ping} onChange={e => patch({ ping: e.currentTarget.checked })} />Answer ping from this network</label>
+              <Show when={error()}><p class="connection-error" role="alert">{error()}</p></Show>
+              <div class="modal-actions">
+                <Show when={state().original}><button type="button" class="button danger" onClick={remove}>Remove network</button></Show>
+                <button type="button" class="button" onClick={() => setEditing(null)}>Cancel</button>
+                <button type="submit" class="button primary">{state().original ? 'Update draft' : 'Add to draft'}</button>
+              </div>
+            </form>
+          </Modal>
+        )}
+      </Show>
+    </>
+  );
+}

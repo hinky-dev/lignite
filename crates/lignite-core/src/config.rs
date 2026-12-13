@@ -1,0 +1,657 @@
+//! The single declarative document that describes the whole router.
+//!
+//! It is stored as JSON at `/etc/lignite/config.json`, edited through the
+//! management API, validated by [`crate::validate`], and turned into service
+//! configuration by [`crate::render`]. Field names are camelCase on the wire so
+//! the web console can use the same shapes it was prototyped with.
+
+use crate::net::Cidr4;
+use serde::{Deserialize, Serialize};
+
+pub const CONFIG_VERSION: u32 = 1;
+/// Plain-HTTP listener the captive portal redirects unauthenticated clients to.
+pub const PORTAL_PORT: u16 = 8480;
+/// Loopback port Unbound listens on; dnsmasq forwards to it.
+pub const UNBOUND_PORT: u16 = 5335;
+/// Rule endpoints use this instead of a zone name to mean "every zone".
+pub const ANY: &str = "Any";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Config {
+    pub version: u32,
+    pub system: System,
+    /// Layer-3 networks. Each one is also a firewall zone.
+    pub networks: Vec<Network>,
+    /// Named hosts: topology nodes, rule endpoints and static DHCP leases.
+    pub hosts: Vec<Host>,
+    /// Forwarding policy, evaluated top to bottom, first match wins.
+    pub rules: Vec<Rule>,
+    pub firewall: FirewallOptions,
+    pub dns: Dns,
+    pub vpn: Vpn,
+    pub ids: Ids,
+    pub samba: Samba,
+    pub portal: Portal,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            system: System::default(),
+            networks: vec![],
+            hosts: vec![],
+            rules: vec![],
+            firewall: FirewallOptions::default(),
+            dns: Dns::default(),
+            vpn: Vpn::default(),
+            ids: Ids::default(),
+            samba: Samba::default(),
+            portal: Portal::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct System {
+    pub hostname: String,
+    /// Local DNS domain handed out by DHCP, e.g. `lan`.
+    pub domain: String,
+    /// HTTPS port of the management console.
+    pub admin_port: u16,
+    pub ssh_port: u16,
+}
+
+impl Default for System {
+    fn default() -> Self {
+        Self {
+            hostname: "lignite".into(),
+            domain: "lan".into(),
+            admin_port: 8443,
+            ssh_port: 22,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkKind {
+    /// Upstream side: masqueraded, nothing inbound unless a rule says so.
+    Wan,
+    /// A local network the router serves DNS (and optionally DHCP) to.
+    Lan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Network {
+    /// Zone name, e.g. `WAN`, `LAN`, `Guest`.
+    pub name: String,
+    pub kind: NetworkKind,
+    /// Physical interface, e.g. `enp1s0f0`.
+    pub interface: String,
+    /// 802.1Q tag. `None` means untagged on `interface`.
+    #[serde(default)]
+    pub vlan: Option<u16>,
+    /// Router address in CIDR form. `None` means DHCP client (WAN only).
+    #[serde(default)]
+    pub address: Option<String>,
+    /// Default gateway for a statically addressed WAN.
+    #[serde(default)]
+    pub gateway: Option<String>,
+    #[serde(default)]
+    pub mtu: Option<u32>,
+    /// DHCP server for this network.
+    #[serde(default)]
+    pub dhcp: Option<DhcpServer>,
+    /// Allow the management console and SSH from this network.
+    #[serde(default)]
+    pub management: bool,
+    /// Answer ICMP echo requests arriving from this network.
+    #[serde(default)]
+    pub ping: bool,
+}
+
+impl Network {
+    /// Kernel interface name carrying this network.
+    pub fn ifname(&self) -> String {
+        match self.vlan {
+            Some(v) => format!("{}.{}", self.interface, v),
+            None => self.interface.clone(),
+        }
+    }
+
+    pub fn cidr(&self) -> Option<Cidr4> {
+        self.address.as_deref().and_then(Cidr4::parse)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DhcpServer {
+    pub start: String,
+    pub end: String,
+    #[serde(default = "default_lease_hours")]
+    pub lease_hours: u32,
+}
+
+fn default_lease_hours() -> u32 {
+    12
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Host {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub zone: String,
+    /// When set, DHCP always hands `address` to this MAC.
+    #[serde(default)]
+    pub mac: Option<String>,
+    /// Where the node sits on the topology canvas. Purely visual.
+    #[serde(default = "default_position")]
+    pub position: [f64; 3],
+}
+
+fn default_position() -> [f64; 3] {
+    [0.0, 0.4, 0.0]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Protocol {
+    Any,
+    #[serde(rename = "TCP")]
+    Tcp,
+    #[serde(rename = "UDP")]
+    Udp,
+    #[serde(rename = "ICMP")]
+    Icmp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Action {
+    Allow,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rule {
+    pub id: String,
+    pub name: String,
+    /// Zone name or `Any`.
+    pub source: String,
+    /// Zone name or `Any`.
+    pub destination: String,
+    pub protocol: Protocol,
+    /// `Any`, a port (`443`) or a range (`8000-8100`).
+    pub port: String,
+    pub action: Action,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Host ids, kept so the topology can draw the rule between nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_host: Option<String>,
+    /// IPv4 address or CIDR narrowing the zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_address: Option<String>,
+    /// Port forward: traffic to `publicAddress:publicPort` on the source (WAN)
+    /// zone is translated to `destinationAddress:port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nat: Option<Nat>,
+    /// Log packets matching this rule to the kernel log.
+    #[serde(default)]
+    pub log: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Nat {
+    /// The router's public IPv4 address, or `Any` for whatever address the WAN
+    /// interface currently holds (the right choice on a DHCP WAN).
+    pub public_address: String,
+    pub public_port: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FirewallOptions {
+    /// Software fast path (nftables flowtable) for established connections.
+    pub flow_offload: bool,
+    /// Log packets dropped by the default policy (rate limited).
+    pub log_drops: bool,
+}
+
+impl Default for FirewallOptions {
+    fn default() -> Self {
+        Self {
+            flow_offload: true,
+            log_drops: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsMode {
+    /// Unbound resolves from the root servers itself, validating DNSSEC.
+    Recursive,
+    /// Unbound forwards to the listed resolvers.
+    Forward,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Dns {
+    pub mode: DnsMode,
+    pub forwarders: Vec<Forwarder>,
+    /// Redirect DNS that clients send to other resolvers back to the router.
+    pub intercept: bool,
+    /// Keep a query log; required for the statistics page.
+    pub query_log: bool,
+    pub blocking: Blocking,
+    /// Extra local names.
+    pub records: Vec<DnsRecord>,
+}
+
+impl Default for Dns {
+    fn default() -> Self {
+        Self {
+            mode: DnsMode::Recursive,
+            forwarders: vec![],
+            intercept: false,
+            query_log: true,
+            blocking: Blocking::default(),
+            records: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Forwarder {
+    pub address: String,
+    /// When set, queries go over DNS-over-TLS and the certificate must match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Blocking {
+    pub enabled: bool,
+    pub lists: Vec<Blocklist>,
+    /// Domains never blocked, even when a list contains them.
+    pub allow: Vec<String>,
+    /// Domains always blocked.
+    pub deny: Vec<String>,
+}
+
+impl Default for Blocking {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            lists: vec![Blocklist {
+                name: "StevenBlack unified hosts".into(),
+                url: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts".into(),
+                enabled: true,
+            }],
+            allow: vec![],
+            deny: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Blocklist {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsRecord {
+    pub name: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Vpn {
+    pub wireguard: Vec<WgTunnel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WgTunnel {
+    /// Zone name for firewall rules, e.g. `VPN`.
+    pub name: String,
+    /// Interface name, e.g. `wg0`.
+    pub interface: String,
+    /// Tunnel address of the router in CIDR form, e.g. `10.90.0.1/24`.
+    pub address: String,
+    pub listen_port: u16,
+    #[serde(default)]
+    pub management: bool,
+    #[serde(default)]
+    pub peers: Vec<WgPeer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WgPeer {
+    pub name: String,
+    pub public_key: String,
+    /// Addresses routed to this peer, e.g. `10.90.0.2/32`.
+    pub allowed_ips: Vec<String>,
+    /// `host:port`, only for site-to-site peers the router dials out to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdsMode {
+    /// Passive: Suricata watches a copy of the traffic and raises alerts.
+    Ids,
+    /// Inline: forwarded packets pass through Suricata, which may drop them.
+    Ips,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ids {
+    pub enabled: bool,
+    pub mode: IdsMode,
+    /// Zones whose interfaces are monitored in IDS mode.
+    pub networks: Vec<String>,
+    /// suricata-update match expressions whose rules drop in IPS mode.
+    pub drop: Vec<String>,
+}
+
+impl Default for Ids {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: IdsMode::Ids,
+            networks: vec![],
+            drop: vec![
+                "group:botcc.rules".into(),
+                "group:compromised.rules".into(),
+                "group:drop.rules".into(),
+                "group:dshield.rules".into(),
+                "group:emerging-malware.rules".into(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Samba {
+    pub enabled: bool,
+    pub workgroup: String,
+    /// Zones the file server is reachable from.
+    pub networks: Vec<String>,
+    pub shares: Vec<Share>,
+}
+
+impl Default for Samba {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            workgroup: "WORKGROUP".into(),
+            networks: vec![],
+            shares: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Share {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub read_only: bool,
+    /// Allow access without a password.
+    #[serde(default)]
+    pub guest: bool,
+    /// Accounts allowed in. Empty means any authenticated user.
+    #[serde(default)]
+    pub users: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Portal {
+    pub enabled: bool,
+    /// Zones whose clients must pass the portal before reaching anything else.
+    pub networks: Vec<String>,
+    pub title: String,
+    pub message: String,
+    pub session_minutes: u32,
+    /// Optional shared access code visitors must enter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+}
+
+impl Default for Portal {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            networks: vec![],
+            title: "Welcome".into(),
+            message: "Accept the terms of use to get online.".into(),
+            session_minutes: 240,
+            passphrase: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneKind {
+    Wan,
+    Lan,
+    Vpn,
+}
+
+/// A firewall zone resolved from either a network or a VPN tunnel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Zone {
+    pub name: String,
+    pub kind: ZoneKind,
+    pub ifname: String,
+    pub cidr: Option<Cidr4>,
+    pub management: bool,
+    pub ping: bool,
+    pub dhcp: bool,
+}
+
+impl Config {
+    pub fn zones(&self) -> Vec<Zone> {
+        let mut out: Vec<Zone> = self
+            .networks
+            .iter()
+            .map(|n| Zone {
+                name: n.name.clone(),
+                kind: match n.kind {
+                    NetworkKind::Wan => ZoneKind::Wan,
+                    NetworkKind::Lan => ZoneKind::Lan,
+                },
+                ifname: n.ifname(),
+                cidr: n.cidr(),
+                management: n.management,
+                ping: n.ping,
+                dhcp: n.dhcp.is_some(),
+            })
+            .collect();
+        out.extend(self.vpn.wireguard.iter().map(|t| Zone {
+            name: t.name.clone(),
+            kind: ZoneKind::Vpn,
+            ifname: t.interface.clone(),
+            cidr: Cidr4::parse(&t.address),
+            management: t.management,
+            ping: true,
+            dhcp: false,
+        }));
+        out
+    }
+
+    pub fn zone(&self, name: &str) -> Option<Zone> {
+        self.zones().into_iter().find(|z| z.name == name)
+    }
+
+    /// Interfaces eligible for the nftables flowtable. The caller keeps only
+    /// those that currently exist, because a flowtable cannot name a missing
+    /// device. Tunnels and portal networks always take the slow path.
+    pub fn flow_candidates(&self) -> Vec<String> {
+        let portal: Vec<&String> = if self.portal.enabled {
+            self.portal.networks.iter().collect()
+        } else {
+            vec![]
+        };
+        self.zones()
+            .into_iter()
+            .filter(|z| z.kind != ZoneKind::Vpn && !portal.contains(&&z.name))
+            .map(|z| z.ifname)
+            .collect()
+    }
+
+    /// A first configuration for a freshly installed box.
+    pub fn starter(wan_if: &str, lan_if: &str, lan_address: &str) -> Self {
+        let lan = Cidr4::parse(lan_address);
+        let pool = lan.filter(|c| c.prefix <= 24).map(|c| {
+            let base = u32::from(c.network());
+            DhcpServer {
+                start: std::net::Ipv4Addr::from(base + 100).to_string(),
+                end: std::net::Ipv4Addr::from(base + 249).to_string(),
+                lease_hours: 12,
+            }
+        });
+        Self {
+            networks: vec![
+                Network {
+                    name: "WAN".into(),
+                    kind: NetworkKind::Wan,
+                    interface: wan_if.into(),
+                    vlan: None,
+                    address: None,
+                    gateway: None,
+                    mtu: None,
+                    dhcp: None,
+                    management: false,
+                    ping: false,
+                },
+                Network {
+                    name: "LAN".into(),
+                    kind: NetworkKind::Lan,
+                    interface: lan_if.into(),
+                    vlan: None,
+                    address: Some(lan_address.into()),
+                    gateway: None,
+                    mtu: None,
+                    dhcp: pool,
+                    management: true,
+                    ping: true,
+                },
+            ],
+            rules: vec![Rule {
+                id: "lan-internet".into(),
+                name: "Trusted internet access".into(),
+                source: "LAN".into(),
+                destination: "WAN".into(),
+                protocol: Protocol::Any,
+                port: ANY.into(),
+                action: Action::Allow,
+                enabled: true,
+                source_host: None,
+                destination_host: None,
+                source_address: None,
+                destination_address: None,
+                nat: None,
+                log: false,
+            }],
+            ..Self::default()
+        }
+    }
+
+    /// The four-zone layout the console was prototyped against. Used by
+    /// `lignite daemon --demo` and by the test suite.
+    pub fn demo() -> Self {
+        let mut c = Self::starter("enp1s0f0", "enp1s0f1", "192.168.10.1/24");
+        let vlan = |name: &str, id: u16, third: u8| Network {
+            name: name.into(),
+            kind: NetworkKind::Lan,
+            interface: "enp1s0f1".into(),
+            vlan: Some(id),
+            address: Some(format!("192.168.{third}.1/24")),
+            gateway: None,
+            mtu: None,
+            dhcp: Some(DhcpServer {
+                start: format!("192.168.{third}.100"),
+                end: format!("192.168.{third}.249"),
+                lease_hours: 4,
+            }),
+            management: false,
+            ping: true,
+        };
+        c.networks.push(vlan("Guest", 20, 20));
+        c.networks.push(vlan("IoT", 30, 30));
+        let host = |id: &str, name: &str, address: &str, zone: &str, position: [f64; 3]| Host {
+            id: id.into(),
+            name: name.into(),
+            address: address.into(),
+            zone: zone.into(),
+            mac: None,
+            position,
+        };
+        c.hosts = vec![
+            host("remote-admin", "Remote administrator", "198.51.100.10", "WAN", [-6.0, 0.4, -1.3]),
+            host("app-server", "Application server", "192.168.10.20", "LAN", [4.0, 0.4, -2.4]),
+            host("workstation", "Workstation", "192.168.10.30", "LAN", [6.0, 0.4, -3.0]),
+        ];
+        let rule = |id: &str, name: &str, s: &str, d: &str, protocol: Protocol, port: &str, action: Action| Rule {
+            id: id.into(),
+            name: name.into(),
+            source: s.into(),
+            destination: d.into(),
+            protocol,
+            port: port.into(),
+            action,
+            enabled: true,
+            source_host: None,
+            destination_host: None,
+            source_address: None,
+            destination_address: None,
+            nat: None,
+            log: false,
+        };
+        c.rules = vec![
+            rule("01", "Trusted internet access", "LAN", "WAN", Protocol::Any, ANY, Action::Allow),
+            rule("02", "Guest web access", "Guest", "WAN", Protocol::Tcp, "443", Action::Allow),
+            rule("03", "Isolate guest network", "Guest", "LAN", Protocol::Any, ANY, Action::Block),
+            rule("04", "IoT DNS resolution", "IoT", "WAN", Protocol::Udp, "53", Action::Allow),
+            rule("05", "Guest admin access", "Guest", "LAN", Protocol::Tcp, "443", Action::Allow),
+        ];
+        c
+    }
+}

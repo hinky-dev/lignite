@@ -1,0 +1,629 @@
+//! Making a configuration real, and undoing it.
+//!
+//! Every apply saves a numbered generation first. With a confirm window the
+//! new state is provisional: unless someone confirms before the deadline, the
+//! daemon (or the CLI that started it) re-applies the previous generation.
+//! A change that cuts off the administrator therefore heals itself.
+
+use crate::sys::{now, Sys};
+use crate::vpn;
+use anyhow::{anyhow, bail, Context, Result};
+use lignite_core::config::Config;
+use lignite_core::render::{self, Runtime, Subsystem};
+use lignite_core::{has_errors, validate, Issue};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::net::Ipv4Addr;
+
+pub const CONFIG_PATH: &str = "/etc/lignite/config.json";
+pub const STATE_PATH: &str = "/var/lib/lignite/state.json";
+pub const GENERATIONS_DIR: &str = "/var/lib/lignite/generations";
+pub const PORTAL_SESSIONS_PATH: &str = "/var/lib/lignite/portal-sessions.json";
+const LOCK_PATH: &str = "/run/lignite/apply.lock";
+const CHECK_DIR: &str = "/run/lignite/check";
+const KEEP_GENERATIONS: usize = 30;
+pub const DEFAULT_CONFIRM_SECS: u64 = 90;
+/// Pseudo-generation: the network setup Lignite found on first activation.
+pub const PRE_LIGNITE: u64 = 0;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct State {
+    /// Number of the generation in `config.json`.
+    pub generation: Option<u64>,
+    /// False until a configuration has been activated on this machine.
+    pub applied: bool,
+    pub pending: Option<Pending>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pending {
+    /// Unix time after which the previous generation is restored.
+    pub deadline: u64,
+    /// Generation to return to. [`PRE_LIGNITE`] means "the machine as it was
+    /// before the first activation".
+    pub previous_generation: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Outcome {
+    pub ok: bool,
+    pub generation: u64,
+    /// Seconds the caller has to confirm; 0 when nothing is pending.
+    pub confirm_seconds: u64,
+    pub issues: Vec<Issue>,
+    pub log: Vec<String>,
+}
+
+/// Raised when validation stops an apply; carries the issues for the caller.
+#[derive(Debug)]
+pub struct Invalid(pub Vec<Issue>);
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "configuration has errors")
+    }
+}
+impl std::error::Error for Invalid {}
+
+/// Serialises applies across the daemon and CLI invocations.
+struct Lock(#[allow(dead_code)] File);
+
+fn lock(sys: &Sys) -> Result<Lock> {
+    let path = sys.path(LOCK_PATH);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = File::create(&path).with_context(|| format!("opening {}", path.display()))?;
+    file.lock().context("waiting for another apply to finish")?;
+    Ok(Lock(file))
+}
+
+pub fn load_config(sys: &Sys) -> Result<Config> {
+    let text = sys.read(CONFIG_PATH).ok_or_else(|| anyhow!("{} not found; run `lignite init` first", sys.path(CONFIG_PATH).display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {CONFIG_PATH}"))
+}
+
+pub fn load_state(sys: &Sys) -> State {
+    sys.read(STATE_PATH).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save_state(sys: &Sys, state: &State) -> Result<()> {
+    sys.write(STATE_PATH, &serde_json::to_string_pretty(state)?, 0o600)?;
+    Ok(())
+}
+
+fn generation_path(n: u64) -> String {
+    format!("{GENERATIONS_DIR}/{n:06}.json")
+}
+
+fn load_generation(sys: &Sys, n: u64) -> Option<Config> {
+    sys.read(&generation_path(n)).and_then(|t| serde_json::from_str(&t).ok())
+}
+
+/// Stores `cfg` as the next generation and as the current configuration.
+fn save_generation(sys: &Sys, state: &State, cfg: &Config) -> Result<u64> {
+    let text = serde_json::to_string_pretty(cfg)? + "\n";
+    let next = state.generation.unwrap_or(0) + 1;
+    sys.mkdir(GENERATIONS_DIR, 0o700)?;
+    // The config can hold a portal access code, so keep it root-only.
+    sys.write(&generation_path(next), &text, 0o600)?;
+    sys.write(CONFIG_PATH, &text, 0o600)?;
+    let old: Vec<String> = sys.list(GENERATIONS_DIR).into_iter().filter(|n| n.ends_with(".json")).collect();
+    for name in old.iter().rev().skip(KEEP_GENERATIONS) {
+        let _ = sys.remove(&format!("{GENERATIONS_DIR}/{name}"));
+    }
+    Ok(next)
+}
+
+/// Writes a configuration without activating it (used by `lignite init`).
+pub fn stage(sys: &Sys, cfg: &Config) -> Result<u64> {
+    let _guard = lock(sys)?;
+    let mut state = load_state(sys);
+    let generation = save_generation(sys, &state, cfg)?;
+    state.generation = Some(generation);
+    state.pending = None;
+    save_state(sys, &state)?;
+    Ok(generation)
+}
+
+/// Validates, saves and activates `cfg`. With `confirm_secs`, the change is
+/// rolled back unless [`confirm`] is called in time.
+pub fn apply(sys: &Sys, cfg: &Config, confirm_secs: Option<u64>) -> Result<Outcome> {
+    let issues = validate(cfg);
+    if has_errors(&issues) {
+        return Err(Invalid(issues).into());
+    }
+    let _guard = lock(sys)?;
+    precheck(sys, cfg)?;
+
+    let mut state = load_state(sys);
+    // The very first activation can be undone too: its "previous generation"
+    // is the ifupdown setup the installer found.
+    let previous = if state.applied { state.generation } else { Some(PRE_LIGNITE) };
+    let generation = save_generation(sys, &state, cfg)?;
+    let mut log = vec![];
+    let ok = activate(sys, cfg, &mut log);
+
+    state.generation = Some(generation);
+    state.applied = true;
+    state.pending = match (confirm_secs, previous) {
+        (Some(secs), Some(previous_generation)) if secs > 0 => Some(Pending { deadline: now() + secs, previous_generation }),
+        _ => None,
+    };
+    save_state(sys, &state)?;
+    let confirm_seconds = state.pending.as_ref().map(|p| p.deadline.saturating_sub(now())).unwrap_or(0);
+    Ok(Outcome { ok, generation, confirm_seconds, issues, log })
+}
+
+/// Keeps the provisional configuration.
+pub fn confirm(sys: &Sys) -> Result<()> {
+    let _guard = lock(sys)?;
+    let mut state = load_state(sys);
+    state.pending = None;
+    save_state(sys, &state)
+}
+
+/// Returns to the generation before the pending one, or simply the one before
+/// the current when nothing is pending.
+pub fn rollback(sys: &Sys) -> Result<Outcome> {
+    let _guard = lock(sys)?;
+    rollback_locked(sys, false)
+}
+
+/// Rolls back only when a confirm window has run out. Safe to call often.
+pub fn rollback_if_expired(sys: &Sys) -> Result<Option<Outcome>> {
+    if !load_state(sys).pending.is_some_and(|p| p.deadline <= now()) {
+        return Ok(None);
+    }
+    let _guard = lock(sys)?;
+    // Someone may have confirmed or rolled back while we waited for the lock.
+    if !load_state(sys).pending.is_some_and(|p| p.deadline <= now()) {
+        return Ok(None);
+    }
+    rollback_locked(sys, true).map(Some)
+}
+
+fn rollback_locked(sys: &Sys, expired: bool) -> Result<Outcome> {
+    let mut state = load_state(sys);
+    let current = state.generation.ok_or_else(|| anyhow!("nothing has been applied yet"))?;
+    let target = match &state.pending {
+        Some(p) => p.previous_generation,
+        None => (1..current).rev().find(|n| sys.exists(&generation_path(*n))).ok_or_else(|| anyhow!("there is no earlier generation to return to"))?,
+    };
+    if target == PRE_LIGNITE {
+        let mut log = vec![if expired { "Not confirmed in time: handing the network back to its previous setup.".to_string() } else { "Handing the network back to its previous setup.".to_string() }];
+        let ok = deactivate(sys, &mut log);
+        state.applied = false;
+        state.pending = None;
+        save_state(sys, &state)?;
+        return Ok(Outcome { ok, generation: current, confirm_seconds: 0, issues: vec![], log });
+    }
+    let cfg = load_generation(sys, target).ok_or_else(|| anyhow!("generation {target} is no longer stored"))?;
+    let generation = save_generation(sys, &state, &cfg)?;
+    let mut log = vec![if expired {
+        format!("Not confirmed in time: restoring generation {target}.")
+    } else {
+        format!("Restoring generation {target}.")
+    }];
+    let ok = activate(sys, &cfg, &mut log);
+    state.generation = Some(generation);
+    state.applied = true;
+    state.pending = None;
+    save_state(sys, &state)?;
+    Ok(Outcome { ok, generation, confirm_seconds: 0, issues: vec![], log })
+}
+
+/// Re-activates the stored configuration, e.g. when the daemon starts after a
+/// reboot. Files that are already right are left alone, so this mostly just
+/// loads the full firewall ruleset.
+pub fn reactivate(sys: &Sys) -> Result<Vec<String>> {
+    let _guard = lock(sys)?;
+    let cfg = load_config(sys)?;
+    let issues = validate(&cfg);
+    if has_errors(&issues) {
+        return Err(Invalid(issues).into());
+    }
+    let mut log = vec![];
+    activate(sys, &cfg, &mut log);
+    Ok(log)
+}
+
+// ---- checks before anything is touched --------------------------------------
+
+fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
+    if !sys.exec {
+        return Ok(());
+    }
+    let files = render::render(cfg, &Runtime::default());
+    let content = |path: &str| files.iter().find(|f| f.path == path).map(|f| f.content.as_str());
+
+    if sys.has("nft") {
+        let out = sys.run_input("nft", &["-c", "-f", "-"], content(render::NFTABLES_CONF));
+        if !out.ok {
+            bail!("nftables rejected the generated ruleset: {}", out.reason());
+        }
+    }
+    ensure_runtime_files(sys);
+    sys.mkdir(CHECK_DIR, 0o700)?;
+    let checks: [(&str, &str, &str, &[&str]); 3] = [
+        ("dnsmasq", render::DNSMASQ_CONF, "dnsmasq.conf", &["--test", "--conf-file=/run/lignite/check/dnsmasq.conf"]),
+        ("unbound-checkconf", render::UNBOUND_CONF, "unbound.conf", &["/run/lignite/check/unbound.conf"]),
+        ("testparm", render::SMB_CONF, "smb.conf", &["-s", "/run/lignite/check/smb.conf"]),
+    ];
+    for (program, source, name, args) in checks {
+        let Some(text) = content(source) else { continue };
+        if !sys.has(program) {
+            continue;
+        }
+        sys.write(&format!("{CHECK_DIR}/{name}"), text, 0o600)?;
+        let out = sys.run(program, args);
+        if !out.ok {
+            bail!("{program} rejected the generated configuration: {}", out.reason());
+        }
+    }
+    Ok(())
+}
+
+/// Files and directories services expect to exist before they start.
+fn ensure_runtime_files(sys: &Sys) {
+    let _ = sys.mkdir("/var/lib/lignite/dns", 0o755);
+    let _ = sys.mkdir("/var/log/lignite", 0o755);
+    if !sys.exists(render::BLOCKLIST_FILE) {
+        let _ = sys.write(render::BLOCKLIST_FILE, "", 0o644);
+    }
+}
+
+// ---- activation ----------------------------------------------------------------
+
+struct Run<'a> {
+    sys: &'a Sys,
+    log: &'a mut Vec<String>,
+    ok: bool,
+}
+
+impl Run<'_> {
+    fn note(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        eprintln!("apply: {text}");
+        self.log.push(text);
+    }
+
+    fn step(&mut self, what: &str, program: &str, args: &[&str]) -> bool {
+        let out = self.sys.run(program, args);
+        if !out.ok {
+            self.ok = false;
+            self.note(format!("{what} failed: {}", out.reason()));
+        }
+        out.ok
+    }
+
+    fn quiet(&self, program: &str, args: &[&str]) -> bool {
+        self.sys.run(program, args).ok
+    }
+
+    /// Brings a unit to the wanted state, restarting it when its files changed.
+    fn unit(&mut self, unit: &str, wanted: bool, changed: bool) {
+        let active = self.quiet("systemctl", &["is-active", "--quiet", unit]);
+        let enabled = self.quiet("systemctl", &["is-enabled", "--quiet", unit]);
+        if wanted {
+            if !enabled {
+                self.step(&format!("enabling {unit}"), "systemctl", &["enable", "--quiet", unit]);
+            }
+            if (!active || changed)
+                && self.step(&format!("restarting {unit}"), "systemctl", &["restart", unit]) {
+                    self.note(format!("{unit} restarted"));
+                }
+        } else if (active || enabled)
+            && self.step(&format!("stopping {unit}"), "systemctl", &["disable", "--quiet", "--now", unit]) {
+                self.note(format!("{unit} stopped and disabled"));
+            }
+    }
+}
+
+fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
+    let mut run = Run { sys, log, ok: true };
+    ensure_runtime_files(sys);
+    vpn::ensure_keys(sys, cfg, &mut |m| run.note(m));
+
+    // 1. Files.
+    backup_once(sys, render::RESOLV_CONF);
+    let files = render::render(cfg, &Runtime::default());
+    let mut changed: HashSet<Subsystem> = HashSet::new();
+    let mut unit_files_changed = false;
+    for f in &files {
+        match sys.write(&f.path, &f.content, f.mode) {
+            Ok(true) => {
+                changed.insert(f.subsystem);
+                unit_files_changed |= f.path.starts_with("/etc/systemd/system/");
+                run.note(format!("wrote {}", f.path));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                run.ok = false;
+                run.note(format!("could not write {}: {e}", f.path));
+            }
+        }
+    }
+    let wanted: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let mut stale_devices = vec![];
+    for name in sys.list(render::NETWORKD_DIR) {
+        let path = format!("{}/{name}", render::NETWORKD_DIR);
+        if name.starts_with(render::NETWORKD_PREFIX) && !wanted.contains(path.as_str()) && sys.remove(&path).unwrap_or(false) {
+            changed.insert(Subsystem::Networkd);
+            run.note(format!("removed {path}"));
+            if let Some(dev) = name.strip_prefix(render::NETWORKD_PREFIX).and_then(|n| n.strip_suffix(".netdev")) {
+                stale_devices.push(dev.to_string());
+            }
+        }
+    }
+    for path in render::OPTIONAL_FILES {
+        if !wanted.contains(path) && sys.remove(path).unwrap_or(false) {
+            changed.insert(Subsystem::Suricata);
+            unit_files_changed |= path.starts_with("/etc/systemd/system/");
+            run.note(format!("removed {path}"));
+        }
+    }
+    for tunnel in &cfg.vpn.wireguard {
+        // systemd-networkd reads the netdev (and the key it names) as its own user.
+        let netdev = format!("{}/{}{}.netdev", render::NETWORKD_DIR, render::NETWORKD_PREFIX, tunnel.interface);
+        let _ = sys.run("chgrp", &["systemd-network", &sys.path(&netdev).to_string_lossy()]);
+    }
+
+    if !sys.exec {
+        run.note("dry run: files written, no service touched");
+        return run.ok;
+    }
+
+    // 2. Kernel settings and the firewall come first, so nothing below is ever
+    //    reachable unfiltered.
+    if changed.contains(&Subsystem::Sysctl) {
+        run.step("loading kernel settings", "sysctl", &["-q", "-p", render::SYSCTL_CONF]);
+    }
+    if unit_files_changed {
+        run.step("reloading systemd units", "systemctl", &["daemon-reload"]);
+    }
+    if changed.contains(&Subsystem::System) {
+        run.step("setting hostname", "hostname", &["-F", render::HOSTNAME_FILE]);
+    }
+    if !run.step("loading firewall", "nft", &["-f", render::NFTABLES_CONF]) {
+        run.note("The firewall was NOT loaded; fix this before trusting the router.");
+    }
+    run.unit("nftables.service", true, false);
+
+    // 3. Interfaces.
+    take_over_networking(&mut run);
+    let networkd_active = run.quiet("systemctl", &["is-active", "--quiet", "systemd-networkd.service"]);
+    run.unit("systemd-networkd.service", true, false);
+    if networkd_active && changed.contains(&Subsystem::Networkd) {
+        for dev in &stale_devices {
+            if sys.exists(&format!("/sys/class/net/{dev}")) {
+                run.step(&format!("removing interface {dev}"), "ip", &["link", "delete", dev]);
+            }
+        }
+        run.step("reloading network configuration", "networkctl", &["reload"]);
+        for zone in cfg.zones() {
+            if sys.exists(&format!("/sys/class/net/{}", zone.ifname)) {
+                let _ = sys.run("networkctl", &["reconfigure", &zone.ifname]);
+            }
+        }
+        run.note("network configuration reloaded");
+    }
+    wait_for_interfaces(sys, cfg);
+
+    // 4. The full ruleset, now that devices exist.
+    load_live_ruleset(sys, cfg, run.log);
+
+    // 5. Services.
+    run.unit("unbound.service", true, changed.contains(&Subsystem::Unbound));
+    run.unit("dnsmasq.service", true, changed.contains(&Subsystem::Dnsmasq));
+    run.unit("nmbd.service", false, false);
+    run.unit("smbd.service", cfg.samba.enabled, changed.contains(&Subsystem::Samba));
+    if cfg.ids.enabled {
+        let have_rules = sys.exists("/var/lib/suricata/rules/suricata.rules");
+        if !have_rules || changed.contains(&Subsystem::Suricata) {
+            run.note("updating intrusion-detection rules (this can take a minute)");
+            if !sys.run("suricata-update", &["--no-test", "--no-reload"]).ok && !have_rules {
+                run.ok = false;
+                run.note("could not download detection rules; Suricata will not start until `suricata-update` succeeds");
+            }
+        }
+    }
+    run.unit("suricata.service", cfg.ids.enabled, changed.contains(&Subsystem::Suricata));
+    run.ok
+}
+
+/// One-time hand-over from Debian's ifupdown (or NetworkManager) to
+/// systemd-networkd. The previous `/etc/network/interfaces` is kept beside it.
+fn take_over_networking(run: &mut Run) {
+    if run.sys.read(INTERFACES).is_some_and(|t| !t.contains(MARK)) {
+        if run.quiet("systemctl", &["is-active", "--quiet", "networking.service"]) {
+            run.step("stopping ifupdown", "systemctl", &["stop", "networking.service"]);
+        }
+        backup_once(run.sys, INTERFACES);
+        let ours = format!("{MARK}: interfaces are configured by systemd-networkd.\n# The previous file is saved as interfaces{BACKUP_SUFFIX}.\nauto lo\niface lo inet loopback\n");
+        match run.sys.write(INTERFACES, &ours, 0o644) {
+            Ok(_) => run.note("took over network configuration from ifupdown"),
+            Err(e) => run.note(format!("could not rewrite {INTERFACES}: {e}")),
+        }
+    }
+    for unit in ["NetworkManager.service", "dhcpcd.service", "systemd-resolved.service"] {
+        if run.quiet("systemctl", &["is-active", "--quiet", unit]) || run.quiet("systemctl", &["is-enabled", "--quiet", unit]) {
+            run.step(&format!("disabling {unit}"), "systemctl", &["disable", "--quiet", "--now", unit]);
+            run.note(format!("{unit} disabled (Lignite manages this instead)"));
+        }
+    }
+}
+
+const BACKUP_SUFFIX: &str = ".pre-lignite";
+const INTERFACES: &str = "/etc/network/interfaces";
+const MARK: &str = "# Managed by Lignite";
+
+/// Keeps the first non-Lignite version of a file so it can be put back.
+fn backup_once(sys: &Sys, path: &str) {
+    let backup = format!("{path}{BACKUP_SUFFIX}");
+    if let Some(text) = sys.read(path).filter(|t| !t.contains("Generated by Lignite") && !t.contains(MARK)) {
+        if !sys.exists(&backup) {
+            let _ = sys.write(&backup, &text, 0o644);
+        }
+    }
+}
+
+fn restore_backup(sys: &Sys, path: &str) -> bool {
+    let backup = format!("{path}{BACKUP_SUFFIX}");
+    match sys.read(&backup) {
+        Some(text) => sys.write(path, &text, 0o644).is_ok() && sys.remove(&backup).is_ok(),
+        None => false,
+    }
+}
+
+/// Undoes a first activation: removes Lignite's firewall and interfaces and
+/// gives the machine back to the network setup it had before.
+fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
+    let mut run = Run { sys, log, ok: true };
+    let cfg = load_config(sys).ok();
+    let mut created = vec![];
+    for name in sys.list(render::NETWORKD_DIR) {
+        if let Some(rest) = name.strip_prefix(render::NETWORKD_PREFIX) {
+            if let Some(dev) = rest.strip_suffix(".netdev") {
+                created.push(dev.to_string());
+            }
+            let _ = sys.remove(&format!("{}/{name}", render::NETWORKD_DIR));
+        }
+    }
+    let restored = restore_backup(sys, INTERFACES);
+    restore_backup(sys, render::RESOLV_CONF);
+    if !sys.exec {
+        run.note("dry run: files restored, no service touched");
+        return run.ok;
+    }
+    for unit in ["suricata.service", "smbd.service", "dnsmasq.service", "unbound.service"] {
+        run.unit(unit, false, false);
+    }
+    let _ = sys.run("nft", &["delete", "table", "inet", "lignite"]);
+    run.unit("nftables.service", false, false);
+    run.unit("systemd-networkd.service", false, false);
+    let _ = sys.run("systemctl", &["stop", "systemd-networkd.socket"]);
+    for dev in &created {
+        let _ = sys.run("ip", &["link", "delete", dev]);
+    }
+    for zone in cfg.iter().flat_map(|c| c.zones()) {
+        let _ = sys.run("ip", &["-4", "addr", "flush", "dev", &zone.ifname, "scope", "global"]);
+    }
+    if restored {
+        if run.step("restarting ifupdown", "systemctl", &["restart", "networking.service"]) {
+            run.note("previous network configuration restored");
+        }
+    } else {
+        run.note("no earlier network configuration was saved; interfaces are left unconfigured");
+    }
+    run.ok
+}
+
+fn wait_for_interfaces(sys: &Sys, cfg: &Config) {
+    let names: Vec<String> = cfg.zones().into_iter().map(|z| z.ifname).collect();
+    for _ in 0..20 {
+        if names.iter().all(|n| sys.exists(&format!("/sys/class/net/{n}"))) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+fn load_live_ruleset(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
+    let rt = Runtime {
+        flow_devices: cfg.flow_candidates().into_iter().filter(|d| sys.exists(&format!("/sys/class/net/{d}"))).collect(),
+        portal_sessions: portal_sessions(sys).into_iter().collect(),
+    };
+    let out = sys.run_input("nft", &["-f", "-"], Some(&render::live_ruleset(cfg, &rt)));
+    if !out.ok {
+        log.push(format!("full ruleset not loaded ({}); the boot ruleset stays active, without flow offload", out.reason()));
+    }
+    out.ok
+}
+
+/// Signed-in captive-portal clients and the seconds they have left.
+pub fn portal_sessions(sys: &Sys) -> HashMap<Ipv4Addr, u64> {
+    let stored: HashMap<String, u64> = sys.read(PORTAL_SESSIONS_PATH).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let t = now();
+    stored.into_iter().filter_map(|(ip, expiry)| Some((ip.parse().ok()?, expiry.checked_sub(t).filter(|s| *s > 0)?))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> Sys {
+        let dir = std::env::temp_dir().join(format!("lignite-apply-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Sys::new(Some(dir), false)
+    }
+
+    #[test]
+    fn apply_confirm_and_rollback_in_a_scratch_root() {
+        let sys = scratch("flow");
+        let first = Config::demo();
+
+        // First apply is provisional as well: letting it lapse hands the
+        // machine back to the setup that was there before.
+        sys.write("/etc/network/interfaces", "auto eno1\niface eno1 inet dhcp\n", 0o644).unwrap();
+        sys.write("/etc/resolv.conf", "nameserver 192.0.2.53\n", 0o644).unwrap();
+        let out = apply(&sys, &first, Some(60)).unwrap();
+        assert!(out.ok && out.generation == 1 && out.confirm_seconds > 0);
+        assert_eq!(load_state(&sys).pending.unwrap().previous_generation, PRE_LIGNITE);
+        assert!(sys.read("/etc/resolv.conf").unwrap().contains("127.0.0.1"));
+        let mut state = load_state(&sys);
+        state.pending.as_mut().unwrap().deadline = now() - 1;
+        save_state(&sys, &state).unwrap();
+        let out = rollback_if_expired(&sys).unwrap().expect("first activation is undone");
+        assert_eq!(out.generation, 1);
+        assert!(!load_state(&sys).applied);
+        assert_eq!(sys.read("/etc/resolv.conf").unwrap(), "nameserver 192.0.2.53\n");
+        assert!(sys.list("/etc/systemd/network").is_empty());
+
+        // Apply again and keep it this time.
+        let out = apply(&sys, &first, Some(60)).unwrap();
+        assert_eq!(out.generation, 2);
+        confirm(&sys).unwrap();
+        assert!(sys.read("/etc/nftables.conf").unwrap().contains("rule:01"));
+        assert!(sys.exists("/etc/systemd/network/10-lignite-enp1s0f1.30.netdev"));
+
+        // Second apply removes a VLAN and is provisional.
+        let mut second = first.clone();
+        second.networks.retain(|n| n.name != "IoT");
+        second.rules.retain(|r| r.source != "IoT");
+        let out = apply(&sys, &second, Some(60)).unwrap();
+        assert!(out.generation == 3 && out.confirm_seconds > 0);
+        assert!(!sys.exists("/etc/systemd/network/10-lignite-enp1s0f1.30.netdev"));
+        assert_eq!(load_state(&sys).pending.unwrap().previous_generation, 2);
+        assert!(rollback_if_expired(&sys).unwrap().is_none(), "window still open");
+
+        // Let the window lapse: the first configuration comes back as generation 3.
+        let mut state = load_state(&sys);
+        state.pending.as_mut().unwrap().deadline = now() - 1;
+        save_state(&sys, &state).unwrap();
+        let out = rollback_if_expired(&sys).unwrap().expect("expired window rolls back");
+        assert_eq!(out.generation, 4);
+        assert_eq!(load_config(&sys).unwrap(), first);
+        assert!(sys.exists("/etc/systemd/network/10-lignite-enp1s0f1.30.netdev"));
+        assert!(load_state(&sys).pending.is_none());
+
+        // A confirmed change sticks.
+        apply(&sys, &second, Some(60)).unwrap();
+        confirm(&sys).unwrap();
+        assert!(rollback_if_expired(&sys).unwrap().is_none());
+        assert_eq!(load_config(&sys).unwrap(), second);
+
+        // Invalid configurations never reach the disk.
+        let mut bad = second.clone();
+        bad.networks[1].management = false;
+        let err = apply(&sys, &bad, None).unwrap_err();
+        assert!(err.downcast_ref::<Invalid>().is_some());
+        assert_eq!(load_config(&sys).unwrap(), second);
+        let _ = std::fs::remove_dir_all(&sys.root);
+    }
+}

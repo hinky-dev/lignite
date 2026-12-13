@@ -1,0 +1,201 @@
+# Lignite
+
+A router you build yourself: a minimal Debian 13 install, the packages Debian
+already ships for each job, and one Rust program that configures them from a
+single document and serves a web console.
+
+Lignite does not implement a firewall, a DNS server or a VPN. It writes the
+configuration for the ones in Debian and tells them to reload.
+
+| Need | Provided by (Debian package) | Lignite's part |
+|---|---|---|
+| Firewall, NAT, port forwards | `nftables` | generates one `inet lignite` table, loaded atomically |
+| Interfaces, VLANs | `systemd-networkd` | generates `.network` / `.netdev` units |
+| DHCP, local names | `dnsmasq` | generates `/etc/dnsmasq.d/lignite.conf` |
+| DNS resolution | `unbound` (recursive + DNSSEC, or DNS-over-TLS forwarding) | generates a drop-in; dnsmasq forwards to it |
+| Ad / tracker blocking (Pi-hole style) | `dnsmasq` answers from a block list | downloads lists from their publishers, merges them, keeps statistics |
+| VPN | WireGuard (kernel) via `systemd-networkd` | generates tunnels and peers, creates keys |
+| IDS / IPS | `suricata`, `suricata-update` | chooses interfaces (IDS) or the netfilter queue (IPS), reads alerts |
+| File sharing | `samba` | generates `smb.conf` |
+| Captive portal | `nftables` set + redirect | serves the splash page, adds clients to the set |
+
+Target hardware: Dell OptiPlex 5060 SFF (i5-8500, 16 GB) with an Intel
+X550-T2. The X550 uses the in-kernel `ixgbe` driver, so no extra packages are
+needed; the installer proposes its two ports as WAN and LAN.
+
+## Install
+
+On a minimal Debian 13 (no desktop, SSH server only), in a root shell (`su -`;
+a minimal install has no `sudo` if you set a root password):
+
+```bash
+apt-get install -y curl
+```
+
+```bash
+curl -fsSL https://github.com/hinky-dev/lignite/releases/latest/download/install.sh -o install.sh
+```
+
+```bash
+bash install.sh
+```
+
+The installer ([install/install.sh](install/install.sh)):
+
+1. installs the packages above from Debian's own archive, without letting
+   them start with their stock configuration;
+2. downloads the `lignite` binary from the latest
+   [GitHub release](https://github.com/hinky-dev/lignite/releases) and checks
+   it against the release's `SHA256SUMS`;
+3. asks which interface is WAN and which is LAN, writes a starter
+   configuration, sets the console password, and starts the daemon.
+
+**It does not change your network.** Until you apply, interfaces, firewall,
+DHCP and DNS are untouched. Note that during this window the console listens
+on port 8443 of whatever network the machine is on, protected only by its
+password; do the install on a trusted network.
+
+Then activate (as root):
+
+```bash
+lignite apply
+```
+
+Every apply is commit-confirm: press Enter within 90 seconds to keep it. If
+you cannot (the change cut off your session), the previous configuration
+comes back by itself. For the very first apply, "previous" is the Debian
+network setup the installer found.
+
+After that the console is at `https://<LAN address>:8443` (self-signed
+certificate), reachable from networks marked for management only.
+
+### Non-interactive install
+
+```bash
+LIGNITE_WAN=enp1s0f0 LIGNITE_LAN=enp1s0f1 LIGNITE_LAN_ADDR=192.168.10.1/24 LIGNITE_PASSWORD='…' bash install.sh
+```
+
+Other settings: `LIGNITE_VERSION=v0.1.0` installs a specific release,
+`LIGNITE_BINARY=/path/to/lignite` installs a binary you copied over yourself,
+and `LIGNITE_BASE_URL` downloads from another HTTPS location such as a
+CloudFront distribution. Should the repository ever be private again, set
+`LIGNITE_GITHUB_TOKEN` to a token with read access and the installer
+downloads through GitHub's API instead.
+
+## How it works
+
+```
+/etc/lignite/config.json ──validate──▶ render ──▶ nftables.conf, 10-lignite-*.network,
+        ▲                                         dnsmasq, unbound, smb.conf, suricata drop-in
+        │                                                    │
+   web console / CLI                               nft -f, networkctl, systemctl
+```
+
+* **One document.** Everything is in `config.json`
+  ([schema](docs/API.md#config)). Networks double as firewall zones; rules
+  refer to zones and, optionally, named hosts.
+* **Validation first.** Nothing is written while an error stands: unknown
+  zones, overlapping subnets, a change that would remove all management
+  access, and any string that could smuggle directives into a generated file
+  are all rejected.
+* **Generations.** Each apply stores a numbered copy under
+  `/var/lib/lignite/generations/`. `lignite rollback` returns to the one
+  before.
+* **Boot.** `/etc/nftables.conf` holds a complete ruleset that names no
+  devices, so the firewall is up before the network. Once interfaces exist the
+  daemon loads the same policy plus the flowtable (software fast path) and
+  current portal sessions.
+* **Default policy.** Forwarding and input are default-drop. LAN-side
+  networks get DNS and DHCP from the router; the console and SSH are only
+  opened on networks with `management: true`.
+
+### Layout
+
+| Path | What |
+|---|---|
+| [crates/lignite-core](crates/lignite-core) | config model, validation, generators. No I/O. |
+| [crates/lignite](crates/lignite) | the `lignite` binary: daemon, API, apply engine, CLI |
+| [ui](ui) | the web console (SolidJS + Three.js), embedded into the binary at build time |
+| [install/install.sh](install/install.sh) | bootstrap installer |
+| [scripts/build-release.sh](scripts/build-release.sh) | builds the release files |
+| [docs/API.md](docs/API.md) | management API and config schema |
+
+The management daemon, API, apply engine and CLI are Rust. The console that
+runs in the browser is the SolidJS/Three.js mockup, kept as designed and wired
+to the API; it is compiled to static files and embedded in the Rust binary, so
+the router runs no Node.js.
+
+## Command line
+
+```
+lignite status                 what is applied, what is pending
+lignite interfaces             physical network cards
+lignite check [FILE]           validate a configuration
+lignite render [--out DIR]     show the files a configuration generates
+lignite apply [FILE]           activate, then wait for confirmation
+lignite confirm | rollback
+lignite passwd                 set the console password
+lignite blocklists             download the DNS blocklists now
+lignite smb-user add NAME      create a file-sharing account
+```
+
+`--root DIR` makes any command work on a scratch directory, and `--dry-run`
+writes files without running a system command.
+
+## Develop
+
+```bash
+cd ui && npm ci && npm run build && cd ..
+```
+
+```bash
+cargo test
+```
+
+```bash
+cargo run -- daemon --demo --http 127.0.0.1:8080
+```
+
+Demo mode serves the console with a sample four-zone configuration and
+invented traffic, needs no login, writes only under `./dev-root`, and runs no
+system command. `cargo test` includes a test that loads the generated rulesets
+with the real `nft` inside a throwaway network namespace.
+
+Release files (`dist/`):
+
+```bash
+scripts/build-release.sh
+```
+
+Pushing a `v*` tag to `hinky-dev/lignite` runs the same build in a Debian 13
+container and attaches the files to a GitHub release
+([workflow](.github/workflows/release.yml)). To serve releases from CloudFront
+instead, build with `RELEASE_BASE_URL=https://<distribution>/<path>` and sync
+`dist/` to the bucket behind it.
+
+## Status and limits
+
+Version 0.1. The configuration model, validation, generators, apply/rollback
+engine, API and console are implemented and tested on a development machine.
+**Nothing has run on the target hardware or on Debian 13 yet**; expect to
+adjust details on first boot. Known gaps:
+
+* **IPv4 only.** IPv6 is not routed (forwarding is off and there is no
+  RA/DHCPv6-PD). ICMPv6 needed for the router itself is allowed.
+* **Suricata** is started with Debian's stock `suricata.yaml` plus
+  command-line overrides; the override syntax and the default IPS drop groups
+  need checking against a running Suricata 7.
+* **Release signing.** The installer verifies a SHA-256 published next to the
+  binary, which catches corruption but not a compromised release.
+* **The release workflow has not run yet**, so there is no release for the
+  installer to download until a `v*` tag is pushed and that build succeeds.
+* **One WAN.** No multi-WAN failover, no PPPoE, no hairpin NAT, no UPnP.
+* **Samba accounts** are created with `lignite smb-user`, not from the console.
+* **Captive portal** identifies clients by IPv4 address and redirects plain
+  HTTP; it does not implement the RFC 8908 API.
+* **Console TLS** is a self-signed certificate generated on first start.
+
+## License
+
+No license has been chosen yet. Until one is added, the code is published for
+reading only and all rights are reserved.

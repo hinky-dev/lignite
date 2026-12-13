@@ -1,0 +1,604 @@
+//! Configuration checks. Nothing is rendered or applied while an error stands.
+
+use crate::config::*;
+use crate::net::*;
+use serde::Serialize;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Issue {
+    pub severity: Severity,
+    pub path: String,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct Report(Vec<Issue>);
+
+impl Report {
+    fn error(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.0.push(Issue {
+            severity: Severity::Error,
+            path: path.into(),
+            message: message.into(),
+        });
+    }
+    fn warn(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.0.push(Issue {
+            severity: Severity::Warning,
+            path: path.into(),
+            message: message.into(),
+        });
+    }
+}
+
+pub fn has_errors(issues: &[Issue]) -> bool {
+    issues.iter().any(|i| i.severity == Severity::Error)
+}
+
+/// Ports the router itself listens on; a port forward must not shadow them
+/// without the administrator noticing.
+const RESERVED_TCP: &[u16] = &[53, PORTAL_PORT];
+
+pub fn validate(cfg: &Config) -> Vec<Issue> {
+    let mut r = Report::default();
+
+    if cfg.version != CONFIG_VERSION {
+        r.error("version", format!("Unsupported configuration version {} (expected {CONFIG_VERSION}).", cfg.version));
+    }
+
+    system(cfg, &mut r);
+    networks(cfg, &mut r);
+    tunnels(cfg, &mut r);
+
+    let zones = cfg.zones();
+    let zone_names: HashSet<&str> = zones.iter().map(|z| z.name.as_str()).collect();
+
+    hosts(cfg, &zones, &mut r);
+    rules(cfg, &zones, &mut r);
+    dns(cfg, &mut r);
+    ids(cfg, &zone_names, &mut r);
+    samba(cfg, &zones, &mut r);
+    portal(cfg, &zones, &mut r);
+
+    r.0
+}
+
+fn system(cfg: &Config, r: &mut Report) {
+    let s = &cfg.system;
+    if !valid_hostname(&s.hostname) {
+        r.error("system.hostname", "Hostname must be a single DNS label (letters, digits, hyphens).");
+    }
+    if !valid_domain(&s.domain) {
+        r.error("system.domain", "Local domain must be a valid DNS name, such as lan or home.arpa.");
+    }
+    for (path, port) in [("system.adminPort", s.admin_port), ("system.sshPort", s.ssh_port)] {
+        if port == 0 {
+            r.error(path, "Port must be between 1 and 65535.");
+        }
+    }
+    if s.admin_port == s.ssh_port {
+        r.error("system.adminPort", "The console and SSH cannot share a port.");
+    }
+    if [53, PORTAL_PORT, UNBOUND_PORT, 445].contains(&s.admin_port) {
+        r.error("system.adminPort", "This port is used by another router service.");
+    }
+}
+
+fn networks(cfg: &Config, r: &mut Report) {
+    let mut names = HashSet::new();
+    let mut ifnames = HashSet::new();
+    let mut subnets: Vec<(usize, Cidr4)> = vec![];
+
+    if !cfg.networks.iter().any(|n| n.kind == NetworkKind::Wan) {
+        r.warn("networks", "No WAN network is defined; the router has no upstream.");
+    }
+    if cfg.networks.iter().filter(|n| n.kind == NetworkKind::Wan && n.address.is_none() || n.gateway.is_some()).count() > 1 {
+        r.warn("networks", "More than one network provides a default route; multi-WAN failover is not managed yet.");
+    }
+    if !cfg.networks.iter().any(|n| n.management) && !cfg.vpn.wireguard.iter().any(|t| t.management) {
+        r.error("networks", "No network allows management access; you would be locked out of the console and SSH.");
+    }
+
+    for (i, n) in cfg.networks.iter().enumerate() {
+        let p = format!("networks[{i}]");
+        if !valid_zone_name(&n.name) {
+            r.error(format!("{p}.name"), "Name must start with a letter and use only letters, digits, - and _ (max 24).");
+        }
+        if !names.insert(n.name.to_ascii_lowercase()) {
+            r.error(format!("{p}.name"), format!("Network name {} is used more than once.", n.name));
+        }
+        if !valid_ifname(&n.interface) {
+            r.error(format!("{p}.interface"), "Not a valid interface name.");
+            continue;
+        }
+        if let Some(v) = n.vlan {
+            if !(1..=4094).contains(&v) {
+                r.error(format!("{p}.vlan"), "VLAN id must be between 1 and 4094.");
+            }
+        }
+        let ifname = n.ifname();
+        if !valid_ifname(&ifname) {
+            r.error(format!("{p}.vlan"), format!("Interface name {ifname} is longer than 15 characters."));
+        }
+        if !ifnames.insert(ifname.clone()) {
+            r.error(format!("{p}.interface"), format!("{ifname} carries more than one network."));
+        }
+        if let Some(mtu) = n.mtu {
+            if !(576..=9216).contains(&mtu) {
+                r.error(format!("{p}.mtu"), "MTU must be between 576 and 9216.");
+            }
+        }
+
+        match (&n.address, n.kind) {
+            (None, NetworkKind::Lan) => r.error(format!("{p}.address"), "A local network needs a static address, such as 192.168.10.1/24."),
+            (None, NetworkKind::Wan) => {
+                if n.gateway.is_some() {
+                    r.error(format!("{p}.gateway"), "A gateway only applies to a static address.");
+                }
+            }
+            (Some(a), _) => match Cidr4::parse(a) {
+                None => r.error(format!("{p}.address"), "Address must be IPv4 CIDR, such as 192.168.10.1/24."),
+                Some(c) => {
+                    if !c.is_host_address() || c.prefix < 8 {
+                        r.error(format!("{p}.address"), "Use the router's own address inside the subnet, not the network or broadcast address.");
+                    }
+                    for (j, other) in &subnets {
+                        if c.overlaps(other) {
+                            r.error(format!("{p}.address"), format!("Subnet overlaps with {}.", cfg.networks[*j].name));
+                        }
+                    }
+                    subnets.push((i, c));
+                    if let Some(g) = &n.gateway {
+                        match parse_ipv4(g) {
+                            Some(ip) if c.contains(ip) && ip != c.addr => {}
+                            _ => r.error(format!("{p}.gateway"), "Gateway must be another address inside this network's subnet."),
+                        }
+                    }
+                    if n.kind == NetworkKind::Wan && n.gateway.is_none() {
+                        r.warn(format!("{p}.gateway"), "Static WAN without a gateway: no default route will exist.");
+                    }
+                }
+            },
+        }
+        if n.kind == NetworkKind::Lan && n.gateway.is_some() {
+            r.error(format!("{p}.gateway"), "Only a WAN network takes a gateway.");
+        }
+
+        if let Some(d) = &n.dhcp {
+            let dp = format!("{p}.dhcp");
+            if n.kind == NetworkKind::Wan {
+                r.error(&dp, "A DHCP server cannot run on a WAN network.");
+            }
+            if !(1..=24 * 365).contains(&d.lease_hours) {
+                r.error(format!("{dp}.leaseHours"), "Lease time must be between 1 hour and 1 year.");
+            }
+            match (parse_ipv4(&d.start), parse_ipv4(&d.end), n.cidr()) {
+                (Some(s), Some(e), Some(c)) => {
+                    if !c.contains(s) || !c.contains(e) {
+                        r.error(&dp, "DHCP range must lie inside the network's subnet.");
+                    } else if u32::from(s) > u32::from(e) {
+                        r.error(&dp, "DHCP range start is after its end.");
+                    } else if u32::from(s) <= u32::from(c.addr) && u32::from(c.addr) <= u32::from(e) {
+                        r.error(&dp, "DHCP range must not include the router's own address.");
+                    }
+                }
+                (None, _, _) | (_, None, _) => r.error(&dp, "DHCP range start and end must be IPv4 addresses."),
+                _ => {}
+            }
+        }
+        if n.kind == NetworkKind::Wan && n.management {
+            r.warn(format!("{p}.management"), "The console and SSH will be reachable from the internet.");
+        }
+    }
+}
+
+fn tunnels(cfg: &Config, r: &mut Report) {
+    let mut names: HashSet<String> = cfg.networks.iter().map(|n| n.name.to_ascii_lowercase()).collect();
+    let mut ifnames: HashSet<String> = cfg.networks.iter().map(|n| n.ifname()).collect();
+    let mut ports = HashSet::new();
+    for (i, t) in cfg.vpn.wireguard.iter().enumerate() {
+        let p = format!("vpn.wireguard[{i}]");
+        if !valid_zone_name(&t.name) {
+            r.error(format!("{p}.name"), "Name must start with a letter and use only letters, digits, - and _.");
+        }
+        if !names.insert(t.name.to_ascii_lowercase()) {
+            r.error(format!("{p}.name"), format!("Name {} is already used by another network or tunnel.", t.name));
+        }
+        if !valid_ifname(&t.interface) {
+            r.error(format!("{p}.interface"), "Not a valid interface name.");
+        } else if !ifnames.insert(t.interface.clone()) {
+            r.error(format!("{p}.interface"), format!("Interface {} is already in use.", t.interface));
+        }
+        let cidr = Cidr4::parse(&t.address);
+        match cidr {
+            Some(c) if c.is_host_address() => {
+                for n in &cfg.networks {
+                    if n.cidr().is_some_and(|o| o.overlaps(&c)) {
+                        r.error(format!("{p}.address"), format!("Tunnel subnet overlaps with {}.", n.name));
+                    }
+                }
+            }
+            _ => r.error(format!("{p}.address"), "Tunnel address must be IPv4 CIDR, such as 10.90.0.1/24."),
+        }
+        if t.listen_port == 0 || !ports.insert(t.listen_port) {
+            r.error(format!("{p}.listenPort"), "Listen port must be unique and between 1 and 65535.");
+        }
+        let mut keys = HashSet::new();
+        for (j, peer) in t.peers.iter().enumerate() {
+            let pp = format!("{p}.peers[{j}]");
+            if safe_text(&peer.name, 48).is_empty() {
+                r.error(format!("{pp}.name"), "Give this peer a name.");
+            }
+            if !valid_wg_key(&peer.public_key) {
+                r.error(format!("{pp}.publicKey"), "Not a WireGuard public key.");
+            } else if !keys.insert(&peer.public_key) {
+                r.error(format!("{pp}.publicKey"), "This key is already used by another peer on the tunnel.");
+            }
+            if peer.allowed_ips.is_empty() {
+                r.error(format!("{pp}.allowedIps"), "A peer needs at least one allowed address.");
+            }
+            for a in &peer.allowed_ips {
+                if Cidr4::parse(a).is_none() {
+                    r.error(format!("{pp}.allowedIps"), format!("{a} is not IPv4 CIDR (for one client use /32)."));
+                }
+            }
+            if let Some(e) = &peer.endpoint {
+                let ok = e.rsplit_once(':').is_some_and(|(h, port)| {
+                    (valid_domain(h) || parse_ipv4(h).is_some()) && Ports::parse(port).is_some_and(|p| matches!(p, Ports::Single(_)))
+                });
+                if !ok {
+                    r.error(format!("{pp}.endpoint"), "Endpoint must be host:port.");
+                }
+            }
+        }
+    }
+}
+
+fn hosts(cfg: &Config, zones: &[Zone], r: &mut Report) {
+    let mut ids = HashSet::new();
+    let mut addrs = HashSet::new();
+    let mut macs = HashSet::new();
+    for (i, h) in cfg.hosts.iter().enumerate() {
+        let p = format!("hosts[{i}]");
+        if !valid_id(&h.id) || !ids.insert(&h.id) {
+            r.error(format!("{p}.id"), "Host id must be unique and use letters, digits, - and _.");
+        }
+        if h.name.trim().is_empty() || h.name.len() > 64 {
+            r.error(format!("{p}.name"), "Host name is required (max 64 characters).");
+        }
+        if !h.position.iter().all(|v| v.is_finite()) {
+            r.error(format!("{p}.position"), "Position must be finite numbers.");
+        }
+        let ip = parse_ipv4(&h.address);
+        if ip.is_none() {
+            r.error(format!("{p}.address"), "Host address must be a single IPv4 address.");
+        } else if !addrs.insert(&h.address) {
+            r.error(format!("{p}.address"), format!("Address {} belongs to more than one host.", h.address));
+        }
+        let zone = zones.iter().find(|z| z.name == h.zone);
+        match zone {
+            None => r.error(format!("{p}.zone"), format!("Unknown network {}.", h.zone)),
+            Some(z) => {
+                if let (Some(ip), Some(c), true) = (ip, z.cidr, z.kind != ZoneKind::Wan) {
+                    if !c.contains(ip) {
+                        r.warn(format!("{p}.address"), format!("{} is outside {}'s subnet {}.", h.address, z.name, c.network_string()));
+                    }
+                }
+            }
+        }
+        if let Some(mac) = &h.mac {
+            if !valid_mac(mac) {
+                r.error(format!("{p}.mac"), "MAC address must look like aa:bb:cc:dd:ee:ff.");
+            } else if !macs.insert(mac.to_ascii_lowercase()) {
+                r.error(format!("{p}.mac"), "This MAC address is reserved for another host.");
+            }
+            if zone.is_some_and(|z| !z.dhcp) {
+                r.warn(format!("{p}.mac"), "This host's network has no DHCP server, so the reservation has no effect.");
+            }
+        }
+    }
+}
+
+fn rules(cfg: &Config, zones: &[Zone], r: &mut Report) {
+    let mut ids = HashSet::new();
+    let mut forwards = HashSet::new();
+    let kind = |name: &str| zones.iter().find(|z| z.name == name).map(|z| z.kind);
+    for (i, rule) in cfg.rules.iter().enumerate() {
+        let p = format!("rules[{i}]");
+        if !valid_id(&rule.id) || !ids.insert(&rule.id) {
+            r.error(format!("{p}.id"), "Rule id must be unique and use letters, digits, - and _.");
+        }
+        if rule.name.trim().is_empty() || rule.name.len() > 100 {
+            r.error(format!("{p}.name"), "Rule name is required (max 100 characters).");
+        }
+        for (side, zone) in [("source", &rule.source), ("destination", &rule.destination)] {
+            if zone != ANY && kind(zone).is_none() {
+                r.error(format!("{p}.{side}"), format!("Unknown network {zone}."));
+            }
+        }
+        for (side, addr, host) in [
+            ("source", &rule.source_address, &rule.source_host),
+            ("destination", &rule.destination_address, &rule.destination_host),
+        ] {
+            if let Some(a) = addr {
+                if parse_ipv4_or_cidr(a).is_none() {
+                    r.error(format!("{p}.{side}Address"), "Address must be IPv4 or IPv4 CIDR.");
+                }
+            }
+            if let Some(id) = host {
+                match cfg.hosts.iter().find(|h| &h.id == id) {
+                    None => r.error(format!("{p}.{side}Host"), format!("Rule refers to a host that no longer exists ({id}).")),
+                    Some(h) => {
+                        if addr.as_deref() != Some(h.address.as_str()) {
+                            r.error(format!("{p}.{side}Address"), format!("Address is out of date for host {}.", h.name));
+                        }
+                    }
+                }
+            }
+        }
+        let ports = Ports::parse(&rule.port);
+        match (rule.protocol, ports) {
+            (_, None) => r.error(format!("{p}.port"), "Port must be Any, a port (443) or a range (8000-8100)."),
+            (Protocol::Any | Protocol::Icmp, Some(Ports::Single(_) | Ports::Range(..))) => {
+                r.error(format!("{p}.port"), "A port only applies to TCP or UDP.")
+            }
+            _ => {}
+        }
+        if let Some(nat) = &rule.nat {
+            let np = format!("{p}.nat");
+            if kind(&rule.source) != Some(ZoneKind::Wan) {
+                r.error(&np, "A port forward needs a WAN network as its source.");
+            }
+            if matches!(kind(&rule.destination), Some(ZoneKind::Wan) | None) {
+                r.error(&np, "A port forward needs a local network as its destination.");
+            }
+            if !matches!(rule.protocol, Protocol::Tcp | Protocol::Udp) || rule.action != Action::Allow {
+                r.error(&np, "A port forward must be an Allow rule for TCP or UDP.");
+            }
+            if !rule.destination_address.as_deref().is_some_and(|a| parse_ipv4(a).is_some()) {
+                r.error(&np, "A port forward needs a single destination host address.");
+            }
+            if !matches!(ports, Some(Ports::Single(_))) {
+                r.error(format!("{p}.port"), "A port forward needs a single internal port.");
+            }
+            if nat.public_address != ANY && parse_ipv4(&nat.public_address).is_none() {
+                r.error(format!("{np}.publicAddress"), "Public address must be IPv4 or Any.");
+            }
+            match Ports::parse(&nat.public_port) {
+                Some(Ports::Single(port)) => {
+                    if rule.enabled && !forwards.insert((rule.protocol, nat.public_address.clone(), port)) {
+                        r.error(format!("{np}.publicPort"), "Another enabled port forward already uses this public port.");
+                    }
+                    if rule.protocol == Protocol::Tcp && (RESERVED_TCP.contains(&port) || port == cfg.system.admin_port || port == cfg.system.ssh_port) {
+                        r.warn(format!("{np}.publicPort"), format!("Public port {port} is also used by the router itself on some networks."));
+                    }
+                }
+                _ => r.error(format!("{np}.publicPort"), "Public port must be a single port between 1 and 65535."),
+            }
+        }
+        if rule.enabled
+            && rule.action == Action::Allow
+            && kind(&rule.source) == Some(ZoneKind::Wan)
+            && rule.source_address.is_none()
+            && rule.nat.is_none()
+            && rule.destination != rule.source
+        {
+            r.warn(&p, "This allows unsolicited traffic from the whole internet into a local network.");
+        }
+    }
+}
+
+fn dns(cfg: &Config, r: &mut Report) {
+    let d = &cfg.dns;
+    if d.mode == DnsMode::Forward && d.forwarders.is_empty() {
+        r.error("dns.forwarders", "Forwarding mode needs at least one upstream resolver.");
+    }
+    for (i, f) in d.forwarders.iter().enumerate() {
+        if parse_ipv4(&f.address).is_none() {
+            r.error(format!("dns.forwarders[{i}].address"), "Resolver must be an IPv4 address.");
+        }
+        if let Some(n) = &f.tls_name {
+            if !valid_domain(n) {
+                r.error(format!("dns.forwarders[{i}].tlsName"), "TLS name must be the resolver's certificate host name.");
+            }
+        }
+    }
+    let with_tls = d.forwarders.iter().filter(|f| f.tls_name.is_some()).count();
+    if d.mode == DnsMode::Forward && with_tls != 0 && with_tls != d.forwarders.len() {
+        r.error("dns.forwarders", "Either every resolver uses TLS or none does.");
+    }
+    for (i, l) in d.blocking.lists.iter().enumerate() {
+        let ok = l.url.len() <= 500
+            && (l.url.starts_with("https://") || l.url.starts_with("http://"))
+            && l.url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\'' | b'\\' | b'`' | b'<' | b'>'));
+        if !ok {
+            r.error(format!("dns.blocking.lists[{i}].url"), "List URL must be an http(s) URL.");
+        } else if l.url.starts_with("http://") {
+            r.warn(format!("dns.blocking.lists[{i}].url"), "This list is fetched without TLS and could be altered in transit.");
+        }
+    }
+    for (name, list) in [("allow", &d.blocking.allow), ("deny", &d.blocking.deny)] {
+        for (i, dom) in list.iter().enumerate() {
+            if !valid_domain(dom) {
+                r.error(format!("dns.blocking.{name}[{i}]"), format!("{dom} is not a valid domain name."));
+            }
+        }
+    }
+    for (i, rec) in d.records.iter().enumerate() {
+        if !valid_domain(&rec.name) {
+            r.error(format!("dns.records[{i}].name"), "Record name must be a valid DNS name.");
+        }
+        if parse_ipv4(&rec.address).is_none() {
+            r.error(format!("dns.records[{i}].address"), "Record address must be IPv4.");
+        }
+    }
+}
+
+fn ids(cfg: &Config, zone_names: &HashSet<&str>, r: &mut Report) {
+    let i = &cfg.ids;
+    for (n, z) in i.networks.iter().enumerate() {
+        if !zone_names.contains(z.as_str()) {
+            r.error(format!("ids.networks[{n}]"), format!("Unknown network {z}."));
+        }
+    }
+    for (n, expr) in i.drop.iter().enumerate() {
+        let ok = !expr.is_empty()
+            && expr.len() <= 120
+            && expr.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'-' | b'_' | b'*' | b' ' | b'/'));
+        if !ok {
+            r.error(format!("ids.drop[{n}]"), "Use suricata-update match syntax, such as group:emerging-malware.rules or a signature id.");
+        }
+    }
+    if !i.enabled {
+        return;
+    }
+    match i.mode {
+        IdsMode::Ids if i.networks.is_empty() => r.error("ids.networks", "Choose at least one network to monitor."),
+        IdsMode::Ips if cfg.firewall.flow_offload => {
+            r.warn("firewall.flowOffload", "Inline inspection needs every packet, so flow offload is switched off while IPS is enabled.")
+        }
+        _ => {}
+    }
+}
+
+fn samba(cfg: &Config, zones: &[Zone], r: &mut Report) {
+    let s = &cfg.samba;
+    let ok_group = !s.workgroup.is_empty() && s.workgroup.len() <= 15 && s.workgroup.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !ok_group {
+        r.error("samba.workgroup", "Workgroup must be 1–15 letters, digits, - or _.");
+    }
+    for (i, z) in s.networks.iter().enumerate() {
+        match zones.iter().find(|x| &x.name == z) {
+            None => r.error(format!("samba.networks[{i}]"), format!("Unknown network {z}.")),
+            Some(x) if x.kind == ZoneKind::Wan => r.error(format!("samba.networks[{i}]"), "File sharing cannot be offered on a WAN network."),
+            _ => {}
+        }
+    }
+    if s.enabled && s.networks.is_empty() {
+        r.error("samba.networks", "Choose at least one network to share files on.");
+    }
+    let mut names = HashSet::new();
+    for (i, sh) in s.shares.iter().enumerate() {
+        let p = format!("samba.shares[{i}]");
+        let reserved = ["global", "homes", "printers", "print$", "ipc$"];
+        let ok = !sh.name.is_empty()
+            && sh.name.len() <= 32
+            && sh.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && !reserved.contains(&sh.name.to_ascii_lowercase().as_str());
+        if !ok || !names.insert(sh.name.to_ascii_lowercase()) {
+            r.error(format!("{p}.name"), "Share name must be unique: letters, digits, - and _ (max 32).");
+        }
+        if !valid_path(&sh.path) || sh.path == "/" {
+            r.error(format!("{p}.path"), "Path must be an absolute directory, such as /srv/share.");
+        } else if ["/etc", "/boot", "/proc", "/sys", "/dev", "/run", "/root", "/var/lib/lignite"].iter().any(|d| sh.path == *d || sh.path.starts_with(&format!("{d}/"))) {
+            r.error(format!("{p}.path"), "This directory holds system files and cannot be shared.");
+        }
+        for u in &sh.users {
+            if !valid_user(u) {
+                r.error(format!("{p}.users"), format!("{u} is not a valid account name."));
+            }
+        }
+        if sh.guest && !sh.read_only {
+            r.warn(&p, "Anyone on the selected networks can write to this share without a password.");
+        }
+    }
+}
+
+fn portal(cfg: &Config, zones: &[Zone], r: &mut Report) {
+    let pt = &cfg.portal;
+    for (i, z) in pt.networks.iter().enumerate() {
+        match zones.iter().find(|x| &x.name == z) {
+            None => r.error(format!("portal.networks[{i}]"), format!("Unknown network {z}.")),
+            Some(x) if x.kind != ZoneKind::Lan => r.error(format!("portal.networks[{i}]"), "The portal can only guard a local network."),
+            Some(x) if x.management && pt.enabled => r.warn(format!("portal.networks[{i}]"), format!("{z} is also a management network; its clients will have to pass the portal too.")),
+            _ => {}
+        }
+    }
+    if pt.enabled && pt.networks.is_empty() {
+        r.error("portal.networks", "Choose the network the portal guards.");
+    }
+    if !(1..=60 * 24 * 30).contains(&pt.session_minutes) {
+        r.error("portal.sessionMinutes", "Session length must be between 1 minute and 30 days.");
+    }
+    if pt.title.len() > 80 || pt.message.len() > 2000 {
+        r.error("portal.message", "Portal title or message is too long.");
+    }
+    if let Some(p) = &pt.passphrase {
+        if p.is_empty() || p.len() > 64 {
+            r.error("portal.passphrase", "Access code must be 1–64 characters.");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn errors(cfg: &Config) -> Vec<String> {
+        validate(cfg).into_iter().filter(|i| i.severity == Severity::Error).map(|i| format!("{}: {}", i.path, i.message)).collect()
+    }
+
+    #[test]
+    fn starter_and_demo_are_valid() {
+        assert_eq!(errors(&Config::starter("enp1s0f0", "enp1s0f1", "192.168.10.1/24")), Vec::<String>::new());
+        assert_eq!(errors(&Config::demo()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn lockout_and_overlap_are_errors() {
+        let mut c = Config::demo();
+        c.networks[1].management = false;
+        assert!(errors(&c).iter().any(|e| e.contains("locked out")));
+
+        let mut c = Config::demo();
+        c.networks[2].address = Some("192.168.10.129/25".into());
+        assert!(errors(&c).iter().any(|e| e.contains("overlaps")));
+    }
+
+    #[test]
+    fn injection_attempts_are_rejected() {
+        let mut c = Config::demo();
+        c.networks[1].interface = "eth0\"; drop".into();
+        c.rules[0].id = "x\" accept comment \"".into();
+        c.rules[1].port = "443; accept".into();
+        c.dns.blocking.deny = vec!["evil.com\nserver=1.2.3.4".into()];
+        c.samba.shares = vec![Share { name: "a]\n[b".into(), path: "/srv/x\npath=/etc".into(), comment: String::new(), read_only: false, guest: false, users: vec!["root;".into()] }];
+        let e = errors(&c);
+        for needle in ["networks[1].interface", "rules[0].id", "rules[1].port", "dns.blocking.deny[0]", "samba.shares[0].name", "samba.shares[0].path", "samba.shares[0].users"] {
+            assert!(e.iter().any(|m| m.starts_with(needle)), "missing {needle} in {e:?}");
+        }
+    }
+
+    #[test]
+    fn port_forward_requirements() {
+        let mut c = Config::demo();
+        c.rules.push(Rule {
+            id: "fw".into(),
+            name: "Web".into(),
+            source: "WAN".into(),
+            destination: "LAN".into(),
+            protocol: Protocol::Tcp,
+            port: "443".into(),
+            action: Action::Allow,
+            enabled: true,
+            source_host: None,
+            destination_host: Some("app-server".into()),
+            source_address: None,
+            destination_address: Some("192.168.10.20".into()),
+            nat: Some(Nat { public_address: ANY.into(), public_port: "8443".into() }),
+            log: false,
+        });
+        assert_eq!(errors(&c), Vec::<String>::new());
+        assert!(validate(&c).iter().any(|i| i.severity == Severity::Warning && i.path.ends_with("publicPort")));
+        c.rules.last_mut().unwrap().source = "Guest".into();
+        assert!(errors(&c).iter().any(|e| e.contains("WAN network as its source")));
+    }
+}

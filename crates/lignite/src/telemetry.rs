@@ -1,0 +1,419 @@
+//! Observed state: what the machine reports, as opposed to what the
+//! configuration asks for. Everything here is read-only.
+
+use crate::apply;
+use crate::sys::{now, Sys};
+use lignite_core::config::{Config, ZoneKind};
+use lignite_core::net::parse_ipv4;
+use lignite_core::render;
+use rand::Rng;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
+
+const HISTORY: usize = 120;
+const LEASES_PATH: &str = "/var/lib/misc/dnsmasq.leases";
+const EVE_PATH: &str = "/var/log/suricata/eve.json";
+
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    rx: u64,
+    tx: u64,
+    rx_bps: f64,
+    tx_bps: f64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPoint {
+    pub time: u64,
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+}
+
+/// Interface byte counters sampled on a timer, turned into rates.
+pub struct Telemetry {
+    demo: bool,
+    last: Option<Instant>,
+    samples: HashMap<String, Sample>,
+    pub history: VecDeque<HistoryPoint>,
+}
+
+impl Telemetry {
+    pub fn new(demo: bool) -> Self {
+        Self { demo, last: None, samples: HashMap::new(), history: VecDeque::new() }
+    }
+
+    pub fn sample(&mut self, sys: &Sys, cfg: &Config) {
+        let elapsed = self.last.map(|t| t.elapsed().as_secs_f64()).filter(|s| *s > 0.0);
+        self.last = Some(Instant::now());
+        let mut wan = (0.0, 0.0);
+        for z in cfg.zones() {
+            let prev = self.samples.get(&z.ifname).copied();
+            let (rx, tx) = if self.demo {
+                // Invented traffic so the console can be explored off the router.
+                let p = prev.unwrap_or_default();
+                let mut rng = rand::thread_rng();
+                let scale = if z.kind == ZoneKind::Wan { 6.0e7 } else { 2.0e7 };
+                (p.rx + (rng.gen_range(0.2..1.0) * scale) as u64, p.tx + (rng.gen_range(0.05..0.3) * scale) as u64)
+            } else {
+                let read = |name: &str| sys.read(&format!("/sys/class/net/{}/statistics/{name}", z.ifname)).and_then(|t| t.trim().parse::<u64>().ok());
+                match (read("rx_bytes"), read("tx_bytes")) {
+                    (Some(rx), Some(tx)) => (rx, tx),
+                    _ => {
+                        self.samples.remove(&z.ifname);
+                        continue;
+                    }
+                }
+            };
+            let mut s = Sample { rx, tx, ..Sample::default() };
+            if let (Some(p), Some(secs)) = (prev, elapsed) {
+                // A counter that went backwards means the interface was recreated.
+                s.rx_bps = rx.saturating_sub(p.rx) as f64 * 8.0 / secs;
+                s.tx_bps = tx.saturating_sub(p.tx) as f64 * 8.0 / secs;
+            }
+            if z.kind == ZoneKind::Wan {
+                wan.0 += s.rx_bps;
+                wan.1 += s.tx_bps;
+            }
+            self.samples.insert(z.ifname, s);
+        }
+        if self.history.len() >= HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(HistoryPoint { time: now(), rx_bps: wan.0, tx_bps: wan.1 });
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemInfo {
+    pub hostname: String,
+    pub version: &'static str,
+    pub uptime_secs: u64,
+    pub load1: f64,
+    pub mem_total_kb: u64,
+    pub mem_available_kb: u64,
+    pub cpu_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterfaceStatus {
+    pub zone: String,
+    pub kind: &'static str,
+    pub ifname: String,
+    pub present: bool,
+    pub up: bool,
+    pub speed_mbps: Option<u32>,
+    pub mac: Option<String>,
+    pub addresses: Vec<String>,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+}
+
+#[derive(Serialize)]
+pub struct ServiceStatus {
+    pub unit: String,
+    pub wanted: bool,
+    pub active: bool,
+}
+
+#[derive(Serialize)]
+pub struct Lease {
+    pub mac: String,
+    pub address: String,
+    pub hostname: Option<String>,
+    pub expires: u64,
+    pub zone: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyStatus {
+    pub generation: Option<u64>,
+    pub applied: bool,
+    pub pending_confirm: Option<PendingConfirm>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingConfirm {
+    pub seconds_left: u64,
+    pub previous_generation: u64,
+}
+
+pub fn apply_status(sys: &Sys) -> ApplyStatus {
+    let state = apply::load_state(sys);
+    ApplyStatus {
+        generation: state.generation,
+        applied: state.applied,
+        pending_confirm: state.pending.map(|p| PendingConfirm { seconds_left: p.deadline.saturating_sub(now()), previous_generation: p.previous_generation }),
+    }
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    pub system: SystemInfo,
+    pub interfaces: Vec<InterfaceStatus>,
+    pub services: Vec<ServiceStatus>,
+    pub leases: Vec<Lease>,
+    pub history: Vec<HistoryPoint>,
+    pub apply: ApplyStatus,
+}
+
+fn proc_value(text: &str, key: &str) -> u64 {
+    text.lines().find_map(|l| l.strip_prefix(key)).and_then(|rest| rest.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn sysfs(sys: &Sys, ifname: &str, attr: &str) -> Option<String> {
+    sys.read(&format!("/sys/class/net/{ifname}/{attr}")).map(|t| t.trim().to_string())
+}
+
+/// IPv4 addresses per interface, from `ip -j -4 addr show`.
+fn addresses(sys: &Sys) -> HashMap<String, Vec<String>> {
+    let out = sys.run("ip", &["-j", "-4", "addr", "show"]);
+    let mut map = HashMap::new();
+    if let Ok(Value::Array(links)) = serde_json::from_str::<Value>(&out.stdout) {
+        for link in links {
+            let Some(name) = link["ifname"].as_str() else { continue };
+            let addrs = link["addr_info"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|i| Some(format!("{}/{}", i["local"].as_str()?, i["prefixlen"].as_u64()?))).collect())
+                .unwrap_or_default();
+            map.insert(name.to_string(), addrs);
+        }
+    }
+    map
+}
+
+pub fn status(sys: &Sys, cfg: &Config, telemetry: &Telemetry) -> Status {
+    let demo = telemetry.demo;
+    let zones = cfg.zones();
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let system = SystemInfo {
+        hostname: cfg.system.hostname.clone(),
+        version: env!("CARGO_PKG_VERSION"),
+        uptime_secs: std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split('.').next()?.parse().ok()).unwrap_or(0),
+        load1: std::fs::read_to_string("/proc/loadavg").ok().and_then(|t| t.split_whitespace().next()?.parse().ok()).unwrap_or(0.0),
+        mem_total_kb: proc_value(&meminfo, "MemTotal:"),
+        mem_available_kb: proc_value(&meminfo, "MemAvailable:"),
+        cpu_count: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+    };
+
+    let addrs = addresses(sys);
+    let interfaces = zones
+        .iter()
+        .map(|z| {
+            let s = telemetry.samples.get(&z.ifname).copied().unwrap_or_default();
+            let present = demo || sys.exists(&format!("/sys/class/net/{}", z.ifname));
+            let state = sysfs(sys, &z.ifname, "operstate").unwrap_or_default();
+            InterfaceStatus {
+                zone: z.name.clone(),
+                kind: match z.kind {
+                    ZoneKind::Wan => "wan",
+                    ZoneKind::Lan => "lan",
+                    ZoneKind::Vpn => "vpn",
+                },
+                ifname: z.ifname.clone(),
+                present,
+                // Tunnels report "unknown"; they are up whenever they exist.
+                up: demo || state == "up" || (present && state == "unknown" && z.kind == ZoneKind::Vpn),
+                speed_mbps: if demo { Some(10_000) } else { sysfs(sys, &z.ifname, "speed").and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).map(|v| v as u32) },
+                mac: sysfs(sys, &z.ifname, "address").filter(|m| m != "00:00:00:00:00:00" && !m.is_empty()),
+                addresses: match addrs.get(&z.ifname) {
+                    Some(a) => a.clone(),
+                    None if demo => z.cidr.map(|c| vec![format!("{}/{}", c.addr, c.prefix)]).unwrap_or_else(|| vec!["203.0.113.24/24".into()]),
+                    None => vec![],
+                },
+                rx_bytes: s.rx,
+                tx_bytes: s.tx,
+                rx_bps: s.rx_bps,
+                tx_bps: s.tx_bps,
+            }
+        })
+        .collect();
+
+    let wanted = render::services(cfg);
+    let mut args = vec!["is-active"];
+    args.extend(wanted.iter().map(|s| s.unit));
+    let out = sys.run("systemctl", &args);
+    let states: Vec<&str> = out.stdout.lines().collect();
+    let services = wanted
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.unit != "nmbd.service")
+        .map(|(i, s)| ServiceStatus { unit: s.unit.to_string(), wanted: s.wanted, active: if out.skipped { s.wanted } else { states.get(i) == Some(&"active") } })
+        .collect();
+
+    let zone_of = |address: &str| parse_ipv4(address).and_then(|ip| zones.iter().find(|z| z.kind != ZoneKind::Wan && z.cidr.is_some_and(|c| c.contains(ip)))).map(|z| z.name.clone());
+    let mut leases: Vec<Lease> = sys
+        .read(LEASES_PATH)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            // expiry mac address hostname client-id
+            let f: Vec<&str> = line.split_whitespace().collect();
+            (f.len() >= 4 && parse_ipv4(f[2]).is_some()).then(|| Lease {
+                mac: f[1].to_string(),
+                address: f[2].to_string(),
+                hostname: Some(f[3].to_string()).filter(|h| h != "*"),
+                expires: f[0].parse().unwrap_or(0),
+                zone: zone_of(f[2]),
+            })
+        })
+        .collect();
+    if demo && leases.is_empty() {
+        let names = ["laptop", "phone", "tv", "printer", "thermostat", "camera", "tablet"];
+        for (i, z) in zones.iter().filter(|z| z.dhcp).enumerate() {
+            let Some(c) = z.cidr else { continue };
+            for n in 0..(3 - i.min(2)) {
+                let ip = std::net::Ipv4Addr::from(u32::from(c.network()) + 100 + n as u32);
+                leases.push(Lease { mac: format!("02:00:5e:{:02x}:00:{:02x}", i, n), address: ip.to_string(), hostname: Some(names[(i * 3 + n) % names.len()].to_string()), expires: now() + 3600 * (n as u64 + 1), zone: Some(z.name.clone()) });
+            }
+        }
+    }
+
+    Status { system, interfaces, services, leases, history: telemetry.history.iter().cloned().collect(), apply: apply_status(sys) }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Nic {
+    pub name: String,
+    pub driver: Option<String>,
+    pub mac: Option<String>,
+    pub speed_mbps: Option<u32>,
+    pub up: bool,
+}
+
+/// Physical network cards (those backed by a device, so no VLANs or tunnels).
+pub fn physical_interfaces(sys: &Sys) -> Vec<Nic> {
+    sys.list("/sys/class/net")
+        .into_iter()
+        .filter(|name| sys.exists(&format!("/sys/class/net/{name}/device")))
+        .map(|name| {
+            let driver = std::fs::read_link(sys.path(&format!("/sys/class/net/{name}/device/driver"))).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            Nic {
+                driver,
+                mac: sysfs(sys, &name, "address"),
+                speed_mbps: sysfs(sys, &name, "speed").and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).map(|v| v as u32),
+                up: sysfs(sys, &name, "operstate").as_deref() == Some("up"),
+                name,
+            }
+        })
+        .collect()
+}
+
+#[derive(Serialize, Default, Clone, Copy, PartialEq, Debug)]
+pub struct Counter {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+/// Per-rule packet counters parsed from `nft -j list table inet lignite`.
+pub fn parse_counters(json: &str) -> HashMap<String, Counter> {
+    let mut map = HashMap::new();
+    let Ok(v) = serde_json::from_str::<Value>(json) else { return map };
+    for item in v["nftables"].as_array().into_iter().flatten() {
+        let rule = &item["rule"];
+        let Some(id) = rule["comment"].as_str().and_then(|c| c.strip_prefix("rule:")) else { continue };
+        let counter = rule["expr"].as_array().into_iter().flatten().find_map(|e| e.get("counter"));
+        if let Some(c) = counter {
+            map.insert(id.to_string(), Counter { packets: c["packets"].as_u64().unwrap_or(0), bytes: c["bytes"].as_u64().unwrap_or(0) });
+        }
+    }
+    map
+}
+
+#[derive(Serialize)]
+pub struct Alert {
+    pub time: String,
+    pub signature: String,
+    pub category: String,
+    pub severity: u64,
+    pub source: String,
+    pub destination: String,
+    pub protocol: String,
+    pub action: String,
+}
+
+/// The newest alerts from the tail of Suricata's EVE log.
+pub fn parse_alerts(text: &str, limit: usize) -> Vec<Alert> {
+    let mut out: Vec<Alert> = text
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| v["event_type"] == "alert")
+        .take(limit)
+        .map(|v| {
+            let end = |ip: &str, port: &str| match v[port].as_u64() {
+                Some(p) => format!("{}:{p}", v[ip].as_str().unwrap_or("?")),
+                None => v[ip].as_str().unwrap_or("?").to_string(),
+            };
+            let text = |value: &Value| value.as_str().unwrap_or("").to_string();
+            Alert {
+                time: text(&v["timestamp"]),
+                signature: text(&v["alert"]["signature"]),
+                category: text(&v["alert"]["category"]),
+                severity: v["alert"]["severity"].as_u64().unwrap_or(0),
+                source: end("src_ip", "src_port"),
+                destination: end("dest_ip", "dest_port"),
+                protocol: text(&v["proto"]),
+                action: text(&v["alert"]["action"]),
+            }
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+pub fn alerts(sys: &Sys, limit: usize) -> Vec<Alert> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(sys.path(EVE_PATH)) else { return vec![] };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let window = 2 << 20;
+    if file.seek(SeekFrom::Start(len.saturating_sub(window))).is_err() {
+        return vec![];
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return vec![];
+    }
+    parse_alerts(&String::from_utf8_lossy(&bytes), limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counters_from_nft_json() {
+        let json = r#"{"nftables":[{"metainfo":{"version":"1.1.3"}},{"table":{"family":"inet","name":"lignite"}},
+          {"rule":{"family":"inet","table":"lignite","chain":"prerouting","comment":"rule:fw","expr":[{"dnat":{"addr":"192.168.10.20"}}]}},
+          {"rule":{"family":"inet","table":"lignite","chain":"forward","comment":"rule:01","expr":[{"match":{}},{"counter":{"packets":42,"bytes":4200}},{"accept":null}]}},
+          {"rule":{"family":"inet","table":"lignite","chain":"input","comment":"LAN services","expr":[{"accept":null}]}}]}"#;
+        let c = parse_counters(json);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c["01"], Counter { packets: 42, bytes: 4200 });
+        assert!(parse_counters("not json").is_empty());
+    }
+
+    #[test]
+    fn alerts_from_eve_log() {
+        let log = concat!(
+            r#"{"timestamp":"2026-12-13T10:00:00.000000+0000","event_type":"flow","src_ip":"1.1.1.1"}"#, "\n",
+            r#"{"timestamp":"2026-12-13T10:00:01.000000+0000","event_type":"alert","src_ip":"192.168.30.7","src_port":51000,"dest_ip":"203.0.113.9","dest_port":443,"proto":"TCP","alert":{"action":"allowed","signature":"ET MALWARE Example","category":"A Network Trojan was detected","severity":1}}"#, "\n",
+            "truncated {\n",
+            r#"{"timestamp":"2026-12-13T10:00:02.000000+0000","event_type":"alert","src_ip":"192.168.30.8","dest_ip":"203.0.113.9","proto":"ICMP","alert":{"action":"blocked","signature":"Second","category":"Misc","severity":3}}"#, "\n",
+        );
+        let a = parse_alerts(log, 10);
+        assert_eq!(a.len(), 2);
+        assert_eq!((a[0].source.as_str(), a[0].destination.as_str(), a[0].severity), ("192.168.30.7:51000", "203.0.113.9:443", 1));
+        assert_eq!((a[1].source.as_str(), a[1].action.as_str()), ("192.168.30.8", "blocked"));
+        assert_eq!(parse_alerts(log, 1)[0].signature, "Second");
+    }
+}

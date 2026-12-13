@@ -1,0 +1,143 @@
+// Application state shared by every page: the session, one draft Config, the
+// copy the router is running ("applied"), and the last observed Status.
+import { createMemo, createRoot, createSignal } from 'solid-js';
+import { api, ApiError, onUnauthorized, type Config, type Session, type Status } from './api';
+import { zoneLayout, zonesOf } from './topology';
+
+export const pages = ['Overview', 'Firewall', 'Networks', 'DNS & blocking', 'VPN', 'Intrusion detection', 'File sharing', 'Guest portal', 'System'] as const;
+export type Page = (typeof pages)[number];
+
+export const [session, setSession] = createSignal<Session | null>(null);
+export const [draft, setDraft] = createSignal<Config | null>(null);
+export const [applied, setApplied] = createSignal<Config | null>(null);
+/** `generation`: number of the configuration on disk. `applied`: false until one has been activated. */
+export const [meta, setMeta] = createSignal<{ generation: number | null; applied: boolean }>({ generation: null, applied: true });
+/** Set while the router waits for "Keep changes" after an apply. */
+export const [confirming, setConfirming] = createSignal<null | { deadline: number }>(null);
+export const [status, setStatus] = createSignal<Status | null>(null);
+export const [statusError, setStatusError] = createSignal('');
+export const [loadError, setLoadError] = createSignal('');
+export const [booting, setBooting] = createSignal(true);
+export const [notice, setNotice] = createSignal('');
+export const [page, setPage] = createSignal<Page>('Overview');
+export const [selectedZone, setSelectedZone] = createSignal<string | null>(null);
+export const [reviewOpen, setReviewOpen] = createSignal(false);
+
+/** The draft configuration. Pages only render once it has loaded. */
+export const cfg = () => draft()!;
+
+const derived = createRoot(() => ({
+  pending: createMemo(() => !!draft() && JSON.stringify(draft()) !== JSON.stringify(applied())),
+  zones: createMemo(() => zonesOf(draft())),
+}));
+export const pending = derived.pending;
+export const zones = derived.zones;
+export const layout = () => zoneLayout(zones().map(z => z.name));
+/** There is something to send to the router: edits, or a configuration that was never activated. */
+export const canApply = () => !!draft() && (pending() || !meta().applied);
+
+/** Change the draft. Nothing reaches the router until the administrator applies it. */
+export function update(change: (config: Config) => void) {
+  const next = structuredClone(cfg());
+  change(next);
+  setDraft(next);
+}
+
+export function discard() {
+  const current = applied();
+  if (current) setDraft(structuredClone(current));
+}
+
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+export function toast(message: string) {
+  setNotice(message);
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => setNotice(''), 4500);
+}
+
+export const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** Fetch the configuration from the router. With `keepDraft`, unsaved edits survive. */
+export async function loadConfig(keepDraft = false) {
+  const envelope = await api.config();
+  const previous = draft();
+  setApplied(envelope.config);
+  setDraft(keepDraft && previous ? previous : structuredClone(envelope.config));
+  setMeta({ generation: envelope.generation, applied: envelope.applied });
+  setConfirming(envelope.pendingConfirm ? { deadline: Date.now() + envelope.pendingConfirm.secondsLeft * 1000 } : null);
+}
+
+export async function refreshStatus() {
+  if (!session()?.authenticated) return;
+  try {
+    setStatus(await api.status());
+    setStatusError('');
+  } catch (error) {
+    if (!(error instanceof ApiError && error.status === 401)) setStatusError(message(error));
+  }
+}
+
+/** Load the session and, when signed in, the configuration and first status sample. */
+export async function boot() {
+  setBooting(true);
+  setLoadError('');
+  try {
+    const current = await api.session();
+    setSession(current);
+    if (current.authenticated) {
+      // After signing in again, edits made before the session expired are kept.
+      await loadConfig(!!draft());
+      void refreshStatus();
+    }
+  } catch (error) {
+    setLoadError(message(error));
+  } finally {
+    setBooting(false);
+  }
+}
+
+onUnauthorized(() => {
+  const current = session();
+  setSession(current ? { ...current, authenticated: false } : { authenticated: false, demo: false, version: '', hostname: '' });
+});
+
+export async function logout() {
+  try {
+    await api.logout();
+  } catch {
+    /* the session is dropped locally either way */
+  }
+  const current = session();
+  if (current) setSession({ ...current, authenticated: false });
+  setDraft(null);
+  setApplied(null);
+  setStatus(null);
+}
+
+/** Rename a zone everywhere it is referenced. */
+export function renameZone(config: Config, from: string, to: string) {
+  if (from === to) return;
+  const swap = (name: string) => (name === from ? to : name);
+  config.hosts.forEach(h => { h.zone = swap(h.zone); });
+  config.rules.forEach(r => { r.source = swap(r.source); r.destination = swap(r.destination); });
+  config.ids.networks = config.ids.networks.map(swap);
+  config.samba.networks = config.samba.networks.map(swap);
+  config.portal.networks = config.portal.networks.map(swap);
+}
+
+/** What still refers to a zone, as human-readable reasons it cannot be removed yet. */
+export function zoneReferences(config: Config, zone: string) {
+  const reasons: string[] = [];
+  const rules = config.rules.filter(r => r.source === zone || r.destination === zone).length;
+  const hosts = config.hosts.filter(h => h.zone === zone).length;
+  if (rules) reasons.push(`${rules} firewall rule${rules > 1 ? 's' : ''}`);
+  if (hosts) reasons.push(`${hosts} host${hosts > 1 ? 's' : ''}`);
+  return reasons;
+}
+
+export function dropZone(config: Config, zone: string) {
+  const keep = (name: string) => name !== zone;
+  config.ids.networks = config.ids.networks.filter(keep);
+  config.samba.networks = config.samba.networks.filter(keep);
+  config.portal.networks = config.portal.networks.filter(keep);
+}

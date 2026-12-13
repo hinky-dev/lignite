@@ -1,0 +1,159 @@
+# Lignite management API
+
+The daemon (`lignite daemon`) serves the web console and this JSON API on one
+HTTPS port (default `8443`). All request and response bodies are JSON with
+camelCase keys. Authentication is a session cookie (`lignite_session`,
+HttpOnly, SameSite=Strict) obtained from `POST /api/login`. Every mutating
+request must carry the header `X-Lignite: 1` (CSRF guard). Unauthenticated
+requests get `401 {"error":"unauthenticated"}`. Other failures are
+`4xx/5xx {"error": "<message>"}`.
+
+In `--demo` mode there is no login (the session is always authenticated),
+nothing is written outside the `--root` directory and no system command runs.
+
+## Session
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/session` | | `{authenticated, demo, version, hostname}` |
+| POST | `/api/login` | `{password}` | `{ok:true}` or 401 |
+| POST | `/api/logout` | | `{ok:true}` |
+
+## Configuration
+
+The whole router is one document, `Config` (see below).
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/config` | | `{config, generation, applied, pendingConfirm}` |
+| POST | `/api/validate` | `{config}` | `{issues}` |
+| POST | `/api/preview` | `{config}` | `{issues, files:[{path, content}]}` — exactly what would be written |
+| POST | `/api/apply` | `{config, confirmSeconds?}` | `{ok, issues, generation, confirmSeconds, log}`; `422` with `issues` when validation fails |
+| POST | `/api/confirm` | | `{ok}` — keep the applied configuration |
+| POST | `/api/rollback` | | `{ok, generation, log}` — return to the previous generation now |
+
+* `generation`: number of the configuration on disk (`null` before the first save).
+* `applied`: `false` until a configuration has been activated on this machine.
+* `pendingConfirm`: `null` or `{secondsLeft, previousGeneration}`. A
+  `previousGeneration` of `0` means the network setup that existed before
+  Lignite was first activated.
+* `Issue`: `{severity: "error"|"warning", path, message}`. `path` is a JSON-ish
+  pointer such as `rules[2].port`.
+
+**Apply is commit-confirm.** After `/api/apply` the new configuration is live,
+but unless `/api/confirm` arrives within `confirmSeconds` (default 90) the
+daemon restores the previous generation. The console should show a countdown
+and call `/api/confirm` when the administrator clicks "Keep changes"; reaching
+the API at all proves the change did not lock them out.
+
+## Observed state
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/status` | see `Status` |
+| GET | `/api/interfaces` | `{interfaces:[{name, driver, mac, speedMbps, up}]}` — physical NICs |
+| GET | `/api/firewall/counters` | `{rules:{[ruleId]:{packets, bytes}}}` |
+| GET | `/api/firewall/ruleset` | `{text}` — the live `nft list table inet lignite` |
+| GET | `/api/dns/stats` | see `DnsStats` |
+| POST | `/api/dns/refresh` | `{ok, entries, lists:[{url, entries, error}]}` — re-download blocklists |
+| GET | `/api/ids/alerts` | `{alerts:[{time, signature, category, severity, source, destination, protocol, action}]}` |
+| GET | `/api/vpn/status` | `{tunnels:[{name, interface, publicKey, listenPort, peers:[{publicKey, endpoint, latestHandshake, rxBytes, txBytes}]}]}` |
+| POST | `/api/vpn/keypair` | `{privateKey, publicKey}` — for a new client; the private key is not stored |
+| GET | `/api/portal/sessions` | `{sessions:[{address, secondsLeft}]}` |
+| POST | `/api/portal/revoke` | body `{address}` → `{ok}` |
+
+```ts
+type Status = {
+  system: {hostname: string; version: string; uptimeSecs: number; load1: number;
+           memTotalKb: number; memAvailableKb: number; cpuCount: number};
+  interfaces: Array<{zone: string; kind: 'wan'|'lan'|'vpn'; ifname: string;
+           present: boolean; up: boolean; speedMbps: number|null; mac: string|null;
+           addresses: string[]; rxBytes: number; txBytes: number;
+           rxBps: number; txBps: number}>;      // Bps = bits per second
+  services: Array<{unit: string; wanted: boolean; active: boolean}>;
+  leases: Array<{mac: string; address: string; hostname: string|null;
+           expires: number; zone: string|null}>; // expires = unix seconds
+  history: Array<{time: number; rxBps: number; txBps: number}>; // WAN, newest last
+  apply: {generation: number|null; applied: boolean;
+          pendingConfirm: null | {secondsLeft: number; previousGeneration: number}};
+};
+
+type DnsStats = {
+  blocking: boolean; queryLog: boolean;
+  listEntries: number;            // domains currently blocked
+  total: number; blocked: number; // since the daemon started
+  topDomains: Array<{name: string; count: number}>;
+  topBlocked: Array<{name: string; count: number}>;
+  topClients: Array<{name: string; count: number}>;
+  recent: Array<{time: number; client: string; domain: string; blocked: boolean}>;
+  lists: Array<{url: string; entries: number; updated: number|null; error: string|null}>;
+};
+```
+
+## Config
+
+```ts
+type Config = {
+  version: 1;
+  system: {hostname: string; domain: string; adminPort: number; sshPort: number};
+  networks: Network[];   // each network is also a firewall zone
+  hosts: Host[];
+  rules: Rule[];         // forwarding policy; first match wins; default is block
+  firewall: {flowOffload: boolean; logDrops: boolean};
+  dns: {mode: 'recursive'|'forward';
+        forwarders: Array<{address: string; tlsName?: string}>;
+        intercept: boolean; queryLog: boolean;
+        blocking: {enabled: boolean;
+                   lists: Array<{name: string; url: string; enabled: boolean}>;
+                   allow: string[]; deny: string[]};
+        records: Array<{name: string; address: string}>};
+  vpn: {wireguard: Array<{name: string; interface: string; address: string;
+        listenPort: number; management: boolean;
+        peers: Array<{name: string; publicKey: string; allowedIps: string[];
+                      endpoint?: string; keepalive?: number}>}>};
+  ids: {enabled: boolean; mode: 'ids'|'ips'; networks: string[]; drop: string[]};
+  samba: {enabled: boolean; workgroup: string; networks: string[];
+          shares: Array<{name: string; path: string; comment: string;
+                         readOnly: boolean; guest: boolean; users: string[]}>};
+  portal: {enabled: boolean; networks: string[]; title: string; message: string;
+           sessionMinutes: number; passphrase?: string};
+};
+
+type Network = {
+  name: string;                // zone name: WAN, LAN, Guest, …
+  kind: 'wan'|'lan';
+  interface: string;           // physical NIC
+  vlan: number|null;           // 802.1Q tag, null = untagged
+  address: string|null;        // router address as CIDR; null = DHCP client (WAN)
+  gateway: string|null;
+  mtu: number|null;
+  dhcp: null | {start: string; end: string; leaseHours: number};
+  management: boolean;         // console + SSH reachable from this network
+  ping: boolean;
+};
+
+type Host = {id: string; name: string; address: string; zone: string;
+             mac: string|null; position: [number, number, number]};
+
+type Rule = {
+  id: string; name: string;
+  source: string; destination: string;      // zone name or 'Any'
+  protocol: 'Any'|'TCP'|'UDP'|'ICMP';
+  port: string;                             // 'Any', '443' or '8000-8100'
+  action: 'Allow'|'Block';
+  enabled: boolean;
+  sourceHost?: string; destinationHost?: string;       // host ids (for drawing)
+  sourceAddress?: string; destinationAddress?: string; // IPv4 or CIDR
+  nat?: {publicAddress: string; publicPort: string};   // publicAddress may be 'Any'
+  log: boolean;
+};
+```
+
+Zones available to rules are every `networks[].name` plus every
+`vpn.wireguard[].name`.
+
+## Captive portal listener
+
+Separate plain-HTTP listener on port `8480`, reachable only from portal
+networks. Not part of the management API: `GET /` shows the splash page,
+`POST /accept` opens a session, any other request is redirected to the splash.

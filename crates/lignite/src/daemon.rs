@@ -1,0 +1,573 @@
+//! The management daemon: JSON API, embedded web console, captive-portal
+//! listener and the background jobs (confirm-window watchdog, telemetry,
+//! blocklist and IDS rule refresh).
+
+use crate::apply::{self, Invalid};
+use crate::sys::{now, Sys};
+use crate::{auth, dnsblock, portal, telemetry, vpn};
+use anyhow::{Context, Result};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use lignite_core::config::{Config, PORTAL_PORT};
+use lignite_core::render::{self, Runtime};
+use lignite_core::{has_errors, validate};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const TLS_CERT: &str = "/etc/lignite/tls/cert.pem";
+const TLS_KEY: &str = "/etc/lignite/tls/key.pem";
+const SURICATA_RULES: &str = "/var/lib/suricata/rules/suricata.rules";
+
+#[derive(rust_embed::RustEmbed)]
+#[folder = "../../ui/dist"]
+struct Assets;
+
+pub struct App {
+    pub sys: Sys,
+    /// Demo mode: no login, invented telemetry, nothing outside `sys.root`.
+    pub demo: bool,
+    /// Plain-HTTP development listener: cookies cannot be marked Secure.
+    pub insecure: bool,
+    pub sessions: Mutex<auth::Sessions>,
+    pub telemetry: Mutex<telemetry::Telemetry>,
+    pub dns: Mutex<dnsblock::Stats>,
+    pub portal_lock: Mutex<()>,
+    refreshing: Mutex<bool>,
+}
+
+pub struct Options {
+    pub sys: Sys,
+    pub demo: bool,
+    /// Serve plain HTTP on this address instead of HTTPS (development only).
+    pub http: Option<SocketAddr>,
+    pub listen: Option<SocketAddr>,
+}
+
+// ---- errors ------------------------------------------------------------------
+
+struct ApiError(StatusCode, Value);
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self(status, json!({ "error": message.into() }))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.1)).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        match e.downcast_ref::<Invalid>() {
+            Some(Invalid(issues)) => Self(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": "The configuration has errors.", "ok": false, "issues": issues })),
+            None => Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        }
+    }
+}
+
+type Api<T = Value> = Result<Json<T>, ApiError>;
+
+/// Runs blocking work (files, external commands) off the async threads.
+async fn blocking<T: Send + 'static>(app: &Arc<App>, f: impl FnOnce(&App) -> T + Send + 'static) -> Result<T, ApiError> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || f(&app)).await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("task failed: {e}")))
+}
+
+// ---- entry point ---------------------------------------------------------------
+
+pub async fn run(opts: Options) -> Result<()> {
+    let app = Arc::new(App {
+        sys: opts.sys,
+        demo: opts.demo,
+        insecure: opts.http.is_some(),
+        sessions: Mutex::new(auth::Sessions::default()),
+        telemetry: Mutex::new(telemetry::Telemetry::new(opts.demo)),
+        dns: Mutex::new(dnsblock::Stats::default()),
+        portal_lock: Mutex::new(()),
+        refreshing: Mutex::new(false),
+    });
+
+    startup(&app).await?;
+    spawn_jobs(&app);
+
+    let api = Router::new()
+        .route("/api/session", get(session))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/config", get(get_config))
+        .route("/api/validate", post(post_validate))
+        .route("/api/preview", post(post_preview))
+        .route("/api/apply", post(post_apply))
+        .route("/api/confirm", post(post_confirm))
+        .route("/api/rollback", post(post_rollback))
+        .route("/api/status", get(get_status))
+        .route("/api/interfaces", get(get_interfaces))
+        .route("/api/firewall/counters", get(firewall_counters))
+        .route("/api/firewall/ruleset", get(firewall_ruleset))
+        .route("/api/dns/stats", get(dns_stats))
+        .route("/api/dns/refresh", post(dns_refresh))
+        .route("/api/ids/alerts", get(ids_alerts))
+        .route("/api/vpn/status", get(vpn_status))
+        .route("/api/vpn/keypair", post(vpn_keypair))
+        .route("/api/portal/sessions", get(portal_sessions))
+        .route("/api/portal/revoke", post(portal_revoke))
+        .fallback(static_asset)
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app.clone());
+
+    // The portal listener is always up; the firewall only opens it to portal
+    // networks, and its handlers refuse everyone else.
+    let portal_app = portal::router(app.clone());
+    let portal_addr = SocketAddr::from(([if app.demo { 127 } else { 0 }, 0, 0, if app.demo { 1 } else { 0 }], PORTAL_PORT));
+    tokio::spawn(async move {
+        match tokio::net::TcpListener::bind(portal_addr).await {
+            Ok(listener) => {
+                if let Err(e) = axum::serve(listener, portal_app.into_make_service_with_connect_info::<SocketAddr>()).await {
+                    eprintln!("portal listener stopped: {e}");
+                }
+            }
+            Err(e) => eprintln!("portal listener could not bind {portal_addr}: {e}"),
+        }
+    });
+
+    let service = api.into_make_service_with_connect_info::<SocketAddr>();
+    if let Some(addr) = opts.http {
+        eprintln!("lignite: console on http://{addr} (development listener, no TLS)");
+        let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
+        axum::serve(listener, service).await?;
+    } else {
+        let port = apply::load_config(&app.sys).map(|c| c.system.admin_port).unwrap_or(8443);
+        let addr = opts.listen.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], port)));
+        ensure_certificate(&app.sys)?;
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(app.sys.path(TLS_CERT), app.sys.path(TLS_KEY)).await.context("loading TLS certificate")?;
+        eprintln!("lignite: console on https://{addr}");
+        axum_server::bind_rustls(addr, tls).serve(service).await?;
+    }
+    Ok(())
+}
+
+async fn startup(app: &Arc<App>) -> Result<()> {
+    let task = app.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let sys = &task.sys;
+        if task.demo && !sys.exists(apply::CONFIG_PATH) {
+            apply::apply(sys, &Config::demo(), None).context("writing the demo configuration")?;
+        }
+        if !task.demo && !auth::password_is_set(sys) {
+            eprintln!("lignite: no console password is set; run `lignite passwd` to be able to sign in");
+        }
+        if !sys.exists(apply::CONFIG_PATH) {
+            eprintln!("lignite: no configuration yet; run `lignite init`");
+            return Ok(());
+        }
+        // A confirm window may have run out while the daemon was down.
+        if let Ok(Some(out)) = apply::rollback_if_expired(sys) {
+            eprintln!("lignite: rolled back to generation {} at startup", out.generation);
+        } else if apply::load_state(sys).applied {
+            // After a reboot only the boot ruleset is loaded; bring up the rest.
+            match apply::reactivate(sys) {
+                Ok(log) => log.iter().for_each(|l| eprintln!("lignite: {l}")),
+                Err(e) => eprintln!("lignite: could not re-activate the configuration: {e:#}"),
+            }
+        } else {
+            eprintln!("lignite: configuration is staged but not applied; review it in the console or run `lignite apply`");
+        }
+        Ok(())
+    })
+    .await?
+}
+
+fn ensure_certificate(sys: &Sys) -> Result<()> {
+    if sys.exists(TLS_CERT) && sys.exists(TLS_KEY) {
+        return Ok(());
+    }
+    let hostname = apply::load_config(sys).map(|c| c.system.hostname).unwrap_or_else(|_| "lignite".into());
+    let names = vec![hostname.clone(), format!("{hostname}.lan"), "localhost".to_string()];
+    let key = rcgen::generate_simple_self_signed(names).context("generating a self-signed certificate")?;
+    sys.mkdir("/etc/lignite/tls", 0o700)?;
+    sys.write(TLS_CERT, &key.cert.pem(), 0o644)?;
+    sys.write(TLS_KEY, &key.signing_key.serialize_pem(), 0o600)?;
+    eprintln!("lignite: generated a self-signed certificate at {TLS_CERT}");
+    Ok(())
+}
+
+fn spawn_jobs(app: &Arc<App>) {
+    // Telemetry and DNS statistics.
+    let a = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            let a = a.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let Ok(cfg) = apply::load_config(&a.sys) else { return };
+                a.telemetry.lock().unwrap().sample(&a.sys, &cfg);
+                let mut dns = a.dns.lock().unwrap();
+                if a.demo {
+                    demo_queries(&mut dns);
+                } else {
+                    dns.poll(&a.sys);
+                }
+            })
+            .await;
+        }
+    });
+
+    // Confirm-window watchdog.
+    let a = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let a = a.clone();
+            let _ = tokio::task::spawn_blocking(move || match apply::rollback_if_expired(&a.sys) {
+                Ok(Some(out)) => eprintln!("lignite: change not confirmed; now on generation {}", out.generation),
+                Ok(None) => {}
+                Err(e) => eprintln!("lignite: automatic rollback failed: {e:#}"),
+            })
+            .await;
+        }
+    });
+
+    // Housekeeping: blocklists, IDS rules, expired portal sessions.
+    let a = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(600));
+        loop {
+            tick.tick().await;
+            let a = a.clone();
+            let _ = tokio::task::spawn_blocking(move || housekeeping(&a)).await;
+        }
+    });
+}
+
+fn housekeeping(app: &App) {
+    portal::prune(app);
+    let Ok(cfg) = apply::load_config(&app.sys) else { return };
+    if !apply::load_state(&app.sys).applied || app.demo {
+        return;
+    }
+    if dnsblock::stale(&app.sys, &cfg) {
+        refresh_blocklists(app, &cfg);
+    }
+    if cfg.ids.enabled {
+        let age = std::fs::metadata(app.sys.path(SURICATA_RULES)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_none_or(|a| a > Duration::from_secs(dnsblock::REFRESH_SECS)) {
+            // suricata-update reloads the running engine's rules itself.
+            let out = app.sys.run("suricata-update", &["--no-test"]);
+            if !out.ok {
+                eprintln!("lignite: suricata-update failed: {}", out.reason());
+            }
+        }
+    }
+}
+
+/// One refresh at a time; a second caller gets the stored result.
+fn refresh_blocklists(app: &App, cfg: &Config) -> dnsblock::Meta {
+    {
+        let mut busy = app.refreshing.lock().unwrap();
+        if *busy {
+            return dnsblock::meta(&app.sys);
+        }
+        *busy = true;
+    }
+    let meta = dnsblock::refresh(&app.sys, cfg);
+    *app.refreshing.lock().unwrap() = false;
+    meta
+}
+
+fn demo_queries(stats: &mut dnsblock::Stats) {
+    use rand::seq::SliceRandom;
+    let mut rng = rand::thread_rng();
+    let clients = ["192.168.10.30", "192.168.10.101", "192.168.20.100", "192.168.30.100"];
+    let good = ["debian.org", "example.com", "time.cloudflare.com", "wikipedia.org", "github.com"];
+    let bad = ["ads.example-tracker.net", "telemetry.smart-tv.example", "pixel.adnetwork.example"];
+    let (c, t) = (clients.choose(&mut rng).unwrap(), now());
+    if rand::Rng::gen_bool(&mut rng, 0.25) {
+        let d = bad.choose(&mut rng).unwrap();
+        stats.feed(&format!("demo dnsmasq[1]: query[A] {d} from {c}"), t);
+        stats.feed(&format!("demo dnsmasq[1]: config {d} is NXDOMAIN"), t);
+    } else {
+        stats.feed(&format!("demo dnsmasq[1]: query[A] {} from {c}", good.choose(&mut rng).unwrap()), t);
+    }
+}
+
+// ---- request guard ---------------------------------------------------------------
+
+fn session_token(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).and_then(auth::token_from_cookie)
+}
+
+fn authenticated(app: &App, headers: &HeaderMap) -> bool {
+    app.demo || session_token(headers).is_some_and(|t| app.sessions.lock().unwrap().valid(t))
+}
+
+async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let is_api = path.starts_with("/api/");
+    let mut response = if !is_api {
+        next.run(req).await
+    } else if req.method() != Method::GET && !req.headers().contains_key("x-lignite") {
+        // Browsers cannot add this header to a cross-site form post.
+        ApiError::new(StatusCode::FORBIDDEN, "missing X-Lignite header").into_response()
+    } else if !matches!(path.as_str(), "/api/session" | "/api/login") && !authenticated(&app, req.headers()) {
+        ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated").into_response()
+    } else {
+        next.run(req).await
+    };
+    let h = response.headers_mut();
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    h.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+    );
+    if is_api {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+async fn static_asset(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if path.starts_with("api/") {
+        return ApiError::new(StatusCode::NOT_FOUND, "no such endpoint").into_response();
+    }
+    // Unknown paths get the app shell so client-side navigation survives a reload.
+    let (name, file) = match Assets::get(path) {
+        Some(f) if !path.is_empty() => (path, f),
+        _ => match Assets::get("index.html") {
+            Some(f) => ("index.html", f),
+            None => return (StatusCode::NOT_FOUND, "The web console was not built into this binary.").into_response(),
+        },
+    };
+    let mime = mime_guess::from_path(name).first_or_octet_stream();
+    let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+    ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())], file.data.into_owned()).into_response()
+}
+
+// ---- session ---------------------------------------------------------------------
+
+async fn session(State(app): State<Arc<App>>, headers: HeaderMap) -> Api {
+    let ok = authenticated(&app, &headers);
+    let hostname = blocking(&app, |a| apply::load_config(&a.sys).map(|c| c.system.hostname).unwrap_or_else(|_| "lignite".into())).await?;
+    Ok(Json(json!({ "authenticated": ok, "demo": app.demo, "version": env!("CARGO_PKG_VERSION"), "hostname": hostname })))
+}
+
+#[derive(Deserialize)]
+struct Login {
+    password: String,
+}
+
+async fn login(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Json(body): Json<Login>) -> Result<Response, ApiError> {
+    let ip = peer.ip();
+    if app.sessions.lock().unwrap().locked_out(ip) {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Too many failed attempts. Try again in a few minutes."));
+    }
+    let good = blocking(&app, move |a| auth::verify(&a.sys, &body.password)).await?;
+    let mut sessions = app.sessions.lock().unwrap();
+    if !good {
+        sessions.record_failure(ip);
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Wrong password."));
+    }
+    sessions.record_success(ip);
+    let token = sessions.create();
+    let cookie = format!("{}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}", auth::COOKIE, auth::SESSION_SECS, if app.insecure { "" } else { "; Secure" });
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response())
+}
+
+async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(token) = session_token(&headers) {
+        app.sessions.lock().unwrap().revoke(token);
+    }
+    let cookie = format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0", auth::COOKIE);
+    ([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response()
+}
+
+// ---- configuration ----------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigBody {
+    config: Config,
+    confirm_seconds: Option<u64>,
+}
+
+async fn get_config(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let config = apply::load_config(&a.sys)?;
+        let s = telemetry::apply_status(&a.sys);
+        Ok(json!({ "config": config, "generation": s.generation, "applied": s.applied, "pendingConfirm": s.pending_confirm }))
+    })
+    .await?
+    .map(Json)
+}
+
+async fn post_validate(Json(body): Json<ConfigBody>) -> Api {
+    Ok(Json(json!({ "issues": validate(&body.config) })))
+}
+
+async fn post_preview(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Api {
+    let issues = validate(&body.config);
+    if has_errors(&issues) {
+        return Ok(Json(json!({ "issues": issues, "files": [] })));
+    }
+    blocking(&app, move |a| {
+        let mut files = render::render(&body.config, &Runtime::default());
+        files.sort_by(|x, y| x.path.cmp(&y.path));
+        // Never show secrets that only exist on the router.
+        let _ = a;
+        json!({ "issues": issues, "files": files })
+    })
+    .await
+    .map(Json)
+}
+
+async fn post_apply(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Api {
+    let secs = body.confirm_seconds.unwrap_or(apply::DEFAULT_CONFIRM_SECS).clamp(15, 600);
+    let out = blocking(&app, move |a| {
+        let out = apply::apply(&a.sys, &body.config, Some(secs))?;
+        Ok::<_, anyhow::Error>((out, body.config))
+    })
+    .await??;
+    let (outcome, cfg) = out;
+    // Fetch blocklists in the background if this apply made them stale.
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || {
+        if !a.demo && dnsblock::stale(&a.sys, &cfg) {
+            refresh_blocklists(&a, &cfg);
+        }
+    });
+    Ok(Json(serde_json::to_value(outcome).map_err(anyhow::Error::from)?))
+}
+
+async fn post_confirm(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| apply::confirm(&a.sys)).await??;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn post_rollback(State(app): State<Arc<App>>) -> Api {
+    let out = blocking(&app, |a| apply::rollback(&a.sys)).await??;
+    Ok(Json(serde_json::to_value(out).map_err(anyhow::Error::from)?))
+}
+
+// ---- observed state ----------------------------------------------------------------
+
+async fn get_status(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        let status = telemetry::status(&a.sys, &cfg, &a.telemetry.lock().unwrap());
+        Ok(serde_json::to_value(status).map_err(anyhow::Error::from)?)
+    })
+    .await?
+    .map(Json)
+}
+
+async fn get_interfaces(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| {
+        let mut nics = if a.demo { vec![] } else { telemetry::physical_interfaces(&a.sys) };
+        if a.demo {
+            for (name, driver) in [("enp1s0f0", "ixgbe"), ("enp1s0f1", "ixgbe"), ("eno1", "e1000e")] {
+                nics.push(telemetry::Nic { name: name.into(), driver: Some(driver.into()), mac: None, speed_mbps: Some(if driver == "ixgbe" { 10_000 } else { 1_000 }), up: true });
+            }
+        }
+        json!({ "interfaces": nics })
+    })
+    .await
+    .map(Json)
+}
+
+async fn firewall_counters(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| {
+        let out = a.sys.run("nft", &["-j", "list", "table", "inet", "lignite"]);
+        json!({ "rules": telemetry::parse_counters(&out.stdout) })
+    })
+    .await
+    .map(Json)
+}
+
+async fn firewall_ruleset(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| {
+        let out = a.sys.run("nft", &["list", "table", "inet", "lignite"]);
+        let text = if out.skipped {
+            apply::load_config(&a.sys).map(|c| render::live_ruleset(&c, &Runtime::default())).unwrap_or_default()
+        } else if out.ok {
+            out.stdout
+        } else {
+            format!("# The Lignite table is not loaded: {}", out.reason())
+        };
+        json!({ "text": text })
+    })
+    .await
+    .map(Json)
+}
+
+async fn dns_stats(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        let meta = dnsblock::meta(&a.sys);
+        let s = a.dns.lock().unwrap();
+        let recent: Vec<_> = s.recent.iter().rev().take(100).collect();
+        Ok(json!({
+            "blocking": cfg.dns.blocking.enabled, "queryLog": cfg.dns.query_log,
+            "listEntries": meta.entries, "total": s.total, "blocked": s.blocked,
+            "topDomains": s.top_domains(), "topBlocked": s.top_blocked(), "topClients": s.top_clients(),
+            "recent": recent, "lists": meta.lists,
+        }))
+    })
+    .await?
+    .map(Json)
+}
+
+async fn dns_refresh(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        let meta = refresh_blocklists(a, &cfg);
+        Ok(json!({ "ok": meta.lists.iter().all(|l| l.error.is_none()), "entries": meta.entries, "lists": meta.lists }))
+    })
+    .await?
+    .map(Json)
+}
+
+async fn ids_alerts(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| json!({ "alerts": telemetry::alerts(&a.sys, 100) })).await.map(Json)
+}
+
+async fn vpn_status(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        Ok(json!({ "tunnels": vpn::status(&a.sys, &cfg) }))
+    })
+    .await?
+    .map(Json)
+}
+
+async fn vpn_keypair() -> Api<vpn::Keypair> {
+    Ok(Json(vpn::keypair()))
+}
+
+async fn portal_sessions(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| json!({ "sessions": portal::sessions(&a.sys) })).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct Revoke {
+    address: String,
+}
+
+async fn portal_revoke(State(app): State<Arc<App>>, Json(body): Json<Revoke>) -> Api {
+    let ip = lignite_core::net::parse_ipv4(&body.address).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "address must be IPv4"))?;
+    blocking(&app, move |a| portal::revoke(a, ip)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
