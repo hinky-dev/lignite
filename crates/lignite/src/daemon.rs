@@ -4,7 +4,7 @@
 
 use crate::apply::{self, Invalid};
 use crate::sys::{now, Sys};
-use crate::{auth, dnsblock, portal, telemetry, vpn};
+use crate::{auth, dnsblock, portal, telemetry, update, vpn};
 use anyhow::{Context, Result};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -40,6 +40,8 @@ pub struct App {
     pub dns: Mutex<dnsblock::Stats>,
     pub portal_lock: Mutex<()>,
     refreshing: Mutex<bool>,
+    /// When releases were last checked, and the newest version found (or why not).
+    update_check: Mutex<Option<(u64, Result<String, String>)>>,
 }
 
 pub struct Options {
@@ -95,6 +97,7 @@ pub async fn run(opts: Options) -> Result<()> {
         dns: Mutex::new(dnsblock::Stats::default()),
         portal_lock: Mutex::new(()),
         refreshing: Mutex::new(false),
+        update_check: Mutex::new(None),
     });
 
     startup(&app).await?;
@@ -121,6 +124,8 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/vpn/keypair", post(vpn_keypair))
         .route("/api/portal/sessions", get(portal_sessions))
         .route("/api/portal/revoke", post(portal_revoke))
+        .route("/api/update", get(get_update).post(post_update))
+        .route("/api/update/rollback", post(post_update_rollback))
         .fallback(static_asset)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
@@ -259,6 +264,11 @@ fn housekeeping(app: &App) {
     }
     if dnsblock::stale(&app.sys, &cfg) {
         refresh_blocklists(app, &cfg);
+    }
+    // Look for a newer Lignite once a day so the console can mention it.
+    let checked = app.update_check.lock().unwrap().as_ref().map(|(t, _)| *t);
+    if checked.is_none_or(|t| now().saturating_sub(t) > dnsblock::REFRESH_SECS) {
+        check_for_update(app);
     }
     if cfg.ids.enabled {
         let age = std::fs::metadata(app.sys.path(SURICATA_RULES)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -570,4 +580,94 @@ async fn portal_revoke(State(app): State<Arc<App>>, Json(body): Json<Revoke>) ->
     let ip = lignite_core::net::parse_ipv4(&body.address).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "address must be IPv4"))?;
     blocking(&app, move |a| portal::revoke(a, ip)).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+// ---- software update ---------------------------------------------------------------
+
+const DEMO_LATEST: &str = "99.0.0";
+
+/// Asks the release location for the newest version and remembers the answer.
+fn check_for_update(app: &App) {
+    let result = if app.demo {
+        Ok(DEMO_LATEST.to_string())
+    } else {
+        update::Source::configured(&app.sys).and_then(|source| update::latest(&app.sys, &source)).map(|v| v.to_string()).map_err(|e| format!("{e:#}"))
+    };
+    *app.update_check.lock().unwrap() = Some((now(), result));
+}
+
+fn update_info(app: &App, refresh: bool) -> Value {
+    if refresh || app.update_check.lock().unwrap().is_none() {
+        check_for_update(app);
+    }
+    let (checked_at, result) = app.update_check.lock().unwrap().clone().unwrap_or((0, Err("not checked yet".into())));
+    let current = update::Version::current();
+    let latest = result.as_ref().ok().cloned();
+    let available = latest.as_deref().and_then(update::Version::parse).is_some_and(|v| v > current);
+    json!({
+        "current": current.to_string(),
+        "latest": latest,
+        "updateAvailable": available,
+        "checkedAt": checked_at,
+        "error": result.err(),
+        "previous": if app.demo { None } else { update::previous(&app.sys).map(|v| v.to_string()) },
+        "source": update::Source::configured(&app.sys).map(|s| s.describe()).unwrap_or_else(|e| format!("{e:#}")),
+    })
+}
+
+async fn get_update(State(app): State<Arc<App>>, uri: Uri) -> Api {
+    let refresh = uri.query().is_some_and(|q| q.split('&').any(|p| p == "refresh" || p.starts_with("refresh=")));
+    blocking(&app, move |a| update_info(a, refresh)).await.map(Json)
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateBody {
+    /// Install this version instead of the newest; may be older.
+    version: Option<String>,
+}
+
+/// Restarts the daemon shortly after the response has gone out.
+fn restart_soon(app: &Arc<App>) -> bool {
+    if app.demo || !app.sys.exec || app.sys.root != std::path::Path::new("/") {
+        return false;
+    }
+    let a = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = tokio::task::spawn_blocking(move || update::restart_daemon(&a.sys, false)).await;
+    });
+    true
+}
+
+fn update_response(app: &Arc<App>, done: update::Installed) -> Api {
+    *app.update_check.lock().unwrap() = None;
+    let restarting = restart_soon(app);
+    Ok(Json(json!({ "ok": true, "from": done.from, "to": done.to, "log": done.log, "restarting": restarting })))
+}
+
+async fn post_update(State(app): State<Arc<App>>, body: Option<Json<UpdateBody>>) -> Api {
+    let wanted = body.map(|Json(b)| b).unwrap_or_default().version;
+    let target = match &wanted {
+        Some(v) => Some(update::Version::parse(v).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "version must look like 0.1.2"))?),
+        None => None,
+    };
+    if app.demo {
+        let to = target.map(|v| v.to_string()).unwrap_or_else(|| DEMO_LATEST.into());
+        return Ok(Json(json!({ "ok": true, "from": update::Version::current().to_string(), "to": to, "log": ["Demo mode: nothing was downloaded or installed."], "restarting": false })));
+    }
+    let done = blocking(&app, move |a| {
+        let source = update::Source::configured(&a.sys)?;
+        update::install(&a.sys, &source, target, target.is_some())
+    })
+    .await?
+    .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    update_response(&app, done)
+}
+
+async fn post_update_rollback(State(app): State<Arc<App>>) -> Api {
+    if app.demo {
+        return Err(ApiError::new(StatusCode::CONFLICT, "There is no earlier version to return to in demo mode."));
+    }
+    let done = blocking(&app, |a| update::rollback(&a.sys)).await?.map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    update_response(&app, done)
 }

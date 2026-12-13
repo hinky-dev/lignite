@@ -1,7 +1,7 @@
 // Application state shared by every page: the session, one draft Config, the
 // copy the router is running ("applied"), and the last observed Status.
 import { createMemo, createRoot, createSignal } from 'solid-js';
-import { api, ApiError, onUnauthorized, type Config, type Session, type Status } from './api';
+import { api, ApiError, onUnauthorized, type Config, type Session, type Status, type UpdateInfo } from './api';
 import { zoneLayout, zonesOf } from './topology';
 
 export const pages = ['Overview', 'Firewall', 'Networks', 'DNS & blocking', 'VPN', 'Intrusion detection', 'File sharing', 'Guest portal', 'System'] as const;
@@ -22,6 +22,10 @@ export const [notice, setNotice] = createSignal('');
 export const [page, setPage] = createSignal<Page>('Overview');
 export const [selectedZone, setSelectedZone] = createSignal<string | null>(null);
 export const [reviewOpen, setReviewOpen] = createSignal(false);
+/** What the router knows about newer Lignite releases. */
+export const [updateInfo, setUpdateInfo] = createSignal<UpdateInfo | null>(null);
+/** True while an update restarts the daemon; being signed out in that window is expected, not an error. */
+export const [updating, setUpdating] = createSignal(false);
 
 /** The draft configuration. Pages only render once it has loaded. */
 export const cfg = () => draft()!;
@@ -67,6 +71,15 @@ export async function loadConfig(keepDraft = false) {
   setConfirming(envelope.pendingConfirm ? { deadline: Date.now() + envelope.pendingConfirm.secondsLeft * 1000 } : null);
 }
 
+/** Ask the router whether a newer release exists. Failures only show on the System page. */
+export async function refreshUpdateInfo(refresh = false) {
+  try {
+    setUpdateInfo(await api.updateInfo(refresh));
+  } catch (error) {
+    if (refresh) throw error;
+  }
+}
+
 export async function refreshStatus() {
   if (!session()?.authenticated) return;
   try {
@@ -88,6 +101,7 @@ export async function boot() {
       // After signing in again, edits made before the session expired are kept.
       await loadConfig(!!draft());
       void refreshStatus();
+      void refreshUpdateInfo();
     }
   } catch (error) {
     setLoadError(message(error));
@@ -97,6 +111,8 @@ export async function boot() {
 }
 
 onUnauthorized(() => {
+  // The daemon restarts during an update and forgets sessions; the update dialog handles that.
+  if (updating()) return;
   const current = session();
   setSession(current ? { ...current, authenticated: false } : { authenticated: false, demo: false, version: '', hostname: '' });
 });

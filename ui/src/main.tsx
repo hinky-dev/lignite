@@ -4,7 +4,7 @@ import { Activity, ArrowUpRight, Check, ChevronRight, CircleHelp, Download, EyeO
 import { api, ApiError } from './api';
 import { ApplyBar, ConfirmDialog, ReviewDialog, applyState } from './ApplyFlow';
 import { Simulator, TraceResult, setSimOpen } from './Simulator';
-import { boot, booting, cfg, confirming, draft, loadConfig, loadError, logout, message, meta, notice, page, pending, refreshStatus, reviewOpen, session, setPage, status, statusError, type Page } from './store';
+import { boot, booting, cfg, confirming, draft, loadConfig, loadError, logout, message, meta, notice, page, pending, refreshStatus, reviewOpen, session, setPage, status, statusError, updateInfo, type Page } from './store';
 import { Modal } from './ui';
 import Overview from './pages/Overview';
 import Firewall, { newRule, setEditRequest } from './pages/Firewall';
@@ -29,7 +29,7 @@ const headings: Record<Page, { title: string; tagline: string }> = {
   'Intrusion detection': { title: 'Eyes on the wire.', tagline: 'Suricata watches traffic for known threats.' },
   'File sharing': { title: 'Folders for the household.', tagline: 'SMB shares served from this router.' },
   'Guest portal': { title: 'A proper welcome.', tagline: 'Ask guests to accept your terms before they get online.' },
-  'System': { title: 'The router itself.', tagline: 'Identity, management access and configuration files.' },
+  'System': { title: 'The router itself.', tagline: 'Identity, management access, configuration files and software updates.' },
 };
 
 const workspaceNav: Array<{ page: Page; icon: () => JSX.Element }> = [
@@ -105,7 +105,7 @@ function Console() {
         </nav>
         <div class="nav-label system-label">SYSTEM</div>
         <nav>
-          <button classList={{ active: page() === 'System' }} onClick={() => go('System')}><Settings size={18} />System</button>
+          <button classList={{ active: page() === 'System' }} onClick={() => go('System')}><Settings size={18} />System<Show when={updateInfo()?.updateAvailable}><span class="nav-count" title={`Lignite ${updateInfo()!.latest} is available`}>UPDATE</span></Show></button>
           <button onClick={exportConfig}><Download size={18} />Export configuration</button>
         </nav>
         <div class="sidebar-bottom">

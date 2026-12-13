@@ -82,6 +82,44 @@ CloudFront distribution. Should the repository ever be private again, set
 `LIGNITE_GITHUB_TOKEN` to a token with read access and the installer
 downloads through GitHub's API instead.
 
+## Update
+
+From the console: **System → Software** shows the installed and newest
+versions and installs an update. From a root shell:
+
+```bash
+lignite update --check
+```
+
+```bash
+lignite update
+```
+
+An update replaces one file, `/usr/local/bin/lignite` (the console is inside
+it), and restarts the management daemon. The firewall, DHCP, DNS and the other
+services are separate processes and keep running, so the network is not
+interrupted. Before anything is replaced, the new binary must match the
+release's SHA-256, run on this machine and report the expected version, and
+accept the router's current configuration. The daemon also looks for a newer
+release once a day and the console shows a marker when there is one; nothing
+is installed automatically.
+
+The replaced binary is kept as `/usr/local/bin/lignite.previous`:
+
+```bash
+lignite update --rollback
+```
+
+Also: `lignite update --version v0.1.2` installs a specific release (older
+ones included), and `lignite update --from /media/usb/lignite` takes the
+release files (`lignite-x86_64-linux.tar.gz`, `SHA256SUMS`, `VERSION`) from a
+directory instead of downloading them.
+
+What `lignite update` does not do: change the systemd unit or install new
+Debian packages. If a release needs either, its notes will say to re-run the
+installer, which keeps the existing configuration and password. Debian's own
+packages are updated the usual way with `apt`.
+
 ## How it works
 
 ```
@@ -134,6 +172,7 @@ lignite check [FILE]           validate a configuration
 lignite render [--out DIR]     show the files a configuration generates
 lignite apply [FILE]           activate, then wait for confirmation
 lignite confirm | rollback
+lignite update [--check]       update Lignite itself, or only look for a newer release
 lignite passwd                 set the console password
 lignite blocklists             download the DNS blocklists now
 lignite smb-user add NAME      create a file-sharing account
@@ -185,8 +224,12 @@ adjust details on first boot. Known gaps:
 * **Suricata** is started with Debian's stock `suricata.yaml` plus
   command-line overrides; the override syntax and the default IPS drop groups
   need checking against a running Suricata 7.
-* **Release signing.** The installer verifies a SHA-256 published next to the
-  binary, which catches corruption but not a compromised release.
+* **Release signing.** The installer and `lignite update` verify a SHA-256
+  published next to the binary, which catches corruption but not a compromised
+  release.
+* **Updates are not self-healing.** If a new version starts but misbehaves,
+  going back is a manual `lignite update --rollback`; the console's restart
+  wait has not been exercised against a real service restart yet.
 * **The release workflow has not run yet**, so there is no release for the
   installer to download until a `v*` tag is pushed and that build succeeds.
 * **One WAN.** No multi-WAN failover, no PPPoE, no hairpin NAT, no UPnP.

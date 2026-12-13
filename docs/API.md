@@ -90,6 +90,34 @@ type DnsStats = {
 };
 ```
 
+## Software update
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/update` | | `UpdateInfo`; add `?refresh=1` to ask the release location again now |
+| POST | `/api/update` | `{version?}` | `{ok, from, to, log, restarting}`; `409 {error}` when nothing was installed |
+| POST | `/api/update/rollback` | | same shape; swaps back to the version kept from before the last update |
+
+```ts
+type UpdateInfo = {
+  current: string;            // running version, "0.1.2"
+  latest: string | null;      // newest release, null when the check failed
+  updateAvailable: boolean;
+  checkedAt: number;          // unix seconds of the last check (the daemon also checks daily)
+  error: string | null;       // why the last check failed
+  previous: string | null;    // version kept for rollback
+  source: string;             // where releases come from
+};
+```
+
+`POST /api/update` without a `version` installs the newest release; with one
+it installs exactly that release, which may be older. Before the binary is
+replaced, the download's SHA-256 must match the release's `SHA256SUMS`, the new
+binary must run and report the expected version, and it must accept the
+current configuration. When `restarting` is true the daemon restarts about a
+second after responding: sessions end, so the console should poll
+`/api/session` until `version` equals `to`, then reload.
+
 ## Config
 
 ```ts

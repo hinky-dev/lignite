@@ -27,6 +27,7 @@ mod dnsblock;
 mod portal;
 mod sys;
 mod telemetry;
+mod update;
 mod vpn;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -116,6 +117,27 @@ enum Command {
     },
     /// Download the DNS blocklists now.
     Blocklists,
+    /// Update Lignite to the newest release (or check for one).
+    Update {
+        /// Only report whether a newer release exists.
+        #[arg(long)]
+        check: bool,
+        /// Install without asking.
+        #[arg(long, short)]
+        yes: bool,
+        /// Install this release instead of the newest, e.g. v0.1.2. May be older.
+        #[arg(long, value_name = "VERSION", conflicts_with = "rollback")]
+        version: Option<String>,
+        /// Take the release files from this directory instead of downloading them.
+        #[arg(long, value_name = "DIR")]
+        from: Option<PathBuf>,
+        /// Return to the version that was installed before the last update.
+        #[arg(long, conflicts_with_all = ["check", "from"])]
+        rollback: bool,
+        /// Leave the running daemon on the old version until it is next restarted.
+        #[arg(long)]
+        no_restart: bool,
+    },
     /// Manage file-sharing accounts.
     SmbUser {
         #[command(subcommand)]
@@ -330,6 +352,55 @@ fn run(cli: Cli) -> Result<()> {
             out!("{} domains blocked.", meta.entries);
             Ok(())
         }
+        Command::Update { check, yes, version, from, rollback, no_restart } => {
+            let source = match from {
+                Some(dir) => update::Source::Dir(dir),
+                None => update::Source::configured(&sys)?,
+            };
+            let current = update::Version::current();
+            if check {
+                let latest = update::latest(&sys, &source)?;
+                out!("Installed: {current}   Newest: {latest}   ({})", source.describe());
+                out!("{}", if latest > current { "An update is available: run `lignite update`." } else { "Lignite is up to date." });
+                return Ok(());
+            }
+            require_root(&sys)?;
+            let done = if rollback {
+                let Some(previous) = update::previous(&sys) else { bail!("there is no earlier version to return to") };
+                if !confirmed(yes, &format!("Return from version {current} to {previous}?"))? {
+                    return Ok(());
+                }
+                update::rollback(&sys)?
+            } else {
+                let target = match &version {
+                    Some(v) => update::Version::parse(v).ok_or_else(|| anyhow!("{v} is not a version like v0.1.2"))?,
+                    None => update::latest(&sys, &source)?,
+                };
+                if target == current {
+                    out!("Lignite {current} is already the newest release.");
+                    return Ok(());
+                }
+                if target < current && version.is_none() {
+                    out!("The newest release ({target}) is older than the installed version ({current}); nothing to do.");
+                    return Ok(());
+                }
+                if !confirmed(yes, &format!("Update Lignite from {current} to {target}?"))? {
+                    return Ok(());
+                }
+                update::install(&sys, &source, Some(target), version.is_some())?
+            };
+            done.log.iter().for_each(|l| out!("  {l}"));
+            if no_restart {
+                out!("Version {} is installed. The running daemon stays on {} until `systemctl restart lignite`.", done.to, done.from);
+            } else if update::restart_daemon(&sys, true) {
+                out!("Lignite {} is installed and the management daemon has been restarted. The network was not interrupted.", done.to);
+            } else if sys.exec && sys.root == std::path::Path::new("/") {
+                bail!("version {} is installed, but the daemon did not restart; check `systemctl status lignite`, or run `lignite update --rollback`", done.to);
+            } else {
+                out!("Version {} is installed under {}.", done.to, sys.root.display());
+            }
+            Ok(())
+        }
         Command::SmbUser { action } => {
             require_root(&sys)?;
             let (SmbUser::Add { name } | SmbUser::Remove { name }) = &action;
@@ -361,6 +432,22 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Asks a yes/no question on the terminal. Without a terminal the caller must
+/// have passed `--yes`.
+fn confirmed(yes: bool, question: &str) -> Result<bool> {
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("{question} Pass --yes to go ahead without a terminal.");
+    }
+    let _ = write!(std::io::stdout(), "{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
 /// Holds the terminal until the administrator proves they can still reach the

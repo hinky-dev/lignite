@@ -3,6 +3,7 @@
 #
 #   dist/lignite-x86_64-linux.tar.gz   the statically linked binary (console embedded)
 #   dist/SHA256SUMS
+#   dist/VERSION                       what `lignite update` reads to find the newest release
 #   dist/install.sh                    bootstrap script with the release location filled in
 #
 # Publish dist/ as a GitHub release, or sync it to the S3 bucket behind a
@@ -20,6 +21,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TARGET="${TARGET:-x86_64-unknown-linux-musl}"
+VERSION="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' Cargo.toml | head -n1)"
+[ -n "$VERSION" ] || { echo "could not read the version from Cargo.toml" >&2; exit 1; }
 
 echo "==> Building the web console"
 (cd ui && npm ci && npm run build)
@@ -41,6 +44,7 @@ if [ -n "${RELEASE_REPO:-}" ]; then
   sed -i "s#^DEFAULT_REPO=\".*\"#DEFAULT_REPO=\"${RELEASE_REPO}\"#; s#github.com/hinky-dev/lignite#github.com/${RELEASE_REPO}#g" dist/install.sh
 fi
 
-(cd dist && sha256sum lignite-x86_64-linux.tar.gz install.sh >SHA256SUMS)
-echo "==> Release files:"
+printf '%s\n' "$VERSION" >dist/VERSION
+(cd dist && sha256sum lignite-x86_64-linux.tar.gz install.sh VERSION >SHA256SUMS)
+echo "==> Release files for version $VERSION:"
 ls -l dist

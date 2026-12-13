@@ -39,6 +39,8 @@ VERSION="${LIGNITE_VERSION:-latest}"
 REPO="${LIGNITE_REPO:-$DEFAULT_REPO}"
 BASE_URL="${LIGNITE_BASE_URL:-$DEFAULT_BASE_URL}"
 BASE_URL="${BASE_URL%/}"
+# Remembered for `lignite update`; install_binary may point BASE_URL at GitHub.
+SOURCE_BASE_URL="$BASE_URL"
 GITHUB_API="${LIGNITE_GITHUB_API:-https://api.github.com}"
 ARTIFACT="lignite-x86_64-linux.tar.gz"
 BIN=/usr/local/bin/lignite
@@ -265,6 +267,20 @@ choose_interfaces() {
   done
 }
 
+# Tells `lignite update` where this router's releases come from, when that is
+# not the default repository.
+record_release_source() {
+  local file=/etc/lignite/update.json
+  case "$SOURCE_BASE_URL$REPO" in *[\"\\[:space:]]*) die "the release location contains characters that are not allowed" ;; esac
+  if [ -n "$SOURCE_BASE_URL" ]; then
+    printf '{"baseUrl": "%s"}\n' "$SOURCE_BASE_URL" >"$file"
+  elif [ "$REPO" != "hinky-dev/lignite" ]; then
+    printf '{"repo": "%s"}\n' "$REPO" >"$file"
+  else
+    rm -f "$file"
+  fi
+}
+
 write_configuration() {
   if [ -e /etc/lignite/config.json ]; then
     say "Keeping the existing configuration in /etc/lignite/config.json"
@@ -309,6 +325,8 @@ Lignite is installed. Nothing on your network has changed yet.
   After activation the console and SSH are reachable from the LAN side only:
       https://$(printf '%s' "${LAN_ADDR:-192.168.10.1/24}" | cut -d/ -f1):8443
 
+  Update later with:               lignite update   (or System → Software in the console)
+
   Useful commands:  lignite status | lignite check | lignite render | lignite rollback
 EOF
 }
@@ -318,6 +336,7 @@ main() {
   install_packages
   install_binary
   install_system_files
+  record_release_source
   write_configuration
   set_password
   finish

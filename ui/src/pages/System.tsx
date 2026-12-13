@@ -5,6 +5,7 @@ import { applyState } from '../ApplyFlow';
 import { applied, cfg, logout, meta, pending, session, setDraft, status, toast, update } from '../store';
 import { bytes, duration } from '../format';
 import { download } from '../ui';
+import Software from './Software';
 
 export function exportConfig() {
   download(`lignite-${cfg().system.hostname || 'router'}.json`, JSON.stringify(cfg(), null, 2));
@@ -77,6 +78,7 @@ export default function System() {
         <div class="health-line"><span>Memory in use</span><b>{status() ? `${bytes((status()!.system.memTotalKb - status()!.system.memAvailableKb) * 1024)} of ${bytes(status()!.system.memTotalKb * 1024)}` : '—'}</b></div>
         <Show when={!session()?.demo}><div class="button-row"><button class="button" onClick={logout}><LogOut size={14} />Log out</button></div></Show>
       </section>
+      <Software />
     </div>
   );
 }

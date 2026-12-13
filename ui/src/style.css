@@ -172,3 +172,5 @@ span.rule-name{display:inline-block}
 @media(max-width:650px){.apply-bar{flex-wrap:wrap}.form-grid.three{grid-template-columns:1fr}.inline-add{flex-wrap:wrap}.setting-row small{max-width:none}.banner{flex-wrap:wrap}.facts{padding:4px 17px 18px}}
 .page-grid .top-grid{grid-template-columns:1fr;gap:20px}
 .modal:focus{outline:none}
+
+.update-steps{list-style:none;padding:0;margin:14px 0;display:flex;flex-direction:column;gap:7px}.update-steps li{display:flex;align-items:center;gap:8px;font-size:11px;color:#6e8459}.update-steps svg{color:#7e9566}

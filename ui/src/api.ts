@@ -139,6 +139,12 @@ export type VpnStatus = {
   }>;
 };
 
+export type UpdateInfo = {
+  current: string; latest: string | null; updateAvailable: boolean;
+  checkedAt: number; error: string | null; previous: string | null; source: string;
+};
+export type UpdateResult = { ok: boolean; from: string; to: string; log: string[]; restarting: boolean };
+
 export type RenderedFile = { path: string; content: string };
 export type ApplyResult = { ok: boolean; issues: Issue[]; generation: number | null; confirmSeconds: number; log: string[] };
 
@@ -212,4 +218,7 @@ export const api = {
   keypair: () => post<{ privateKey: string; publicKey: string }>('/api/vpn/keypair'),
   portalSessions: () => get<{ sessions: Array<{ address: string; secondsLeft: number }> }>('/api/portal/sessions'),
   portalRevoke: (address: string) => post<{ ok: boolean }>('/api/portal/revoke', { address }),
+  updateInfo: (refresh = false) => get<UpdateInfo>(refresh ? '/api/update?refresh=1' : '/api/update'),
+  update: (version?: string) => post<UpdateResult>('/api/update', version ? { version } : {}),
+  updateRollback: () => post<UpdateResult>('/api/update/rollback'),
 };
