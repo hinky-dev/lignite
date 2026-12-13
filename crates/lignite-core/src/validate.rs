@@ -129,7 +129,8 @@ fn networks(cfg: &Config, r: &mut Report) {
             r.error(format!("{p}.vlan"), format!("Interface name {ifname} is longer than 15 characters."));
         }
         if !ifnames.insert(ifname.clone()) {
-            r.error(format!("{p}.interface"), format!("{ifname} carries more than one network."));
+            let hint = if n.vlan.is_some() && !ifname.contains('.') { " VLANs on long interface names are named vlan<id>, so the same VLAN id cannot be used on two such interfaces." } else { "" };
+            r.error(format!("{p}.interface"), format!("{ifname} carries more than one network.{hint}"));
         }
         if let Some(mtu) = n.mtu {
             if !(576..=9216).contains(&mtu) {
@@ -550,6 +551,27 @@ mod tests {
     fn starter_and_demo_are_valid() {
         assert_eq!(errors(&Config::starter("enp1s0f0", "enp1s0f1", "192.168.10.1/24")), Vec::<String>::new());
         assert_eq!(errors(&Config::demo()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn long_interface_names_still_take_vlans() {
+        // X710 ports (i40e) carry a port suffix: enp1s0f0np0 is 11 characters.
+        let mut c = Config::starter("enp1s0f0np0", "enp1s0f1np1", "192.168.10.1/24");
+        let vlan = |name: &str, id: u16, third: u8| Network { name: name.into(), kind: NetworkKind::Lan, interface: "enp1s0f1np1".into(), vlan: Some(id), address: Some(format!("192.168.{third}.1/24")), gateway: None, mtu: None, dhcp: None, management: false, ping: true };
+        c.networks.push(vlan("Guest", 20, 20));
+        c.networks.push(vlan("Cameras", 1000, 30));
+        assert_eq!(c.networks[2].ifname(), "enp1s0f1np1.20");
+        assert_eq!(c.networks[3].ifname(), "vlan1000", "the dotted name would be 16 characters");
+        assert_eq!(errors(&c), Vec::<String>::new());
+        let files = crate::render(&c, &crate::Runtime::default());
+        let get = |path: &str| files.iter().find(|f| f.path == path).map(|f| f.content.clone()).unwrap_or_else(|| panic!("{path} not rendered"));
+        assert!(get("/etc/systemd/network/10-lignite-enp1s0f1np1.network").contains("VLAN=enp1s0f1np1.20\nVLAN=vlan1000\n"));
+        assert!(get("/etc/systemd/network/10-lignite-vlan1000.netdev").contains("Name=vlan1000\nKind=vlan\n\n[VLAN]\nId=1000"));
+        assert!(get("/etc/nftables.conf").contains("iifname \"vlan1000\""));
+
+        // The same id on a second long-named trunk would collide.
+        c.networks.push(Network { interface: "enp1s0f0np0".into(), address: Some("192.168.40.1/24".into()), ..vlan("Other", 1000, 40) });
+        assert!(errors(&c).iter().any(|e| e.contains("vlan1000 carries more than one network")));
     }
 
     #[test]

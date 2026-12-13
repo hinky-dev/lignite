@@ -15,7 +15,8 @@ export default function Networks() {
   const [error, setError] = createSignal('');
   const nics = usePoll(api.interfaces, 30000);
   const live = (zone: string) => status()?.interfaces.find(i => i.zone === zone);
-  const ifname = (n: Network) => (n.vlan ? `${n.interface}.${n.vlan}` : n.interface);
+  // Mirrors the router: Linux interface names stop at 15 characters, so a VLAN on a long parent name is vlan<id>.
+  const ifname = (n: Network) => (!n.vlan ? n.interface : `${n.interface}.${n.vlan}`.length <= 15 ? `${n.interface}.${n.vlan}` : `vlan${n.vlan}`);
   const open = (n: Network | null) => {
     const network = structuredClone(n || blank());
     setEditing({ original: n?.name ?? null, network, vlan: network.vlan ? String(network.vlan) : '', mtu: network.mtu ? String(network.mtu) : '', lease: String(network.dhcp?.leaseHours ?? 12) });

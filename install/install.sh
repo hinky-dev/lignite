@@ -124,7 +124,11 @@ install_packages() {
   done
 }
 
-curl_https() { curl -fsSL --proto '=https' --tlsv1.2 "$@"; }
+# A stalled transfer (under 1 kB/s for 30 s) is abandoned and retried rather
+# than left hanging.
+curl_https() {
+  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --retry 3 "$@"
+}
 
 # Downloads $1 from a plain HTTPS location: a public GitHub release, or
 # LIGNITE_BASE_URL / CloudFront.
@@ -237,9 +241,11 @@ ROTATE
   systemctl daemon-reload
 }
 
-# Physical interfaces as "name driver"; the 10 GbE ports (ixgbe) sort first.
+# Physical interfaces as "name driver ..."; ports on the 10 GbE cards sort
+# first (ixgbe: X520/X540/X550, i40e: X710/XL710, ice: E810), so they are the
+# ones proposed as WAN and LAN.
 list_nics() {
-  "$BIN" interfaces | awk '{print ($2 == "ixgbe" ? 0 : 1), $0}' | sort -k1,1n -k2,2 | cut -d' ' -f2-
+  "$BIN" interfaces | awk '{print (($2 == "ixgbe" || $2 == "i40e" || $2 == "ice") ? 0 : 1), $0}' | sort -k1,1n -k2,2 | cut -d' ' -f2-
 }
 
 choose_interfaces() {

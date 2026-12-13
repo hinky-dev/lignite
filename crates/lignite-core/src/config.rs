@@ -116,9 +116,21 @@ pub struct Network {
 
 impl Network {
     /// Kernel interface name carrying this network.
+    ///
+    /// A VLAN is normally `<parent>.<id>`. Linux caps interface names at 15
+    /// characters, and some cards have long names of their own (an X710 port
+    /// is `enp1s0f0np0`, so VLAN 1000 would not fit); those VLANs are named
+    /// `vlan<id>` instead.
     pub fn ifname(&self) -> String {
         match self.vlan {
-            Some(v) => format!("{}.{}", self.interface, v),
+            Some(v) => {
+                let dotted = format!("{}.{}", self.interface, v);
+                if dotted.len() <= crate::net::IFNAME_MAX {
+                    dotted
+                } else {
+                    format!("vlan{v}")
+                }
+            }
             None => self.interface.clone(),
         }
     }

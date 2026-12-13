@@ -124,7 +124,7 @@ impl Source {
             return Ok(());
         }
         let url = self.url(version, file)?;
-        let out = sys.run("curl", &["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "10", "--max-time", &max_secs.to_string(), "--max-filesize", MAX_DOWNLOAD, "-o", &dest.to_string_lossy(), "--", &url]);
+        let out = sys.run("curl", &["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "10", "--max-time", &max_secs.to_string(), "--speed-limit", "1024", "--speed-time", "30", "--retry", "2", "--max-filesize", MAX_DOWNLOAD, "-o", &dest.to_string_lossy(), "--", &url]);
         if out.skipped {
             bail!("updates need the real system; this is a dry run");
         }

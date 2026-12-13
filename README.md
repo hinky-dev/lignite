@@ -19,9 +19,18 @@ configuration for the ones in Debian and tells them to reload.
 | File sharing | `samba` | generates `smb.conf` |
 | Captive portal | `nftables` set + redirect | serves the splash page, adds clients to the set |
 
-Target hardware: Dell OptiPlex 5060 SFF (i5-8500, 16 GB) with an Intel
-X550-T2. The X550 uses the in-kernel `ixgbe` driver, so no extra packages are
-needed; the installer proposes its two ports as WAN and LAN.
+Target hardware: Dell OptiPlex 5060 SFF (i5-8500, 16 GB) with a dual-port
+Intel 10 GbE card. Both supported cards use drivers that are in Debian's
+kernel, so no extra packages are needed, and the installer proposes the card's
+two ports as WAN and LAN:
+
+| Card | Driver | Notes |
+|---|---|---|
+| X550-T2 (copper, RJ45) | `ixgbe` | |
+| X710-DA2 (SFP+, fiber or DAC) | `i40e` | The card only brings up a link with SFP+ modules it accepts; buy Intel-compatible-coded optics or passive DAC cables. Ports are named like `enp1s0f0np0`. |
+
+Lignite itself does not depend on the card: it works with whatever interface
+names the kernel reports.
 
 ## Install
 

@@ -88,10 +88,13 @@ pub fn parse_ipv4_or_cidr(s: &str) -> Option<String> {
     Cidr4::parse(s).map(|c| format!("{}/{}", c.addr, c.prefix))
 }
 
+/// Longest interface name the kernel accepts (IFNAMSIZ minus the terminator).
+pub const IFNAME_MAX: usize = 15;
+
 /// Linux interface name: 1–15 characters from a conservative set.
 pub fn valid_ifname(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 15
+        && s.len() <= IFNAME_MAX
         && s != "."
         && s != ".."
         && s.bytes()
