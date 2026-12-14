@@ -35,7 +35,7 @@ set -euo pipefail
 DEFAULT_REPO="hinky-dev/lignite"
 DEFAULT_BASE_URL=""
 
-VERSION="${LIGNITE_VERSION:-latest}"
+RELEASE_VERSION="${LIGNITE_VERSION:-latest}"
 REPO="${LIGNITE_REPO:-$DEFAULT_REPO}"
 BASE_URL="${LIGNITE_BASE_URL:-$DEFAULT_BASE_URL}"
 BASE_URL="${BASE_URL%/}"
@@ -88,9 +88,13 @@ ask() {  # ask <prompt> <default>
 
 preflight() {
   [ "$(id -u)" -eq 0 ] || die "run this installer as root"
-  local id="" version="" arch
+  local id version arch
+  # Read os-release in a subshell: it defines VERSION, NAME, ID and more, and
+  # must not overwrite this script's own variables.
   # shellcheck disable=SC1091
-  . /etc/os-release 2>/dev/null && id="${ID:-}" && version="${VERSION_ID:-}"
+  id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}")" || id=""
+  # shellcheck disable=SC1091
+  version="$(. /etc/os-release 2>/dev/null && printf '%s' "${VERSION_ID:-}")" || version=""
   arch="$(uname -m)"
   if [ "$id" != "debian" ] || [ "$version" != "13" ] || [ "$arch" != "x86_64" ]; then
     if [ "${LIGNITE_FORCE:-0}" = "1" ]; then
@@ -149,10 +153,10 @@ github_token() {
 
 github_release() {
   local path="releases/latest"
-  [ "$VERSION" = "latest" ] || path="releases/tags/$VERSION"
+  [ "$RELEASE_VERSION" = "latest" ] || path="releases/tags/$RELEASE_VERSION"
   curl_https -H @"$TMP/auth" -H "Accept: application/vnd.github+json" \
     -o "$TMP/release.json" "$GITHUB_API/repos/$REPO/$path" \
-    || die "could not read release '$VERSION' of $REPO. Check that the release exists and that the token has 'Contents: Read-only' access to this repository."
+    || die "could not read release '$RELEASE_VERSION' of $REPO. Check that the release exists and that the token has 'Contents: Read-only' access to this repository."
 }
 
 # Downloads release file $1 through its API URL. GitHub answers with a redirect
@@ -179,16 +183,16 @@ install_binary() {
       github_token
       github_release
       fetch=fetch_from_github
-    elif [ "$VERSION" = "latest" ]; then
+    elif [ "$RELEASE_VERSION" = "latest" ]; then
       BASE_URL="https://github.com/$REPO/releases/latest/download"
       fetch=fetch_from_base_url
     else
-      BASE_URL="https://github.com/$REPO/releases/download/$VERSION"
+      BASE_URL="https://github.com/$REPO/releases/download/$RELEASE_VERSION"
       fetch=fetch_from_base_url
     fi
-    say "Downloading Lignite ($VERSION) from ${BASE_URL:-github.com/$REPO (authenticated)}"
+    say "Downloading Lignite ($RELEASE_VERSION) from ${BASE_URL:-github.com/$REPO (authenticated)}"
     for file in "$ARTIFACT" SHA256SUMS; do
-      "$fetch" "$file" || die "could not download $file. Check that release '$VERSION' exists${BASE_URL:+ at $BASE_URL}."
+      "$fetch" "$file" || die "could not download $file. Check that release '$RELEASE_VERSION' exists${BASE_URL:+ at $BASE_URL}."
     done
     rm -f "$TMP/auth"
     (cd "$TMP" && grep " $ARTIFACT\$" SHA256SUMS | sha256sum -c --quiet -) \
