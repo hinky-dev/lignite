@@ -51,7 +51,7 @@ the API at all proves the change did not lock them out.
 | Method | Path | Response |
 |---|---|---|
 | GET | `/api/status` | see `Status` |
-| GET | `/api/interfaces` | `{interfaces:[{name, driver, mac, speedMbps, up}]}` — physical NICs |
+| GET | `/api/interfaces` | `{interfaces:[{name, driver, mac, speedMbps, up, enabled}]}` — every hardware network port, used or not. `enabled` is false for a port no network uses (it is switched off, so `up` says nothing about its cable). VLANs and tunnels are not listed. |
 | GET | `/api/firewall/counters` | `{rules:{[ruleId]:{packets, bytes}}}` |
 | GET | `/api/firewall/ruleset` | `{text}` — the live `nft list table inet lignite` |
 | GET | `/api/dns/stats` | see `DnsStats` |
@@ -89,6 +89,16 @@ type DnsStats = {
   lists: Array<{url: string; entries: number; updated: number|null; error: string|null}>;
 };
 ```
+
+## Power
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| POST | `/api/system/power` | `{action: "reboot" \| "poweroff"}` | `{ok, action, scheduled}` |
+
+Restarts or powers off the whole machine about a second after responding.
+`scheduled` is false in demo mode, where nothing happens. After a reboot the
+console should poll `/api/session` until it has failed and then succeeded.
 
 ## Software update
 

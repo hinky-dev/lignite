@@ -287,7 +287,11 @@ pub struct Nic {
     pub driver: Option<String>,
     pub mac: Option<String>,
     pub speed_mbps: Option<u32>,
+    /// A link is established.
     pub up: bool,
+    /// The interface is switched on. A port no network uses stays off, and
+    /// then nothing can be said about its cable or module.
+    pub enabled: bool,
 }
 
 /// Physical network cards (those backed by a device, so no VLANs or tunnels).
@@ -297,11 +301,14 @@ pub fn physical_interfaces(sys: &Sys) -> Vec<Nic> {
         .filter(|name| sys.exists(&format!("/sys/class/net/{name}/device")))
         .map(|name| {
             let driver = std::fs::read_link(sys.path(&format!("/sys/class/net/{name}/device/driver"))).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            // `flags` is hexadecimal; bit 0 is IFF_UP (administratively up).
+            let enabled = sysfs(sys, &name, "flags").and_then(|f| u32::from_str_radix(f.trim_start_matches("0x"), 16).ok()).is_some_and(|f| f & 1 == 1);
             Nic {
                 driver,
                 mac: sysfs(sys, &name, "address"),
                 speed_mbps: sysfs(sys, &name, "speed").and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).map(|v| v as u32),
                 up: sysfs(sys, &name, "operstate").as_deref() == Some("up"),
+                enabled,
                 name,
             }
         })
@@ -389,6 +396,39 @@ pub fn alerts(sys: &Sys, limit: usize) -> Vec<Alert> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_every_physical_port_including_unused_ones() {
+        let dir = std::env::temp_dir().join(format!("lignite-nics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sys = Sys::new(Some(dir.clone()), false);
+        // name, has a device behind it, flags, operstate, speed
+        for (name, physical, flags, state, speed) in [
+            ("eno1", true, "0x1003", "up", "1000"),
+            ("enp1s0f0np0", true, "0x1002", "down", "-1"),
+            ("enp1s0f1np1", true, "0x1003", "down", "-1"),
+            ("lo", false, "0x9", "unknown", ""),
+            ("eno1.20", false, "0x1003", "up", "1000"),
+            ("wg0", false, "0x91", "unknown", ""),
+        ] {
+            let base = format!("/sys/class/net/{name}");
+            sys.write(&format!("{base}/flags"), &format!("{flags}\n"), 0o644).unwrap();
+            sys.write(&format!("{base}/operstate"), &format!("{state}\n"), 0o644).unwrap();
+            sys.write(&format!("{base}/address"), "68:05:ca:7d:5e:ca\n", 0o644).unwrap();
+            sys.write(&format!("{base}/speed"), &format!("{speed}\n"), 0o644).unwrap();
+            if physical {
+                sys.mkdir(&format!("{base}/device"), 0o755).unwrap();
+            }
+        }
+        let nics = physical_interfaces(&sys);
+        let names: Vec<&str> = nics.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["eno1", "enp1s0f0np0", "enp1s0f1np1"], "VLANs, tunnels and loopback are not hardware");
+        let state = |name: &str| nics.iter().find(|n| n.name == name).map(|n| (n.enabled, n.up, n.speed_mbps)).unwrap();
+        assert_eq!(state("eno1"), (true, true, Some(1000)));
+        assert_eq!(state("enp1s0f0np0"), (false, false, None), "a port no network uses is switched off");
+        assert_eq!(state("enp1s0f1np1"), (true, false, None), "switched on, but no cable or module");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn counters_from_nft_json() {

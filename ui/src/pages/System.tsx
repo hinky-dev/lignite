@@ -5,6 +5,7 @@ import { applyState } from '../ApplyFlow';
 import { applied, cfg, logout, meta, pending, session, setDraft, status, toast, update } from '../store';
 import { bytes, duration } from '../format';
 import { download } from '../ui';
+import Power from './Power';
 import Software from './Software';
 
 export function exportConfig() {
@@ -79,6 +80,7 @@ export default function System() {
         <Show when={!session()?.demo}><div class="button-row"><button class="button" onClick={logout}><LogOut size={14} />Log out</button></div></Show>
       </section>
       <Software />
+      <Power />
     </div>
   );
 }

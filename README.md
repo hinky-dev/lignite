@@ -91,6 +91,13 @@ CloudFront distribution. Should the repository ever be private again, set
 `LIGNITE_GITHUB_TOKEN` to a token with read access and the installer
 downloads through GitHub's API instead.
 
+## Console extras
+
+* **Networks → Hardware interfaces** lists every network port the machine
+  has, including ones no network uses yet (a newly installed card shows up
+  here), with driver, MAC, link state and which networks use it.
+* **System → Power** restarts or powers off the router.
+
 ## Update
 
 From the console: **System → Software** shows the installed and newest

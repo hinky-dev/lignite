@@ -127,7 +127,8 @@ export type Alert = {
   action: string;
 };
 
-export type PhysicalInterface = { name: string; driver: string | null; mac: string | null; speedMbps: number | null; up: boolean };
+/** `enabled` is false for a port no network uses: it is switched off, so its link state is unknown. */
+export type PhysicalInterface = { name: string; driver: string | null; mac: string | null; speedMbps: number | null; up: boolean; enabled: boolean };
 
 export type VpnStatus = {
   tunnels: Array<{
@@ -221,4 +222,5 @@ export const api = {
   updateInfo: (refresh = false) => get<UpdateInfo>(refresh ? '/api/update?refresh=1' : '/api/update'),
   update: (version?: string) => post<UpdateResult>('/api/update', version ? { version } : {}),
   updateRollback: () => post<UpdateResult>('/api/update/rollback'),
+  power: (action: 'reboot' | 'poweroff') => post<{ ok: boolean; action: string; scheduled: boolean }>('/api/system/power', { action }),
 };

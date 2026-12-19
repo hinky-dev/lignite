@@ -126,6 +126,7 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/portal/revoke", post(portal_revoke))
         .route("/api/update", get(get_update).post(post_update))
         .route("/api/update/rollback", post(post_update_rollback))
+        .route("/api/system/power", post(post_power))
         .fallback(static_asset)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
@@ -488,8 +489,17 @@ async fn get_interfaces(State(app): State<Arc<App>>) -> Api {
     blocking(&app, |a| {
         let mut nics = if a.demo { vec![] } else { telemetry::physical_interfaces(&a.sys) };
         if a.demo {
-            for (name, driver) in [("enp1s0f0", "ixgbe"), ("enp1s0f1", "ixgbe"), ("eno1", "e1000e")] {
-                nics.push(telemetry::Nic { name: name.into(), driver: Some(driver.into()), mac: None, speed_mbps: Some(if driver == "ixgbe" { 10_000 } else { 1_000 }), up: true });
+            // The demo box has the two ports its sample networks use, plus an
+            // onboard port and a second card nobody has assigned yet.
+            for (i, (name, driver, in_use)) in [("enp1s0f0", "ixgbe", true), ("enp1s0f1", "ixgbe", true), ("eno1", "e1000e", false), ("enp2s0f0np0", "i40e", false), ("enp2s0f1np1", "i40e", false)].into_iter().enumerate() {
+                nics.push(telemetry::Nic {
+                    name: name.into(),
+                    driver: Some(driver.into()),
+                    mac: Some(format!("02:00:5e:10:00:{i:02x}")),
+                    speed_mbps: in_use.then_some(10_000),
+                    up: in_use,
+                    enabled: in_use,
+                });
             }
         }
         json!({ "interfaces": nics })
@@ -670,4 +680,39 @@ async fn post_update_rollback(State(app): State<Arc<App>>) -> Api {
     }
     let done = blocking(&app, |a| update::rollback(&a.sys)).await?.map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
     update_response(&app, done)
+}
+
+// ---- power ------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PowerBody {
+    /// `reboot` or `poweroff`.
+    action: String,
+}
+
+/// Restarts or powers off the whole machine, shortly after answering so the
+/// console hears back first.
+async fn post_power(State(app): State<Arc<App>>, Json(body): Json<PowerBody>) -> Api {
+    let action = match body.action.as_str() {
+        "reboot" => "reboot",
+        "poweroff" => "poweroff",
+        _ => return Err(ApiError::new(StatusCode::BAD_REQUEST, "action must be reboot or poweroff")),
+    };
+    // Only ever on the real system: never from demo mode or a scratch root.
+    let scheduled = !app.demo && app.sys.exec && app.sys.root == std::path::Path::new("/");
+    if scheduled {
+        err!("lignite: {action} requested from the console");
+        let a = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let out = a.sys.run("systemctl", &["--no-block", action]);
+                if !out.ok {
+                    err!("lignite: {action} failed: {}", out.reason());
+                }
+            })
+            .await;
+        });
+    }
+    Ok(Json(json!({ "ok": true, "action": action, "scheduled": scheduled })))
 }

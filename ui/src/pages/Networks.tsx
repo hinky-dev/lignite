@@ -13,7 +13,13 @@ const blank = (): Network => ({ name: '', kind: 'lan', interface: '', vlan: null
 export default function Networks() {
   const [editing, setEditing] = createSignal<Editing | null>(null);
   const [error, setError] = createSignal('');
-  const nics = usePoll(api.interfaces, 30000);
+  const nics = usePoll(api.interfaces, 10000);
+  /** Draft networks carried by a hardware port, tagged ones marked with their VLAN id. */
+  const usedBy = (port: string) => cfg().networks.filter(n => n.interface === port);
+  const openOn = (port: string) => {
+    open(null);
+    patch({ interface: port });
+  };
   const live = (zone: string) => status()?.interfaces.find(i => i.zone === zone);
   // Mirrors the router: Linux interface names stop at 15 characters, so a VLAN on a long parent name is vlan<id>.
   const ifname = (n: Network) => (!n.vlan ? n.interface : `${n.interface}.${n.vlan}`.length <= 15 ? `${n.interface}.${n.vlan}` : `vlan${n.vlan}`);
@@ -119,6 +125,40 @@ export default function Networks() {
           <Show when={!cfg().networks.length}><div class="empty">No networks yet. Add an upstream (WAN) network and at least one local network.</div></Show>
         </div>
         <div class="table-footer"><span>Each network is also a firewall zone. VLAN networks share a physical interface with an 802.1Q tag.</span></div>
+      </section>
+
+      <section class="surface rule-surface">
+        <div class="section-title"><div class="rule-title"><h2>Hardware interfaces</h2><span class="count-badge">{nics.data()?.interfaces.length ?? 0}</span></div><span class="tiny-tag">OBSERVED</span></div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>INTERFACE</th><th>DRIVER</th><th>MAC</th><th>LINK</th><th>USED BY</th><th /></tr></thead>
+            <tbody>
+              <For each={nics.data()?.interfaces || []}>
+                {nic => (
+                  <tr>
+                    <td><code>{nic.name}</code></td>
+                    <td>{nic.driver || <span class="muted-note">—</span>}</td>
+                    <td><code>{nic.mac || '—'}</code></td>
+                    <td>
+                      <Show when={nic.up} fallback={<span class="muted-note">{nic.enabled ? 'No link (check cable or module)' : usedBy(nic.name).length ? 'Starts after you apply' : 'Not in use'}</span>}>
+                        <span class="up-badge">up</span><span class="link-speed">{speed(nic.speedMbps)}</span>
+                      </Show>
+                    </td>
+                    <td>
+                      <Show when={usedBy(nic.name).length} fallback={<span class="muted-note">Unassigned</span>}>
+                        <For each={usedBy(nic.name)}>{n => <span class="zone-chip">{n.name}{n.vlan ? ` · VLAN ${n.vlan}` : ''}</span>}</For>
+                      </Show>
+                    </td>
+                    <td><button class="text-button" onClick={() => openOn(nic.name)}>Add network here</button></td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+          <Show when={nics.error()}><div class="empty">The router's interface list is unavailable: {nics.error()}</div></Show>
+          <Show when={!nics.error() && nics.data() && !nics.data()!.interfaces.length}><div class="empty">The router reports no hardware network interfaces.</div></Show>
+        </div>
+        <div class="table-footer"><span>Every network port the router's hardware has, whether or not a network uses it. To move a network to another port, edit the network and pick the port.</span></div>
       </section>
 
       <section class="surface rule-surface">
