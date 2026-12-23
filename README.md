@@ -17,6 +17,7 @@ configuration for the ones in Debian and tells them to reload.
 | VPN | WireGuard (kernel) via `systemd-networkd` | generates tunnels and peers, creates keys |
 | IDS / IPS | `suricata`, `suricata-update` | chooses interfaces (IDS) or the netfilter queue (IPS), reads alerts |
 | File sharing | `samba` | generates `smb.conf` |
+| File shares stored in S3 | `rclone` mount (FUSE) under Samba | generates one mount unit per share, keeps the access keys apart from the configuration |
 | Captive portal | `nftables` set + redirect | serves the splash page, adds clients to the set |
 | Routing through Tor | `tor` (transparent proxy) + `nftables` redirects | generates `torrc` and the redirect and no-leak rules |
 
@@ -91,6 +92,45 @@ and `LIGNITE_BASE_URL` downloads from another HTTPS location such as a
 CloudFront distribution. Should the repository ever be private again, set
 `LIGNITE_GITHUB_TOKEN` to a token with read access and the installer
 downloads through GitHub's API instead.
+
+## File shares stored in S3
+
+A share can keep its files in an S3 bucket instead of on the router's disk.
+Devices see an ordinary network folder; the router mounts the bucket with
+`rclone`, buffers files on their way in and out, and uploads a saved file a few
+seconds after it is closed.
+
+Set it up under **File sharing → Add share → Stored in: An S3 bucket**, or in
+the configuration plus:
+
+```bash
+lignite s3-key set <share>
+```
+
+* **The access key is not in the configuration.** It is stored in
+  `/etc/lignite/secrets`, readable by root only, and is left out of exports,
+  saved generations and previews. The console can replace or remove it, never
+  show it.
+* **Give the key only what it needs.** The share editor shows an IAM policy
+  limited to the one bucket (or folder in it). Create an IAM user for the
+  share with that policy; do not use your account's main key.
+* **If the bucket is not connected, the share refuses connections**, so files
+  are never saved onto the router by mistake.
+* Other S3-compatible services work by entering their endpoint.
+
+What it is not: a real file system. Renaming is a copy and a delete, changing a
+large file uploads all of it again, and if two devices edit the same file the
+last save wins. A file is only on the router until its upload finishes; the
+File sharing page shows how many are still waiting. Speed is your internet
+upload speed, and S3 charges for storage, for every request and for downloads.
+
+**Show up in network browsers** (off by default) announces the file server over
+mDNS and WS-Discovery on the networks that may use it, so it appears in Finder
+and Windows Explorer.
+
+`tests/sandbox/s3.sh` mounts a bucket with the real `rclone` against a local
+S3 stand-in and uses it like a network folder; it runs on every push and before
+every release.
 
 ## Tor
 
@@ -231,6 +271,7 @@ lignite update [--check]       update Lignite itself, or only look for a newer r
 lignite passwd                 set the console password
 lignite blocklists             download the DNS blocklists now
 lignite smb-user add NAME      create a file-sharing account
+lignite s3-key set SHARE       store the access key of an S3-backed share
 ```
 
 `--root DIR` makes any command work on a scratch directory, and `--dry-run`
@@ -292,6 +333,9 @@ adjust details on first boot. Known gaps:
   through the Tor network from a router. Bridges and pluggable transports for
   censored networks are not configurable yet.
 * **Samba accounts** are created with `lignite smb-user`, not from the console.
+* **S3 shares and discovery** have not run on a router. The mount is tested
+  with real `rclone` against a stand-in, not against AWS and not through
+  Samba; the discovery daemons' configuration is untested.
 * **Captive portal** identifies clients by IPv4 address and redirects plain
   HTTP; it does not implement the RFC 8908 API.
 * **Console TLS** is a self-signed certificate generated on first start.

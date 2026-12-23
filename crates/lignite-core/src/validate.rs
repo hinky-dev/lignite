@@ -498,9 +498,11 @@ fn samba(cfg: &Config, zones: &[Zone], r: &mut Report) {
         if !ok || !names.insert(sh.name.to_ascii_lowercase()) {
             r.error(format!("{p}.name"), "Share name must be unique: letters, digits, - and _ (max 32).");
         }
-        if !valid_path(&sh.path) || sh.path == "/" {
+        if let Some(s3) = &sh.s3 {
+            s3_backing(cfg, s3, &p, r);
+        } else if !valid_path(&sh.path) || sh.path == "/" {
             r.error(format!("{p}.path"), "Path must be an absolute directory, such as /srv/share.");
-        } else if ["/etc", "/boot", "/proc", "/sys", "/dev", "/run", "/root", "/var/lib/lignite"].iter().any(|d| sh.path == *d || sh.path.starts_with(&format!("{d}/"))) {
+        } else if ["/etc", "/boot", "/proc", "/sys", "/dev", "/run", "/root", "/var/lib/lignite", S3_MOUNT_ROOT, S3_CACHE_ROOT].iter().any(|d| sh.path == *d || sh.path.starts_with(&format!("{d}/"))) {
             r.error(format!("{p}.path"), "This directory holds system files and cannot be shared.");
         }
         for u in &sh.users {
@@ -511,6 +513,50 @@ fn samba(cfg: &Config, zones: &[Zone], r: &mut Report) {
         if sh.guest && !sh.read_only {
             r.warn(&p, "Anyone on the selected networks can write to this share without a password.");
         }
+    }
+}
+
+fn s3_backing(cfg: &Config, s3: &S3Backing, p: &str, r: &mut Report) {
+    // General purpose bucket names: 3–63 of lowercase letters, digits, dots
+    // and hyphens, starting and ending with a letter or digit.
+    let b = s3.bucket.as_bytes();
+    let bucket_ok = (3..=63).contains(&b.len())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'.'))
+        && b[0].is_ascii_alphanumeric()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && !s3.bucket.contains("..");
+    if !bucket_ok {
+        r.error(format!("{p}.s3.bucket"), "Bucket name must be 3–63 lowercase letters, digits, dots or hyphens.");
+    }
+    let prefix_ok = s3.prefix.len() <= 200
+        && !s3.prefix.starts_with('/')
+        && !s3.prefix.ends_with('/')
+        && !s3.prefix.split('/').any(|part| part == ".." || part == "." || (part.is_empty() && !s3.prefix.is_empty()))
+        && s3.prefix.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'-' | b'_' | b'.'));
+    if !prefix_ok {
+        r.error(format!("{p}.s3.prefix"), "Folder must be a plain path inside the bucket, such as shared/office, without leading or trailing slashes.");
+    }
+    let region_ok = (1..=32).contains(&s3.region.len()) && s3.region.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    if !region_ok {
+        r.error(format!("{p}.s3.region"), "Region must look like us-east-1.");
+    }
+    if let Some(e) = &s3.endpoint {
+        let ok = e.len() <= 200
+            && e.strip_prefix("https://").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b':' | b'/')));
+        if !ok {
+            r.error(format!("{p}.s3.endpoint"), "Endpoint must be an https:// address, such as https://s3.example.com.");
+        }
+    }
+    if !(1..=2000).contains(&s3.cache_gb) {
+        r.error(format!("{p}.s3.cacheGb"), "Buffer size must be between 1 and 2000 GB.");
+    }
+    if s3.upload_delay_secs > 3600 {
+        r.error(format!("{p}.s3.uploadDelaySecs"), "Upload delay must be at most an hour.");
+    } else if s3.upload_delay_secs > 60 {
+        r.warn(format!("{p}.s3.uploadDelaySecs"), "Until a file has been uploaded it exists only on the router. A long delay widens that window.");
+    }
+    if cfg.tor.router_traffic == RouterTraffic::Tor {
+        r.warn(format!("{p}.s3"), "The router's own traffic goes through Tor, so transfers to and from this bucket will be very slow.");
     }
 }
 
@@ -616,6 +662,44 @@ mod tests {
     }
 
     #[test]
+    fn s3_shares() {
+        let s3 = |bucket: &str, prefix: &str| S3Backing { bucket: bucket.into(), prefix: prefix.into(), region: "us-east-1".into(), endpoint: None, cache_gb: 10, upload_delay_secs: 5 };
+        let share = |b: S3Backing| Share { name: "team".into(), path: String::new(), comment: String::new(), read_only: false, guest: false, users: vec![], s3: Some(b) };
+        let mut c = Config::demo();
+        c.samba.enabled = true;
+        c.samba.networks = vec!["LAN".into()];
+        // An S3 share needs no local path.
+        c.samba.shares = vec![share(s3("my-team-files", "shared/office"))];
+        assert_eq!(errors(&c), Vec::<String>::new());
+        assert_eq!(c.samba.shares[0].directory(), "/srv/lignite/s3/team");
+        assert_eq!(c.samba.shares[0].mount_unit(), "lignite-s3-team.service");
+
+        for (bucket, prefix, field) in [
+            ("My_Bucket", "", "s3.bucket"),
+            ("ab", "", "s3.bucket"),
+            ("bucket\n[evil]", "", "s3.bucket"),
+            ("good-bucket", "/leading", "s3.prefix"),
+            ("good-bucket", "a/../b", "s3.prefix"),
+            ("good-bucket", "x --config /etc/shadow", "s3.prefix"),
+        ] {
+            c.samba.shares = vec![share(s3(bucket, prefix))];
+            assert!(errors(&c).iter().any(|e| e.contains(field)), "{bucket:?} {prefix:?} should fail on {field}: {:?}", errors(&c));
+        }
+        let mut b = s3("good-bucket", "");
+        b.region = "us east".into();
+        b.endpoint = Some("http://plain.example".into());
+        b.cache_gb = 0;
+        c.samba.shares = vec![share(b)];
+        let e = errors(&c);
+        for field in ["s3.region", "s3.endpoint", "s3.cacheGb"] {
+            assert!(e.iter().any(|m| m.contains(field)), "missing {field} in {e:?}");
+        }
+        // Older configurations, without the new fields, still load.
+        let old: Samba = serde_json::from_str(r#"{"enabled":true,"shares":[{"name":"media","path":"/srv/media"}]}"#).unwrap();
+        assert!(!old.discovery && old.shares[0].s3.is_none());
+    }
+
+    #[test]
     fn tor_settings() {
         let mut c = Config::demo();
         assert_eq!((c.tor.mode(), c.tor.active(), c.tor.paranoid()), ("off", false, false));
@@ -664,7 +748,7 @@ mod tests {
         c.rules[0].id = "x\" accept comment \"".into();
         c.rules[1].port = "443; accept".into();
         c.dns.blocking.deny = vec!["evil.com\nserver=1.2.3.4".into()];
-        c.samba.shares = vec![Share { name: "a]\n[b".into(), path: "/srv/x\npath=/etc".into(), comment: String::new(), read_only: false, guest: false, users: vec!["root;".into()] }];
+        c.samba.shares = vec![Share { name: "a]\n[b".into(), path: "/srv/x\npath=/etc".into(), comment: String::new(), read_only: false, guest: false, users: vec!["root;".into()], s3: None }];
         let e = errors(&c);
         for needle in ["networks[1].interface", "rules[0].id", "rules[1].port", "dns.blocking.deny[0]", "samba.shares[0].name", "samba.shares[0].path", "samba.shares[0].users"] {
             assert!(e.iter().any(|m| m.starts_with(needle)), "missing {needle} in {e:?}");

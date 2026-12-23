@@ -1,5 +1,6 @@
 # Runs on every push to main. The release workflow runs the unit tests itself;
-# this adds the one test that needs real network namespaces and root.
+# these are the tests that need root and a real kernel: network namespaces for
+# the Tor leak test, FUSE for the S3 share test.
 name: ci
 
 on:
@@ -18,3 +19,18 @@ jobs:
         run: cargo build --locked -p lignite
       - name: Tor leak test
         run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/tor.sh target/debug/lignite
+
+  s3-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rclone fuse3 samba-common-bin python3-venv
+          python3 -m venv "$RUNNER_TEMP/standin"
+          "$RUNNER_TEMP/standin/bin/pip" install --quiet 'moto[server]'
+      - name: Build lignite
+        run: cargo build --locked -p lignite
+      - name: S3 share test
+        run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true S3_STANDIN="$RUNNER_TEMP/standin/bin/moto_server" tests/sandbox/s3.sh target/debug/lignite

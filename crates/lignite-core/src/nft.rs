@@ -158,6 +158,14 @@ pub fn render(cfg: &Config, rt: &Runtime) -> String {
         }
         o.push_str("\t\treject with icmpx admin-prohibited comment \"tor: nothing else leaves directly\"\n");
         o.push_str("\t}\n\n");
+    } else if cfg.samba.enabled && cfg.samba.discovery && !wan.is_empty() {
+        // The announcement daemons speak on every interface; keep the router's
+        // name and shares from being announced towards the internet.
+        let _ = write!(
+            o,
+            "\tchain output {{\n\t\ttype filter hook output priority filter; policy accept;\n\t\toifname {} udp dport {{ 3702, 5353, 5355 }} drop comment \"discovery stays on local networks\"\n\t}}\n\n",
+            quoted_set(&wan)
+        );
     }
 
     // ---- source NAT ------------------------------------------------------
@@ -189,6 +197,11 @@ pub fn render(cfg: &Config, rt: &Runtime) -> String {
             }
             if cfg.samba.enabled && cfg.samba.networks.contains(&z.name) {
                 tcp.push(445);
+                if cfg.samba.discovery {
+                    // mDNS (Finder, Linux) and WS-Discovery (Windows Explorer).
+                    udp.extend([5353, 3702]);
+                    tcp.push(3702);
+                }
             }
             if portal.contains(&ifn.as_str()) {
                 tcp.push(PORTAL_PORT);

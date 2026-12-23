@@ -4,7 +4,7 @@
 
 use crate::apply::{self, Invalid};
 use crate::sys::{now, Sys};
-use crate::{auth, dnsblock, portal, telemetry, tor, update, vpn};
+use crate::{auth, dnsblock, portal, s3, telemetry, tor, update, vpn};
 use anyhow::{Context, Result};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -127,6 +127,10 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/update", get(get_update).post(post_update))
         .route("/api/update/rollback", post(post_update_rollback))
         .route("/api/system/power", post(post_power))
+        .route("/api/s3/status", get(s3_status))
+        .route("/api/s3/credentials", post(s3_set_credentials))
+        .route("/api/s3/credentials/delete", post(s3_delete_credentials))
+        .route("/api/s3/test", post(s3_test))
         .route("/api/tor/status", get(tor_status))
         .route("/api/tor/newnym", post(tor_newnym))
         .fallback(static_asset)
@@ -746,4 +750,87 @@ async fn tor_newnym(State(app): State<Arc<App>>) -> Api {
     }
     blocking(&app, |a| tor::new_identity(&a.sys)).await?.map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "ok": true })))
+}
+
+// ---- S3-backed shares ---------------------------------------------------------------
+
+async fn s3_status(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        Ok(json!({ "shares": s3::status(&a.sys, &cfg, a.demo) }))
+    })
+    .await?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct S3Credentials {
+    share: String,
+    access_key_id: String,
+    secret_access_key: String,
+}
+
+/// Brings a stored-key change into effect for a share the applied
+/// configuration already has: rewrite rclone's configuration and (re)mount.
+/// Returns whether a mount was started.
+fn s3_refresh(app: &App, share: &str) -> bool {
+    let Ok(cfg) = apply::load_config(&app.sys) else { return false };
+    let Some(found) = cfg.samba.shares.iter().find(|s| s.name == share && s.s3.is_some()) else { return false };
+    if !cfg.samba.enabled || !apply::load_state(&app.sys).applied || s3::write_conf(&app.sys, &cfg).is_err() {
+        return false;
+    }
+    let unit = found.mount_unit();
+    if !app.sys.exists(&format!("{}/{unit}", lignite_core::render::UNIT_DIR)) {
+        return false;
+    }
+    if s3::has_credentials(&app.sys, share) {
+        let _ = app.sys.run("systemctl", &["enable", "--quiet", &unit]);
+        let out = app.sys.run("systemctl", &["restart", &unit]);
+        out.ok && !out.skipped
+    } else {
+        let _ = app.sys.run("systemctl", &["disable", "--quiet", "--now", &unit]);
+        false
+    }
+}
+
+async fn s3_set_credentials(State(app): State<Arc<App>>, Json(body): Json<S3Credentials>) -> Api {
+    let mounted = blocking(&app, move |a| -> anyhow::Result<bool> {
+        s3::set_credentials(&a.sys, &body.share, &body.access_key_id, &body.secret_access_key)?;
+        Ok(s3_refresh(a, &body.share))
+    })
+    .await?
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "mounted": mounted })))
+}
+
+#[derive(Deserialize)]
+struct S3Share {
+    share: String,
+}
+
+async fn s3_delete_credentials(State(app): State<Arc<App>>, Json(body): Json<S3Share>) -> Api {
+    let removed = blocking(&app, move |a| -> anyhow::Result<bool> {
+        let removed = s3::remove_credentials(&a.sys, &body.share)?;
+        s3_refresh(a, &body.share);
+        Ok(removed)
+    })
+    .await?
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+#[derive(Deserialize)]
+struct S3Test {
+    /// The share as drafted in the console, so a bucket can be tried before it is applied.
+    share: lignite_core::config::Share,
+}
+
+async fn s3_test(State(app): State<Arc<App>>, Json(body): Json<S3Test>) -> Api {
+    if app.demo {
+        let has_key = blocking(&app, move |a| s3::has_credentials(&a.sys, &body.share.name)).await?;
+        return if has_key { Ok(Json(json!({ "ok": true, "message": "Demo mode: no connection was made." }))) } else { Err(ApiError::new(StatusCode::CONFLICT, "no access key is stored for this share yet")) };
+    }
+    let message = blocking(&app, move |a| s3::test_connection(&a.sys, &body.share)).await?.map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "message": message })))
 }

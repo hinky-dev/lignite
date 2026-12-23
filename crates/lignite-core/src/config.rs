@@ -21,6 +21,10 @@ pub const TOR_DNS_PORT: u16 = 9053;
 pub const TOR_DNS_LOOPBACK: &str = "127.0.0.2";
 /// Addresses Tor hands out for names it must map itself (`.onion`).
 pub const TOR_VIRTUAL_NET: &str = "10.192.0.0/10";
+/// Where S3-backed shares are mounted; Samba serves them from here.
+pub const S3_MOUNT_ROOT: &str = "/srv/lignite/s3";
+/// Where files wait on the router's disk before they are uploaded.
+pub const S3_CACHE_ROOT: &str = "/var/cache/lignite/s3";
 /// Rule endpoints use this instead of a zone name to mean "every zone".
 pub const ANY: &str = "Any";
 
@@ -432,6 +436,9 @@ pub struct Samba {
     /// Zones the file server is reachable from.
     pub networks: Vec<String>,
     pub shares: Vec<Share>,
+    /// Announce the file server on those networks so it shows up in Windows
+    /// Explorer and macOS Finder without typing an address.
+    pub discovery: bool,
 }
 
 impl Default for Samba {
@@ -441,6 +448,7 @@ impl Default for Samba {
             workgroup: "WORKGROUP".into(),
             networks: vec![],
             shares: vec![],
+            discovery: false,
         }
     }
 }
@@ -449,6 +457,8 @@ impl Default for Samba {
 #[serde(rename_all = "camelCase")]
 pub struct Share {
     pub name: String,
+    /// Directory on the router. Unused when the share is backed by S3.
+    #[serde(default)]
     pub path: String,
     #[serde(default)]
     pub comment: String,
@@ -460,6 +470,59 @@ pub struct Share {
     /// Accounts allowed in. Empty means any authenticated user.
     #[serde(default)]
     pub users: Vec<String>,
+    /// When set, the share's files live in this bucket, not on the router.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3: Option<S3Backing>,
+}
+
+/// An S3 bucket (or a folder inside one) behind a share. The access key is
+/// deliberately not part of the configuration: it is stored separately on the
+/// router, readable by root only, and never leaves it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct S3Backing {
+    pub bucket: String,
+    /// Folder inside the bucket; empty for the whole bucket.
+    #[serde(default)]
+    pub prefix: String,
+    pub region: String,
+    /// For S3-compatible services other than AWS, e.g. `https://s3.example.com`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// How much of the router's disk may hold files on their way to or from S3.
+    #[serde(default = "default_cache_gb")]
+    pub cache_gb: u32,
+    /// Seconds a saved file waits before its upload starts.
+    #[serde(default = "default_upload_delay")]
+    pub upload_delay_secs: u32,
+}
+
+fn default_cache_gb() -> u32 {
+    10
+}
+
+fn default_upload_delay() -> u32 {
+    5
+}
+
+impl Share {
+    /// Directory Samba serves: the mount point for an S3 share, else `path`.
+    pub fn directory(&self) -> String {
+        match self.s3 {
+            Some(_) => format!("{S3_MOUNT_ROOT}/{}", self.name),
+            None => self.path.clone(),
+        }
+    }
+
+    /// systemd unit that mounts this share's bucket.
+    pub fn mount_unit(&self) -> String {
+        format!("lignite-s3-{}.service", self.name)
+    }
+
+    /// Name of this share's section in the rclone configuration.
+    pub fn remote(&self) -> String {
+        format!("share-{}", self.name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -90,6 +90,24 @@ type DnsStats = {
 };
 ```
 
+## S3-backed shares
+
+A share with an `s3` section stores its files in a bucket. Its access key is
+**not** part of `Config`: it is stored on the router, readable by root only,
+and no endpoint returns it.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/s3/status` | | `{shares:[{share, bucket, prefix, credentials, keyHint, mounted, state, bufferedBytes, waitingUploads}]}` |
+| POST | `/api/s3/credentials` | `{share, accessKeyId, secretAccessKey}` | `{ok, mounted}` — stored at once, independent of any draft |
+| POST | `/api/s3/credentials/delete` | `{share}` | `{ok, removed}` |
+| POST | `/api/s3/test` | `{share: Share}` | `{ok, message}` or `409 {error}` — lists the bucket with the stored key, without mounting |
+
+`keyHint` is the last four characters of the key ID. `waitingUploads` counts
+files saved to the share that have not reached the bucket yet; until then they
+exist only on the router. `mounted` in `/api/s3/credentials` is true when the
+share is already applied and its bucket was (re)connected with the new key.
+
 ## Tor
 
 Tor routing is part of `Config.tor`; `scope: "all"` with `routerTraffic: "tor"`
@@ -165,8 +183,13 @@ type Config = {
                       endpoint?: string; keepalive?: number}>}>};
   ids: {enabled: boolean; mode: 'ids'|'ips'; networks: string[]; drop: string[]};
   samba: {enabled: boolean; workgroup: string; networks: string[];
+          discovery: boolean;              // announce to Finder / Explorer
           shares: Array<{name: string; path: string; comment: string;
-                         readOnly: boolean; guest: boolean; users: string[]}>};
+                         readOnly: boolean; guest: boolean; users: string[];
+                         s3?: {bucket: string; prefix: string; region: string;
+                               endpoint?: string;      // non-AWS services only
+                               cacheGb: number; uploadDelaySecs: number}}>};
+          // with `s3`, files live in the bucket and `path` is unused
   portal: {enabled: boolean; networks: string[]; title: string; message: string;
            sessionMinutes: number; passphrase?: string};
   tor: {scope: 'off'|'networks'|'all';       // which networks go through Tor

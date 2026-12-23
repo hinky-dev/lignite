@@ -46,7 +46,14 @@ export type Blocklist = { name: string; url: string; enabled: boolean };
 export type DnsRecord = { name: string; address: string };
 export type WgPeer = { name: string; publicKey: string; allowedIps: string[]; endpoint?: string; keepalive?: number };
 export type WgTunnel = { name: string; interface: string; address: string; listenPort: number; management: boolean; peers: WgPeer[] };
-export type Share = { name: string; path: string; comment: string; readOnly: boolean; guest: boolean; users: string[] };
+/** A bucket, or a folder inside one, behind a share. The access key is stored on the router separately and is never part of the configuration. */
+export type S3Backing = { bucket: string; prefix: string; region: string; endpoint?: string; cacheGb: number; uploadDelaySecs: number };
+/** `path` is a folder on the router; it is unused when `s3` is set. */
+export type Share = { name: string; path: string; comment: string; readOnly: boolean; guest: boolean; users: string[]; s3?: S3Backing };
+export type S3ShareStatus = {
+  share: string; bucket: string; prefix: string; credentials: boolean; keyHint: string | null;
+  mounted: boolean; state: string; bufferedBytes: number; waitingUploads: number;
+};
 
 export type Config = {
   version: number;
@@ -65,7 +72,7 @@ export type Config = {
   };
   vpn: { wireguard: WgTunnel[] };
   ids: { enabled: boolean; mode: 'ids' | 'ips'; networks: string[]; drop: string[] };
-  samba: { enabled: boolean; workgroup: string; networks: string[]; shares: Share[] };
+  samba: { enabled: boolean; workgroup: string; networks: string[]; shares: Share[]; discovery: boolean };
   portal: { enabled: boolean; networks: string[]; title: string; message: string; sessionMinutes: number; passphrase?: string };
   /** `scope: 'all'` with `routerTraffic: 'tor'` is paranoid mode. */
   tor: { scope: 'off' | 'networks' | 'all'; networks: string[]; routerTraffic: 'direct' | 'tor'; directNtp: boolean };
@@ -229,6 +236,10 @@ export const api = {
   updateInfo: (refresh = false) => get<UpdateInfo>(refresh ? '/api/update?refresh=1' : '/api/update'),
   update: (version?: string) => post<UpdateResult>('/api/update', version ? { version } : {}),
   updateRollback: () => post<UpdateResult>('/api/update/rollback'),
+  s3Status: () => get<{ shares: S3ShareStatus[] }>('/api/s3/status'),
+  s3SetCredentials: (share: string, accessKeyId: string, secretAccessKey: string) => post<{ ok: boolean; mounted: boolean }>('/api/s3/credentials', { share, accessKeyId, secretAccessKey }),
+  s3DeleteCredentials: (share: string) => post<{ ok: boolean; removed: boolean }>('/api/s3/credentials/delete', { share }),
+  s3Test: (share: Share) => post<{ ok: boolean; message: string }>('/api/s3/test', { share }),
   torStatus: () => get<TorStatus>('/api/tor/status'),
   torNewnym: () => post<{ ok: boolean }>('/api/tor/newnym'),
   power: (action: 'reboot' | 'poweroff') => post<{ ok: boolean; action: string; scheduled: boolean }>('/api/system/power', { action }),

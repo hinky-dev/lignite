@@ -6,7 +6,7 @@
 //! A change that cuts off the administrator therefore heals itself.
 
 use crate::sys::{now, Sys};
-use crate::vpn;
+use crate::{s3, vpn};
 use anyhow::{anyhow, bail, Context, Result};
 use lignite_core::config::Config;
 use lignite_core::render::{self, Runtime, Subsystem};
@@ -238,9 +238,18 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
     if !sys.exec {
         return Ok(());
     }
-    // The firewall names Tor's account, so the package has to be there first.
+    // Optional features bring their packages with them the first time they
+    // are used. The firewall names Tor's account, so that one has to be
+    // installed before the ruleset is even checked.
     if cfg.tor.active() {
-        ensure_tor(sys)?;
+        ensure_packages(sys, "tor", &["tor"])?;
+    }
+    if cfg.samba.enabled && cfg.samba.shares.iter().any(|s| s.s3.is_some()) {
+        ensure_packages(sys, "rclone", &["rclone", "fuse3"])?;
+    }
+    if cfg.samba.enabled && cfg.samba.discovery {
+        ensure_packages(sys, "avahi-daemon", &["avahi-daemon"])?;
+        ensure_packages(sys, "wsdd2", &["wsdd2"])?;
     }
     let files = render::render(cfg, &Runtime::default());
     let content = |path: &str| files.iter().find(|f| f.path == path).map(|f| f.content.as_str());
@@ -273,25 +282,30 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Tor is only installed when a configuration first asks for it, straight
-/// from Debian's archive like every other package Lignite drives.
-fn ensure_tor(sys: &Sys) -> Result<()> {
-    if sys.has("tor") {
+/// Installs Debian packages a feature needs, unless `program` is already
+/// there. Like every package Lignite drives, they come straight from Debian's
+/// archive. Anything a package starts by itself is configured and restarted,
+/// or stopped, later in the same apply.
+fn ensure_packages(sys: &Sys, program: &str, packages: &[&str]) -> Result<()> {
+    if sys.has(program) {
         return Ok(());
     }
-    err!("apply: installing the tor package from Debian");
-    let install = |sys: &Sys| sys.run("env", &["DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-q", "--no-install-recommends", "tor"]);
+    let names = packages.join(" ");
+    err!("apply: installing {names} from Debian");
+    let install = |sys: &Sys| {
+        let mut args = vec!["DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-q", "--no-install-recommends"];
+        args.extend(packages);
+        sys.run("env", &args)
+    };
     let mut out = install(sys);
     if !out.ok {
         // Package lists may simply be stale.
         let _ = sys.run("apt-get", &["update", "-q"]);
         out = install(sys);
     }
-    if !out.ok || !sys.has("tor") {
-        bail!("Tor is not installed and could not be installed automatically ({}). Run `apt-get install tor` on the router, then apply again.", out.reason());
+    if !out.ok || !sys.has(program) {
+        bail!("{names} is not installed and could not be installed automatically ({}). Run `apt-get install {names}` on the router, then apply again.", out.reason());
     }
-    // The package starts Tor with its stock settings; it is configured and
-    // restarted, or stopped, later in this same apply.
     Ok(())
 }
 
@@ -394,6 +408,35 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
             run.note(format!("removed {path}"));
         }
     }
+    // S3 shares: the rclone configuration holds the access keys, so it is
+    // written here rather than rendered with the other files. Mount units
+    // left over from shares that no longer exist are stopped and removed.
+    let s3_shares: Vec<&lignite_core::config::Share> = if cfg.samba.enabled { cfg.samba.shares.iter().filter(|s| s.s3.is_some()).collect() } else { vec![] };
+    let mut without_key: Vec<String> = vec![];
+    if !s3_shares.is_empty() || sys.exists(render::RCLONE_CONF) {
+        match s3::write_conf(sys, cfg) {
+            Ok((conf_changed, missing)) => {
+                if conf_changed {
+                    changed.insert(Subsystem::S3);
+                }
+                without_key = missing;
+            }
+            Err(e) => {
+                run.ok = false;
+                run.note(format!("could not write {}: {e}", render::RCLONE_CONF));
+            }
+        }
+    }
+    for name in sys.list(render::UNIT_DIR) {
+        let path = format!("{}/{name}", render::UNIT_DIR);
+        if name.starts_with(render::S3_UNIT_PREFIX) && name.ends_with(".service") && !wanted.contains(path.as_str()) {
+            let _ = sys.run("systemctl", &["disable", "--quiet", "--now", &name]);
+            if sys.remove(&path).unwrap_or(false) {
+                unit_files_changed = true;
+                run.note(format!("removed {path} (its buffer under /var/cache/lignite/s3 is kept)"));
+            }
+        }
+    }
     for tunnel in &cfg.vpn.wireguard {
         // systemd-networkd reads the netdev (and the key it names) as its own user.
         let netdev = format!("{}/{}{}.netdev", render::NETWORKD_DIR, render::NETWORKD_PREFIX, tunnel.interface);
@@ -453,7 +496,28 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
     run.unit("unbound.service", cfg.tor.scope != lignite_core::config::TorScope::All, changed.contains(&Subsystem::Unbound));
     run.unit("dnsmasq.service", true, changed.contains(&Subsystem::Dnsmasq));
     run.unit("nmbd.service", false, false);
+    // Buckets are mounted before the file server offers them.
+    for share in &s3_shares {
+        let unit = share.mount_unit();
+        if without_key.contains(&share.name) {
+            run.note(format!("share {} has no access key stored yet, so its bucket is not mounted", share.name));
+            run.unit(&unit, false, false);
+        } else {
+            run.unit(&unit, true, changed.contains(&Subsystem::S3));
+        }
+    }
     run.unit("smbd.service", cfg.samba.enabled, changed.contains(&Subsystem::Samba));
+    // Announcing the file server. These units only exist once their packages do.
+    let announce = cfg.samba.enabled && cfg.samba.discovery;
+    if announce || sys.has("avahi-daemon") {
+        if !announce {
+            run.unit("avahi-daemon.socket", false, false);
+        }
+        run.unit("avahi-daemon.service", announce, changed.contains(&Subsystem::Discovery));
+    }
+    if announce || sys.has("wsdd2") {
+        run.unit("wsdd2.service", announce, changed.contains(&Subsystem::Discovery));
+    }
     if cfg.ids.enabled {
         let have_rules = sys.exists("/var/lib/suricata/rules/suricata.rules");
         if !have_rules || changed.contains(&Subsystem::Suricata) {
@@ -531,6 +595,11 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
     if !sys.exec {
         run.note("dry run: files restored, no service touched");
         return run.ok;
+    }
+    for name in sys.list(render::UNIT_DIR) {
+        if name.starts_with(render::S3_UNIT_PREFIX) && name.ends_with(".service") {
+            run.unit(&name, false, false);
+        }
     }
     for unit in ["suricata.service", "smbd.service", "dnsmasq.service", "unbound.service", render::TOR_UNIT] {
         run.unit(unit, false, false);

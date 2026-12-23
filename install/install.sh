@@ -56,13 +56,15 @@ PACKAGES=(
   samba               # file sharing
   wireguard-tools     # VPN
   tor                 # optional routing through the Tor network
+  rclone fuse3        # optional file shares backed by S3
+  avahi-daemon wsdd2  # optional: announce file shares to Finder and Explorer
   ethtool irqbalance conntrack iproute2 tcpdump   # NIC tuning and diagnostics
   chrony              # time
   curl ca-certificates logrotate
 )
 # Units the packages enable on install. Lignite turns on the ones a
 # configuration asks for when it is applied.
-PACKAGE_UNITS=(dnsmasq.service unbound.service smbd.service nmbd.service samba-ad-dc.service suricata.service tor@default.service tor.service)
+PACKAGE_UNITS=(dnsmasq.service unbound.service smbd.service nmbd.service samba-ad-dc.service suricata.service tor@default.service tor.service avahi-daemon.service avahi-daemon.socket wsdd2.service)
 
 TMP=""
 POLICY=/usr/sbin/policy-rc.d

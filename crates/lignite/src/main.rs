@@ -25,6 +25,7 @@ mod auth;
 mod daemon;
 mod dnsblock;
 mod portal;
+mod s3;
 mod sys;
 mod telemetry;
 mod tor;
@@ -139,11 +140,31 @@ enum Command {
         #[arg(long)]
         no_restart: bool,
     },
+    /// Manage the access keys of S3-backed shares.
+    S3Key {
+        #[command(subcommand)]
+        action: S3Key,
+    },
     /// Manage file-sharing accounts.
     SmbUser {
         #[command(subcommand)]
         action: SmbUser,
     },
+}
+
+#[derive(Subcommand)]
+enum S3Key {
+    /// Store the access key for a share. Asks for both parts; nothing is echoed for the secret.
+    Set {
+        share: String,
+        /// Read two lines from standard input instead of asking: the key ID, then the secret.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Remove a share's stored access key.
+    Remove { share: String },
+    /// Try the stored key against the share's bucket without mounting it.
+    Test { share: String },
 }
 
 #[derive(Subcommand)]
@@ -307,6 +328,10 @@ fn run(cli: Cli) -> Result<()> {
                 for z in cfg.zones() {
                     out!("  {:<10} {:<16} {}", z.name, z.ifname, z.cidr.map(|c| format!("{}/{}", c.addr, c.prefix)).unwrap_or_else(|| "dhcp".into()));
                 }
+                for s in s3::status(&sys, &cfg, false) {
+                    let state = if !s.credentials { "no access key stored".to_string() } else if s.mounted { format!("connected, {} waiting to upload, {} bytes buffered", s.waiting_uploads, s.buffered_bytes) } else { "not connected".to_string() };
+                    out!("  S3 share {:<12} {}{}  {state}", s.share, s.bucket, if s.prefix.is_empty() { String::new() } else { format!("/{}", s.prefix) });
+                }
             }
             Ok(())
         }
@@ -399,6 +424,36 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("version {} is installed, but the daemon did not restart; check `systemctl status lignite`, or run `lignite update --rollback`", done.to);
             } else {
                 out!("Version {} is installed under {}.", done.to, sys.root.display());
+            }
+            Ok(())
+        }
+        Command::S3Key { action } => {
+            require_root(&sys)?;
+            match action {
+                S3Key::Set { share, stdin } => {
+                    let (id, secret) = if stdin {
+                        let mut lines = std::io::stdin().lock().lines();
+                        let mut next = || lines.next().transpose().map(|l| l.unwrap_or_default().trim().to_string());
+                        (next()?, next()?)
+                    } else {
+                        let _ = write!(std::io::stdout(), "Access key ID: ");
+                        let _ = std::io::stdout().flush();
+                        let mut id = String::new();
+                        std::io::stdin().lock().read_line(&mut id)?;
+                        (id.trim().to_string(), rpassword::prompt_password("Secret access key: ")?.trim().to_string())
+                    };
+                    s3::set_credentials(&sys, &share, &id, &secret)?;
+                    out!("Access key stored for share {share}. Run `lignite apply` (or apply from the console) to mount its bucket.");
+                }
+                S3Key::Remove { share } => {
+                    let removed = s3::remove_credentials(&sys, &share)?;
+                    out!("{}", if removed { format!("Access key removed for share {share}.") } else { format!("No access key was stored for share {share}.") });
+                }
+                S3Key::Test { share } => {
+                    let cfg = apply::load_config(&sys)?;
+                    let found = cfg.samba.shares.iter().find(|s| s.name == share).ok_or_else(|| anyhow!("there is no share named {share} in the configuration"))?;
+                    out!("{}", s3::test_connection(&sys, found)?);
+                }
             }
             Ok(())
         }
