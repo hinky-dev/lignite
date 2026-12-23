@@ -13,6 +13,14 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const PORTAL_PORT: u16 = 8480;
 /// Loopback port Unbound listens on; dnsmasq forwards to it.
 pub const UNBOUND_PORT: u16 = 5335;
+/// Tor's transparent-proxy listener; redirected TCP connections land here.
+pub const TOR_TRANS_PORT: u16 = 9040;
+/// Tor's DNS listener.
+pub const TOR_DNS_PORT: u16 = 9053;
+/// Loopback address where Tor answers DNS on port 53 for the router itself.
+pub const TOR_DNS_LOOPBACK: &str = "127.0.0.2";
+/// Addresses Tor hands out for names it must map itself (`.onion`).
+pub const TOR_VIRTUAL_NET: &str = "10.192.0.0/10";
 /// Rule endpoints use this instead of a zone name to mean "every zone".
 pub const ANY: &str = "Any";
 
@@ -33,6 +41,7 @@ pub struct Config {
     pub ids: Ids,
     pub samba: Samba,
     pub portal: Portal,
+    pub tor: Tor,
 }
 
 impl Default for Config {
@@ -49,6 +58,7 @@ impl Default for Config {
             ids: Ids::default(),
             samba: Samba::default(),
             portal: Portal::default(),
+            tor: Tor::default(),
         }
     }
 }
@@ -479,6 +489,72 @@ impl Default for Portal {
     }
 }
 
+/// Which networks have their traffic sent through Tor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TorScope {
+    Off,
+    /// Only the networks listed in `networks`.
+    Networks,
+    /// Every local network and VPN tunnel ("whole router").
+    All,
+}
+
+/// How the router's own traffic (updates, list downloads) leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RouterTraffic {
+    Direct,
+    Tor,
+}
+
+/// Routing through Tor. Tor carries TCP and DNS only, so everything else a
+/// Tor-routed network sends to the internet is refused rather than leaked.
+///
+/// `scope: all` together with `routerTraffic: tor` is "paranoid" mode: nothing
+/// leaves the router for the internet except through Tor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Tor {
+    pub scope: TorScope,
+    /// Zones routed through Tor when `scope` is `networks`.
+    pub networks: Vec<String>,
+    pub router_traffic: RouterTraffic,
+    /// Keep time synchronisation (NTP, which is UDP and cannot use Tor) going
+    /// out directly when the router's own traffic uses Tor. Tor stops working
+    /// when the clock drifts.
+    pub direct_ntp: bool,
+}
+
+impl Default for Tor {
+    fn default() -> Self {
+        Self { scope: TorScope::Off, networks: vec![], router_traffic: RouterTraffic::Direct, direct_ntp: true }
+    }
+}
+
+impl Tor {
+    /// The Tor service is needed at all.
+    pub fn active(&self) -> bool {
+        self.scope != TorScope::Off || self.router_traffic == RouterTraffic::Tor
+    }
+
+    /// Whole router plus the router's own traffic.
+    pub fn paranoid(&self) -> bool {
+        self.scope == TorScope::All && self.router_traffic == RouterTraffic::Tor
+    }
+
+    /// Short name of the current arrangement, for status displays.
+    pub fn mode(&self) -> &'static str {
+        match (self.scope, self.router_traffic) {
+            (TorScope::Off, RouterTraffic::Direct) => "off",
+            (TorScope::Off, RouterTraffic::Tor) => "router-traffic",
+            (TorScope::Networks, _) => "networks",
+            (TorScope::All, RouterTraffic::Direct) => "router",
+            (TorScope::All, RouterTraffic::Tor) => "paranoid",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoneKind {
     Wan,
@@ -526,6 +602,19 @@ impl Config {
             dhcp: false,
         }));
         out
+    }
+
+    /// Zones whose traffic is sent through Tor.
+    pub fn tor_zones(&self) -> Vec<Zone> {
+        self.zones()
+            .into_iter()
+            .filter(|z| z.kind != ZoneKind::Wan)
+            .filter(|z| match self.tor.scope {
+                TorScope::Off => false,
+                TorScope::Networks => self.tor.networks.contains(&z.name),
+                TorScope::All => true,
+            })
+            .collect()
     }
 
     pub fn zone(&self, name: &str) -> Option<Zone> {

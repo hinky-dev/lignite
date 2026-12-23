@@ -1,6 +1,6 @@
 import { render } from 'solid-js/web';
 import { createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, type JSX } from 'solid-js';
-import { Activity, ArrowUpRight, Check, ChevronRight, CircleHelp, Download, EyeOff, FolderOpen, Globe, KeyRound, LayoutDashboard, LogOut, Network, Plus, RotateCcw, Settings, Shield, ShieldAlert, Terminal, TriangleAlert, Wifi } from 'lucide-solid';
+import { Activity, ArrowUpRight, Check, ChevronRight, CircleHelp, Download, EyeOff, FolderOpen, Globe, KeyRound, LayoutDashboard, LogOut, Network, Plus, RotateCcw, Settings, Shield, ShieldAlert, Terminal, TriangleAlert, VenetianMask, Wifi } from 'lucide-solid';
 import { api, ApiError } from './api';
 import { ApplyBar, ConfirmDialog, ReviewDialog, applyState } from './ApplyFlow';
 import { Simulator, TraceResult, setSimOpen } from './Simulator';
@@ -15,6 +15,7 @@ import Ids from './pages/Ids';
 import Sharing from './pages/Sharing';
 import Portal from './pages/Portal';
 import System, { exportConfig } from './pages/System';
+import Tor from './pages/Tor';
 // Fonts are bundled so the console never calls out to the internet.
 import '@fontsource-variable/dm-sans';
 import '@fontsource-variable/manrope';
@@ -29,6 +30,7 @@ const headings: Record<Page, { title: string; tagline: string }> = {
   'Intrusion detection': { title: 'Eyes on the wire.', tagline: 'Suricata watches traffic for known threats.' },
   'File sharing': { title: 'Folders for the household.', tagline: 'SMB shares served from this router.' },
   'Guest portal': { title: 'A proper welcome.', tagline: 'Ask guests to accept your terms before they get online.' },
+  'Tor': { title: 'Out of sight.', tagline: 'Send chosen networks, or everything, through the Tor network.' },
   'System': { title: 'The router itself.', tagline: 'Identity, management access, configuration files and software updates.' },
 };
 
@@ -41,6 +43,7 @@ const workspaceNav: Array<{ page: Page; icon: () => JSX.Element }> = [
   { page: 'Intrusion detection', icon: () => <ShieldAlert size={18} /> },
   { page: 'File sharing', icon: () => <FolderOpen size={18} /> },
   { page: 'Guest portal', icon: () => <Wifi size={18} /> },
+  { page: 'Tor', icon: () => <VenetianMask size={18} /> },
 ];
 
 function Login() {
@@ -155,6 +158,7 @@ function Console() {
             <Match when={page() === 'Intrusion detection'}><Ids /></Match>
             <Match when={page() === 'File sharing'}><Sharing /></Match>
             <Match when={page() === 'Guest portal'}><Portal /></Match>
+            <Match when={page() === 'Tor'}><Tor /></Match>
             <Match when={page() === 'System'}><System /></Match>
           </Switch>
           <footer><span><span class="footer-mark">◈</span> LIGNITE <span class="footer-divider">/</span> Network clarity, by design.</span><span>{status()?.system.hostname || routerName()} <span class="footer-divider">·</span> v{status()?.system.version || session()?.version || '—'}</span></footer>

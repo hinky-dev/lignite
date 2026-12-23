@@ -11,12 +11,24 @@ use std::fmt::Write;
 use std::net::Ipv4Addr;
 
 /// Facts about the running machine that the ruleset depends on.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Runtime {
     /// Interfaces that exist right now and may join the flowtable.
     pub flow_devices: Vec<String>,
     /// Captive-portal clients that are signed in, with seconds remaining.
     pub portal_sessions: Vec<(Ipv4Addr, u64)>,
+    /// Account the Tor daemon runs as. Its traffic is the one thing that may
+    /// leave directly when the router's own traffic is sent through Tor.
+    pub tor_user: String,
+    /// Account the Unbound resolver runs as.
+    pub unbound_user: String,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        // The accounts Debian's packages create.
+        Self { flow_devices: vec![], portal_sessions: vec![], tor_user: "debian-tor".into(), unbound_user: "unbound".into() }
+    }
 }
 
 /// Which service has to notice when a file changes.
@@ -30,6 +42,7 @@ pub enum Subsystem {
     Unbound,
     Samba,
     Suricata,
+    Tor,
     System,
 }
 
@@ -60,6 +73,8 @@ pub const SURICATA_DROPIN: &str = "/etc/systemd/system/suricata.service.d/10-lig
 pub const SURICATA_DROP_CONF: &str = "/etc/suricata/drop.conf";
 pub const SYSCTL_CONF: &str = "/etc/sysctl.d/90-lignite.conf";
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
+pub const TORRC: &str = "/etc/tor/torrc";
+pub const TOR_UNIT: &str = "tor@default.service";
 pub const HOSTNAME_FILE: &str = "/etc/hostname";
 pub const BLOCKLIST_FILE: &str = "/var/lib/lignite/dns/blocklist.conf";
 pub const DNS_LOG: &str = "/var/log/lignite/dnsmasq.log";
@@ -80,10 +95,15 @@ pub fn render(cfg: &Config, rt: &Runtime) -> Vec<RenderedFile> {
         RenderedFile { mode: 0o755, ..file(NFTABLES_CONF, nft::render(cfg, &Runtime::default()), Subsystem::Nftables) },
         file(DNSMASQ_CONF, dnsmasq(cfg), Subsystem::Dnsmasq),
         file(UNBOUND_CONF, unbound(cfg), Subsystem::Unbound),
-        file(RESOLV_CONF, format!("{HEADER}nameserver 127.0.0.1\nsearch {}\n", cfg.system.domain), Subsystem::System),
+        // The router's own lookups: its dnsmasq normally, Tor's resolver when
+        // the router's own traffic is meant to leave only through Tor.
+        file(RESOLV_CONF, format!("{HEADER}nameserver {}\nsearch {}\n", if cfg.tor.router_traffic == RouterTraffic::Tor { TOR_DNS_LOOPBACK } else { "127.0.0.1" }, cfg.system.domain), Subsystem::System),
         file(HOSTNAME_FILE, format!("{}\n", cfg.system.hostname), Subsystem::System),
     ];
     files.extend(networkd(cfg));
+    if cfg.tor.active() {
+        files.push(file(TORRC, torrc(cfg), Subsystem::Tor));
+    }
     if cfg.samba.enabled {
         files.push(file(SMB_CONF, samba(cfg), Subsystem::Samba));
     }
@@ -109,7 +129,10 @@ pub fn services(cfg: &Config) -> Vec<Service> {
         s("nftables.service", true, Subsystem::Nftables),
         s("systemd-networkd.service", true, Subsystem::Networkd),
         s("dnsmasq.service", true, Subsystem::Dnsmasq),
-        s("unbound.service", true, Subsystem::Unbound),
+        // With every network behind Tor, dnsmasq asks Tor and nothing may
+        // resolve directly, so Unbound is switched off.
+        s("unbound.service", cfg.tor.scope != TorScope::All, Subsystem::Unbound),
+        s(TOR_UNIT, cfg.tor.active(), Subsystem::Tor),
         s("smbd.service", cfg.samba.enabled, Subsystem::Samba),
         s("nmbd.service", false, Subsystem::Samba),
         s("suricata.service", cfg.ids.enabled, Subsystem::Suricata),
@@ -252,9 +275,12 @@ fn l3(n: &Network) -> String {
 fn dnsmasq(cfg: &Config) -> String {
     let mut s = String::from(HEADER);
     let domain = &cfg.system.domain;
+    // Blocking, local names and the query log stay with dnsmasq either way;
+    // only where it asks for everything else changes.
+    let upstream = if cfg.tor.scope == TorScope::All { TOR_DNS_PORT } else { UNBOUND_PORT };
     let _ = write!(
         s,
-        "domain-needed\nbogus-priv\nno-resolv\nno-hosts\nserver=127.0.0.1#{UNBOUND_PORT}\n\
+        "domain-needed\nbogus-priv\nno-resolv\nno-hosts\nserver=127.0.0.1#{upstream}\n\
          local=/{domain}/\ndomain={domain}\nexpand-hosts\nbind-dynamic\ninterface=lo\ncache-size=10000\nlocal-ttl=60\n"
     );
     let zones = cfg.zones();
@@ -313,6 +339,33 @@ fn dnsmasq(cfg: &Config) -> String {
     }
     if cfg.dns.query_log {
         let _ = write!(s, "\nlog-queries\nlog-facility={DNS_LOG}\n");
+    }
+    s
+}
+
+// ---- tor ----------------------------------------------------------------------
+
+/// Debian's unit supplies the account, data directory and control socket; this
+/// file only turns the daemon into a transparent proxy.
+///
+/// The listeners bind loopback and the router's address on each Tor-routed
+/// network, never every address: a redirected connection arrives on the
+/// address of the interface it came in on, and binding only those means the
+/// proxy is not reachable from the internet even if the firewall were absent.
+fn torrc(cfg: &Config) -> String {
+    let mut s = format!("{HEADER}SocksPort 0\nVirtualAddrNetworkIPv4 {TOR_VIRTUAL_NET}\nAutomapHostsOnResolve 1\n");
+    let _ = writeln!(s, "TransPort 127.0.0.1:{TOR_TRANS_PORT}");
+    let _ = writeln!(s, "DNSPort 127.0.0.1:{TOR_DNS_PORT}");
+    let per_network_dns = cfg.tor.scope == TorScope::Networks;
+    for z in cfg.tor_zones() {
+        let Some(c) = z.cidr else { continue };
+        let _ = writeln!(s, "TransPort {}:{TOR_TRANS_PORT}", c.addr);
+        if per_network_dns {
+            let _ = writeln!(s, "DNSPort {}:{TOR_DNS_PORT}", c.addr);
+        }
+    }
+    if cfg.tor.router_traffic == RouterTraffic::Tor {
+        let _ = writeln!(s, "DNSPort {TOR_DNS_LOOPBACK}:53");
     }
     s
 }
@@ -459,6 +512,36 @@ mod tests {
         assert!(dns.contains("conf-file=/var/lib/lignite/dns/blocklist.conf"));
         assert!(get(&files, UNBOUND_CONF).contains("port: 5335"));
         assert!(!files.iter().any(|f| f.path == SMB_CONF || f.path == SURICATA_DROPIN));
+    }
+
+    #[test]
+    fn tor_changes_dns_and_services() {
+        let unit = |c: &Config, name: &str| services(c).into_iter().find(|s| s.unit == name).unwrap().wanted;
+        let mut c = Config::demo();
+        let files = render(&c, &Runtime::default());
+        assert!(!files.iter().any(|f| f.path == TORRC) && !unit(&c, TOR_UNIT) && unit(&c, "unbound.service"));
+
+        // Selected networks: Tor runs, everyone else still resolves through Unbound.
+        c.tor.scope = TorScope::Networks;
+        c.tor.networks = vec!["Guest".into()];
+        let files = render(&c, &Runtime::default());
+        assert_eq!(get(&files, TORRC).lines().skip(1).collect::<Vec<_>>(), ["SocksPort 0", "VirtualAddrNetworkIPv4 10.192.0.0/10", "AutomapHostsOnResolve 1", "TransPort 127.0.0.1:9040", "DNSPort 127.0.0.1:9053", "TransPort 192.168.20.1:9040", "DNSPort 192.168.20.1:9053"]);
+        assert!(get(&files, DNSMASQ_CONF).contains("server=127.0.0.1#5335"));
+        assert!(get(&files, RESOLV_CONF).contains("nameserver 127.0.0.1\n"));
+        assert!(unit(&c, TOR_UNIT) && unit(&c, "unbound.service"));
+
+        // Paranoid: dnsmasq asks Tor, Unbound is off, the router resolves through Tor.
+        c.tor = Tor { scope: TorScope::All, networks: vec![], router_traffic: RouterTraffic::Tor, direct_ntp: true };
+        let files = render(&c, &Runtime::default());
+        assert!(get(&files, DNSMASQ_CONF).contains("server=127.0.0.1#9053") && !get(&files, DNSMASQ_CONF).contains("5335"));
+        let torrc = get(&files, TORRC);
+        assert!(torrc.ends_with("DNSPort 127.0.0.2:53\n"));
+        assert!(torrc.contains("TransPort 192.168.10.1:9040") && torrc.contains("TransPort 192.168.30.1:9040"));
+        assert!(!torrc.contains("0.0.0.0") && !torrc.contains("192.168.10.1:9053"), "never every address; DNS reaches Tor through dnsmasq here");
+        assert!(get(&files, RESOLV_CONF).contains("nameserver 127.0.0.2\n"));
+        assert!(unit(&c, TOR_UNIT) && !unit(&c, "unbound.service"));
+        // Blocking still applies, because dnsmasq is still the one answering.
+        assert!(get(&files, DNSMASQ_CONF).contains("conf-file=/var/lib/lignite/dns/blocklist.conf"));
     }
 
     #[test]

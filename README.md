@@ -18,6 +18,7 @@ configuration for the ones in Debian and tells them to reload.
 | IDS / IPS | `suricata`, `suricata-update` | chooses interfaces (IDS) or the netfilter queue (IPS), reads alerts |
 | File sharing | `samba` | generates `smb.conf` |
 | Captive portal | `nftables` set + redirect | serves the splash page, adds clients to the set |
+| Routing through Tor | `tor` (transparent proxy) + `nftables` redirects | generates `torrc` and the redirect and no-leak rules |
 
 Target hardware: Dell OptiPlex 5060 SFF (i5-8500, 16 GB) with a dual-port
 Intel 10 GbE card. Both supported cards use drivers that are in Debian's
@@ -90,6 +91,44 @@ and `LIGNITE_BASE_URL` downloads from another HTTPS location such as a
 CloudFront distribution. Should the repository ever be private again, set
 `LIGNITE_GITHUB_TOKEN` to a token with read access and the installer
 downloads through GitHub's API instead.
+
+## Tor
+
+**Tor** in the console sends traffic through the Tor network. Tor itself is
+Debian's `tor` package, installed the first time a configuration asks for it.
+
+| Option | Networks behind Tor | Router's own traffic |
+|---|---|---|
+| Selected networks | the ones you pick | your choice |
+| Whole router | every local network and VPN tunnel | your choice |
+| **Paranoid** | every local network and VPN tunnel | through Tor |
+
+The router's own traffic (updates, blocklist and detection-rule downloads) can
+be set to direct or Tor in any of them; Paranoid is simply whole router with
+that set to Tor, so nothing reaches the internet any other way.
+
+On a network behind Tor:
+
+* TCP connections and name lookups go through Tor. `.onion` addresses work.
+* Everything else bound for the internet (UDP: calls, most games, WireGuard)
+  is refused, not sent directly. If Tor is down there is no internet; traffic
+  never falls back to the normal connection.
+* The router's other local networks stay reachable, subject to the firewall
+  rules, and are never sent through Tor.
+* Ad and tracker blocking still applies in Whole router and Paranoid modes.
+  With Selected networks, those networks' lookups go straight to Tor.
+
+With the router's own traffic set to Tor, only Tor's own account may open
+connections to the internet. Time synchronisation is the one exception, on by
+default: it is UDP, which Tor cannot carry, and Tor fails once the clock drifts.
+
+This hides your address from the sites you visit and your destinations from
+your provider. It is not anonymity by itself: devices and browsers still
+identify themselves through logins and cookies. Use Tor Browser for that.
+
+`tests/sandbox/tor.sh` checks all of this against the generated firewall in a
+network of namespaces with a stand-in Tor and a stand-in internet; it runs on
+every push and before every release.
 
 ## Console extras
 
@@ -249,6 +288,9 @@ adjust details on first boot. Known gaps:
 * **The release workflow has not run yet**, so there is no release for the
   installer to download until a `v*` tag is pushed and that build succeeds.
 * **One WAN.** No multi-WAN failover, no PPPoE, no hairpin NAT, no UPnP.
+* **Tor** has been tested against a stand-in, not by carrying real traffic
+  through the Tor network from a router. Bridges and pluggable transports for
+  censored networks are not configurable yet.
 * **Samba accounts** are created with `lignite smb-user`, not from the console.
 * **Captive portal** identifies clients by IPv4 address and redirects plain
   HTTP; it does not implement the RFC 8908 API.

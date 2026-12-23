@@ -12,7 +12,7 @@ export function exportConfig() {
   download(`lignite-${cfg().system.hostname || 'router'}.json`, JSON.stringify(cfg(), null, 2));
 }
 
-const sections = ['system', 'networks', 'hosts', 'rules', 'firewall', 'dns', 'vpn', 'ids', 'samba', 'portal'] as const;
+const sections = ['system', 'networks', 'hosts', 'rules', 'firewall', 'dns', 'vpn', 'ids', 'samba', 'portal', 'tor'] as const;
 
 export default function System() {
   let picker!: HTMLInputElement;

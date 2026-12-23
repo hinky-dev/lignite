@@ -238,6 +238,10 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
     if !sys.exec {
         return Ok(());
     }
+    // The firewall names Tor's account, so the package has to be there first.
+    if cfg.tor.active() {
+        ensure_tor(sys)?;
+    }
     let files = render::render(cfg, &Runtime::default());
     let content = |path: &str| files.iter().find(|f| f.path == path).map(|f| f.content.as_str());
 
@@ -249,7 +253,8 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
     }
     ensure_runtime_files(sys);
     sys.mkdir(CHECK_DIR, 0o700)?;
-    let checks: [(&str, &str, &str, &[&str]); 3] = [
+    let checks: [(&str, &str, &str, &[&str]); 4] = [
+        ("tor", render::TORRC, "torrc", &["--verify-config", "--hush", "-f", "/run/lignite/check/torrc", "--DataDirectory", "/run/lignite/check/tor-data"]),
         ("dnsmasq", render::DNSMASQ_CONF, "dnsmasq.conf", &["--test", "--conf-file=/run/lignite/check/dnsmasq.conf"]),
         ("unbound-checkconf", render::UNBOUND_CONF, "unbound.conf", &["/run/lignite/check/unbound.conf"]),
         ("testparm", render::SMB_CONF, "smb.conf", &["-s", "/run/lignite/check/smb.conf"]),
@@ -265,6 +270,28 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
             bail!("{program} rejected the generated configuration: {}", out.reason());
         }
     }
+    Ok(())
+}
+
+/// Tor is only installed when a configuration first asks for it, straight
+/// from Debian's archive like every other package Lignite drives.
+fn ensure_tor(sys: &Sys) -> Result<()> {
+    if sys.has("tor") {
+        return Ok(());
+    }
+    err!("apply: installing the tor package from Debian");
+    let install = |sys: &Sys| sys.run("env", &["DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-q", "--no-install-recommends", "tor"]);
+    let mut out = install(sys);
+    if !out.ok {
+        // Package lists may simply be stale.
+        let _ = sys.run("apt-get", &["update", "-q"]);
+        out = install(sys);
+    }
+    if !out.ok || !sys.has("tor") {
+        bail!("Tor is not installed and could not be installed automatically ({}). Run `apt-get install tor` on the router, then apply again.", out.reason());
+    }
+    // The package starts Tor with its stock settings; it is configured and
+    // restarted, or stopped, later in this same apply.
     Ok(())
 }
 
@@ -417,8 +444,13 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
     // 4. The full ruleset, now that devices exist.
     load_live_ruleset(sys, cfg, run.log);
 
-    // 5. Services.
-    run.unit("unbound.service", true, changed.contains(&Subsystem::Unbound));
+    // 5. Services. Tor comes first: when the router's own traffic depends on
+    //    it, nothing else on the router reaches the internet until it is up.
+    //    Its unit only exists once the package is installed.
+    if cfg.tor.active() || sys.has("tor") {
+        run.unit(render::TOR_UNIT, cfg.tor.active(), changed.contains(&Subsystem::Tor));
+    }
+    run.unit("unbound.service", cfg.tor.scope != lignite_core::config::TorScope::All, changed.contains(&Subsystem::Unbound));
     run.unit("dnsmasq.service", true, changed.contains(&Subsystem::Dnsmasq));
     run.unit("nmbd.service", false, false);
     run.unit("smbd.service", cfg.samba.enabled, changed.contains(&Subsystem::Samba));
@@ -500,7 +532,7 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
         run.note("dry run: files restored, no service touched");
         return run.ok;
     }
-    for unit in ["suricata.service", "smbd.service", "dnsmasq.service", "unbound.service"] {
+    for unit in ["suricata.service", "smbd.service", "dnsmasq.service", "unbound.service", render::TOR_UNIT] {
         run.unit(unit, false, false);
     }
     let _ = sys.run("nft", &["delete", "table", "inet", "lignite"]);
@@ -537,6 +569,7 @@ fn load_live_ruleset(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
     let rt = Runtime {
         flow_devices: cfg.flow_candidates().into_iter().filter(|d| sys.exists(&format!("/sys/class/net/{d}"))).collect(),
         portal_sessions: portal_sessions(sys).into_iter().collect(),
+        ..Runtime::default()
     };
     let out = sys.run_input("nft", &["-f", "-"], Some(&render::live_ruleset(cfg, &rt)));
     if !out.ok {

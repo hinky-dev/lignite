@@ -1,0 +1,20 @@
+# Runs on every push to main. The release workflow runs the unit tests itself;
+# this adds the one test that needs real network namespaces and root.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tor-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables iproute2 python3
+      - name: Build lignite
+        run: cargo build --locked -p lignite
+      - name: Tor leak test
+        run: sudo SANDBOX_REQUIRED=1 tests/sandbox/tor.sh target/debug/lignite

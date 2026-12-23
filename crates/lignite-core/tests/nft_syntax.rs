@@ -112,10 +112,33 @@ fn kernel_accepts_generated_rulesets() {
 
     // Live variant with flowtable and signed-in portal clients.
     let cfg = everything_on();
-    let rt = Runtime { flow_devices: vec!["enp1s0f0".into(), "enp1s0f1".into(), "enp1s0f1.30".into()], portal_sessions: vec![("192.168.20.50".parse().unwrap(), 900), ("192.168.20.51".parse().unwrap(), 5)] };
+    let rt = Runtime { flow_devices: vec!["enp1s0f0".into(), "enp1s0f1".into(), "enp1s0f1.30".into()], portal_sessions: vec![("192.168.20.50".parse().unwrap(), 900), ("192.168.20.51".parse().unwrap(), 5)], ..Runtime::default() };
     let listed = load(&nft::render(&cfg, &rt), &["enp1s0f0", "enp1s0f1", "enp1s0f1.30"]).unwrap_or_else(|e| panic!("{e}"));
     for needle in ["flowtable ft", "flow add @ft", "192.168.20.50", "dnat ip to 192.168.10.20:443", "masquerade", "redirect to :8480", "rule:fw-game"] {
         assert!(listed.contains(needle), "kernel listing lacks {needle}:\n{listed}");
+    }
+
+    // Tor in every arrangement. The rules name the accounts Tor and Unbound
+    // run as, which must exist where the ruleset is loaded; use ones that do.
+    let here = Runtime { tor_user: "nobody".into(), unbound_user: "nobody".into(), ..Runtime::default() };
+    for (scope, networks, router) in [
+        (TorScope::Networks, vec!["Guest".to_string()], RouterTraffic::Direct),
+        (TorScope::Networks, vec!["Guest".to_string(), "VPN".to_string()], RouterTraffic::Tor),
+        (TorScope::All, vec![], RouterTraffic::Direct),
+        (TorScope::All, vec![], RouterTraffic::Tor),
+        (TorScope::Off, vec![], RouterTraffic::Tor),
+    ] {
+        let mut c = everything_on();
+        c.tor = Tor { scope, networks, router_traffic: router, direct_ntp: true };
+        let issues = lignite_core::validate(&c);
+        assert!(!lignite_core::has_errors(&issues), "{issues:?}");
+        let listed = load(&nft::render(&c, &here), &[]).unwrap_or_else(|e| panic!("tor {:?}/{:?}: {e}", scope, router));
+        if scope != TorScope::Off {
+            assert!(listed.contains("redirect to :9040") && listed.contains("only tcp and dns leave"), "{listed}");
+        }
+        if router == RouterTraffic::Tor {
+            assert!(listed.contains("chain output_nat") && listed.contains("nothing else leaves directly"), "{listed}");
+        }
     }
 
     // Inline IPS variant.

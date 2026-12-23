@@ -6,7 +6,7 @@
 #
 # What it does:
 #   1. Installs the services Lignite drives, straight from Debian's own
-#      archive (nftables, dnsmasq, unbound, suricata, samba, wireguard-tools…).
+#      archive (nftables, dnsmasq, unbound, suricata, samba, wireguard-tools, tor…).
 #   2. Downloads the Lignite binary from the release host and checks its
 #      SHA-256 against the published SHA256SUMS.
 #   3. Writes a starter configuration and starts the management daemon.
@@ -55,13 +55,14 @@ PACKAGES=(
   suricata-update
   samba               # file sharing
   wireguard-tools     # VPN
+  tor                 # optional routing through the Tor network
   ethtool irqbalance conntrack iproute2 tcpdump   # NIC tuning and diagnostics
   chrony              # time
   curl ca-certificates logrotate
 )
 # Units the packages enable on install. Lignite turns on the ones a
 # configuration asks for when it is applied.
-PACKAGE_UNITS=(dnsmasq.service unbound.service smbd.service nmbd.service samba-ad-dc.service suricata.service)
+PACKAGE_UNITS=(dnsmasq.service unbound.service smbd.service nmbd.service samba-ad-dc.service suricata.service tor@default.service tor.service)
 
 TMP=""
 POLICY=/usr/sbin/policy-rc.d

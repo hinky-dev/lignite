@@ -67,6 +67,7 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
     ids(cfg, &zone_names, &mut r);
     samba(cfg, &zones, &mut r);
     portal(cfg, &zones, &mut r);
+    tor(cfg, &zones, &mut r);
 
     r.0
 }
@@ -539,6 +540,46 @@ fn portal(cfg: &Config, zones: &[Zone], r: &mut Report) {
     }
 }
 
+fn tor(cfg: &Config, zones: &[Zone], r: &mut Report) {
+    let t = &cfg.tor;
+    for (i, z) in t.networks.iter().enumerate() {
+        match zones.iter().find(|x| &x.name == z) {
+            None => r.error(format!("tor.networks[{i}]"), format!("Unknown network {z}.")),
+            Some(x) if x.kind == ZoneKind::Wan => r.error(format!("tor.networks[{i}]"), "An upstream (WAN) network cannot be routed through Tor; choose local networks."),
+            _ => {}
+        }
+    }
+    if t.scope == TorScope::Networks && t.networks.is_empty() {
+        r.error("tor.networks", "Choose at least one network to route through Tor, or pick another scope.");
+    }
+    if !t.active() {
+        return;
+    }
+    if !zones.iter().any(|z| z.kind == ZoneKind::Wan) {
+        r.error("tor", "Tor needs an upstream (WAN) network to reach the internet through.");
+    }
+    // Tor answers names it must map itself (.onion) with addresses from this
+    // range; a real network there would be shadowed.
+    let virt = Cidr4::parse(TOR_VIRTUAL_NET).expect("constant is valid");
+    for z in zones.iter().filter(|z| z.cidr.is_some_and(|c| c.overlaps(&virt))) {
+        r.error("tor", format!("Network {} overlaps {TOR_VIRTUAL_NET}, which Tor uses for .onion addresses. Move that network to another range.", z.name));
+    }
+    if t.router_traffic == RouterTraffic::Tor && !t.direct_ntp {
+        r.warn("tor.directNtp", "With time synchronisation blocked the clock will drift, and Tor stops working once it is off by more than a few minutes.");
+    }
+    if t.router_traffic == RouterTraffic::Tor {
+        r.warn("tor.routerTraffic", "The router's own downloads (updates, blocklists, detection rules) will go through Tor and be slow. If Tor cannot connect, they fail.");
+    }
+    let routed = cfg.tor_zones();
+    if !routed.is_empty() {
+        let names: Vec<&str> = routed.iter().map(|z| z.name.as_str()).collect();
+        r.warn("tor.scope", format!("On {}: only TCP and DNS reach the internet, through Tor. Calls, most games and other UDP traffic will not work there.", names.join(", ")));
+    }
+    if cfg.ids.enabled && !routed.is_empty() {
+        r.warn("ids", "Traffic sent through Tor is not inspected by intrusion detection on its way out.");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,6 +613,37 @@ mod tests {
         // The same id on a second long-named trunk would collide.
         c.networks.push(Network { interface: "enp1s0f0np0".into(), address: Some("192.168.40.1/24".into()), ..vlan("Other", 1000, 40) });
         assert!(errors(&c).iter().any(|e| e.contains("vlan1000 carries more than one network")));
+    }
+
+    #[test]
+    fn tor_settings() {
+        let mut c = Config::demo();
+        assert_eq!((c.tor.mode(), c.tor.active(), c.tor.paranoid()), ("off", false, false));
+
+        c.tor.scope = TorScope::Networks;
+        assert!(errors(&c).iter().any(|e| e.starts_with("tor.networks")), "a scope of networks needs networks");
+        c.tor.networks = vec!["Guest".into()];
+        assert_eq!(errors(&c), Vec::<String>::new());
+        assert_eq!(c.tor_zones().iter().map(|z| z.name.as_str()).collect::<Vec<_>>(), ["Guest"]);
+        assert_eq!(c.tor.mode(), "networks");
+
+        c.tor.networks = vec!["WAN".into(), "Nowhere".into()];
+        let e = errors(&c);
+        assert!(e.iter().any(|m| m.contains("cannot be routed through Tor")) && e.iter().any(|m| m.contains("Unknown network Nowhere")), "{e:?}");
+
+        c.tor = Tor { scope: TorScope::All, networks: vec![], router_traffic: RouterTraffic::Tor, direct_ntp: true };
+        assert_eq!(errors(&c), Vec::<String>::new());
+        assert!(c.tor.paranoid() && c.tor.mode() == "paranoid");
+        assert_eq!(c.tor_zones().len(), 3, "every local network, never the WAN");
+
+        // A network inside Tor's virtual address range is refused.
+        c.networks[2].address = Some("10.200.0.1/24".into());
+        c.networks[2].dhcp = None;
+        assert!(errors(&c).iter().any(|m| m.contains("10.192.0.0/10")));
+
+        // Old configuration files without a tor section still load, with Tor off.
+        let old: Config = serde_json::from_str(r#"{"version":1,"networks":[]}"#).unwrap();
+        assert_eq!(old.tor, Tor::default());
     }
 
     #[test]

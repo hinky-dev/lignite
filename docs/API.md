@@ -90,6 +90,20 @@ type DnsStats = {
 };
 ```
 
+## Tor
+
+Tor routing is part of `Config.tor`; `scope: "all"` with `routerTraffic: "tor"`
+is paranoid mode. These endpoints report on, and nudge, the running daemon.
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/tor/status` | `{running, bootstrap, summary, circuitEstablished, version, mode, paranoid, networks}` |
+| POST | `/api/tor/newnym` | `{ok}` — fresh circuits for new connections; `409 {error}` when Tor is not running |
+
+`bootstrap` is 0–100 and Tor carries traffic at 100. `mode` is the applied
+arrangement: `off`, `networks`, `router`, `paranoid`, or `router-traffic` (only
+the router's own traffic). `networks` lists the zones currently behind Tor.
+
 ## Power
 
 | Method | Path | Body | Response |
@@ -155,6 +169,10 @@ type Config = {
                          readOnly: boolean; guest: boolean; users: string[]}>};
   portal: {enabled: boolean; networks: string[]; title: string; message: string;
            sessionMinutes: number; passphrase?: string};
+  tor: {scope: 'off'|'networks'|'all';       // which networks go through Tor
+        networks: string[];                  // used when scope is 'networks'
+        routerTraffic: 'direct'|'tor';       // the router's own traffic
+        directNtp: boolean};                 // keep time sync direct when routerTraffic is 'tor'
 };
 
 type Network = {

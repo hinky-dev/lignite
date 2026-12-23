@@ -67,6 +67,8 @@ export type Config = {
   ids: { enabled: boolean; mode: 'ids' | 'ips'; networks: string[]; drop: string[] };
   samba: { enabled: boolean; workgroup: string; networks: string[]; shares: Share[] };
   portal: { enabled: boolean; networks: string[]; title: string; message: string; sessionMinutes: number; passphrase?: string };
+  /** `scope: 'all'` with `routerTraffic: 'tor'` is paranoid mode. */
+  tor: { scope: 'off' | 'networks' | 'all'; networks: string[]; routerTraffic: 'direct' | 'tor'; directNtp: boolean };
 };
 
 export type PendingConfirm = null | { secondsLeft: number; previousGeneration: number | null };
@@ -146,6 +148,11 @@ export type UpdateInfo = {
 };
 export type UpdateResult = { ok: boolean; from: string; to: string; log: string[]; restarting: boolean };
 
+export type TorStatus = {
+  running: boolean; bootstrap: number; summary: string; circuitEstablished: boolean; version: string | null;
+  mode: 'off' | 'networks' | 'router' | 'paranoid' | 'router-traffic'; paranoid: boolean; networks: string[];
+};
+
 export type RenderedFile = { path: string; content: string };
 export type ApplyResult = { ok: boolean; issues: Issue[]; generation: number | null; confirmSeconds: number; log: string[] };
 
@@ -222,5 +229,7 @@ export const api = {
   updateInfo: (refresh = false) => get<UpdateInfo>(refresh ? '/api/update?refresh=1' : '/api/update'),
   update: (version?: string) => post<UpdateResult>('/api/update', version ? { version } : {}),
   updateRollback: () => post<UpdateResult>('/api/update/rollback'),
+  torStatus: () => get<TorStatus>('/api/tor/status'),
+  torNewnym: () => post<{ ok: boolean }>('/api/tor/newnym'),
   power: (action: 'reboot' | 'poweroff') => post<{ ok: boolean; action: string; scheduled: boolean }>('/api/system/power', { action }),
 };

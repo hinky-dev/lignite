@@ -24,6 +24,16 @@ fn num_set(items: &[u16]) -> String {
     }
 }
 
+/// Destinations that are never sent through Tor: private, link-local,
+/// multicast and reserved ranges. Tor exits refuse them, and they must not be
+/// reached directly from a Tor-routed network either unless they are one of
+/// the router's own networks (which the forwarding rules then decide).
+const NOT_INTERNET: &str = "{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }";
+
+fn plain_set<S: AsRef<str>>(items: &[S]) -> String {
+    format!("{{ {} }}", items.iter().map(|i| i.as_ref()).collect::<Vec<_>>().join(", "))
+}
+
 /// True when forwarded packets are handed to Suricata.
 pub fn ips_active(cfg: &Config) -> bool {
     cfg.ids.enabled && cfg.ids.mode == IdsMode::Ips
@@ -40,6 +50,14 @@ pub fn render(cfg: &Config, rt: &Runtime) -> String {
     };
     let ips = ips_active(cfg);
     let offload = cfg.firewall.flow_offload && !ips && rt.flow_devices.len() >= 2;
+
+    // Tor: which zones are routed through it, and the router's own networks,
+    // which those zones may still reach directly (subject to the rules).
+    let tor_zones = cfg.tor_zones();
+    let tor_ifs: Vec<&str> = tor_zones.iter().map(|z| z.ifname.as_str()).collect();
+    let tor_all = cfg.tor.scope == TorScope::All;
+    let router_via_tor = cfg.tor.router_traffic == RouterTraffic::Tor;
+    let local_nets: Vec<String> = zones.iter().filter(|z| z.kind != ZoneKind::Wan).filter_map(|z| z.cidr).map(|c| c.network_string()).collect();
 
     let mut o = String::new();
     o.push_str("#!/usr/sbin/nft -f\n");
@@ -81,16 +99,66 @@ pub fn render(cfg: &Config, rt: &Runtime) -> String {
         let _ = write!(line, " {proto} dport {} dnat ip to {dest}:{} comment \"rule:{}\"", nat.public_port, r.port, r.id);
         let _ = writeln!(o, "\t\t{line}");
     }
+    // The portal goes first: a guest who has not signed in sees the splash
+    // page, not Tor.
+    if !portal.is_empty() {
+        let _ = writeln!(o, "\t\tiifname {} ip saddr != @portal_auth tcp dport 80 redirect to :{PORTAL_PORT} comment \"captive portal\"", quoted_set(&portal));
+    }
+    if !tor_ifs.is_empty() {
+        let t = quoted_set(&tor_ifs);
+        if tor_all {
+            // dnsmasq answers (blocking, local names) and asks Tor itself, so
+            // DNS aimed at any other resolver is brought back to the router.
+            let _ = writeln!(o, "\t\tiifname {t} meta nfproto ipv4 fib daddr type != local meta l4proto {{ tcp, udp }} th dport 53 redirect to :53 comment \"tor: dns stays on the router\"");
+        } else {
+            // The router's resolver also serves networks that are not behind
+            // Tor, so these networks' DNS goes to Tor's own resolver instead.
+            let _ = writeln!(o, "\t\tiifname {t} meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 redirect to :{TOR_DNS_PORT} comment \"tor: dns\"");
+        }
+        let _ = writeln!(o, "\t\tiifname {t} ip daddr {TOR_VIRTUAL_NET} meta l4proto tcp redirect to :{TOR_TRANS_PORT} comment \"tor: onion addresses\"");
+        let mut line = format!("iifname {t} meta nfproto ipv4 fib daddr type != local ip daddr != {NOT_INTERNET}");
+        if !local_nets.is_empty() {
+            let _ = write!(line, " ip daddr != {}", plain_set(&local_nets));
+        }
+        let _ = writeln!(o, "\t\t{line} meta l4proto tcp redirect to :{TOR_TRANS_PORT} comment \"tor: all tcp\"");
+    }
     if cfg.dns.intercept {
         let lans: Vec<&str> = zones.iter().filter(|z| z.kind != ZoneKind::Wan).map(|z| z.ifname.as_str()).collect();
         if !lans.is_empty() {
             let _ = writeln!(o, "\t\tiifname {} meta nfproto ipv4 fib daddr type != local meta l4proto {{ tcp, udp }} th dport 53 redirect to :53 comment \"dns intercept\"", quoted_set(&lans));
         }
     }
-    if !portal.is_empty() {
-        let _ = writeln!(o, "\t\tiifname {} ip saddr != @portal_auth tcp dport 80 redirect to :{PORTAL_PORT} comment \"captive portal\"", quoted_set(&portal));
-    }
     o.push_str("\t}\n\n");
+
+    // ---- the router's own traffic, when it must use Tor too ---------------
+    if router_via_tor && !wan.is_empty() {
+        let w = quoted_set(&wan);
+        // Only Tor itself (and Unbound, while networks outside Tor still need
+        // it) may open connections towards the internet.
+        let mut exempt = format!("\t\tmeta skuid \"{}\" accept comment \"tor's own connections\"\n", rt.tor_user);
+        if !tor_all {
+            let _ = writeln!(exempt, "\t\tmeta skuid \"{}\" accept comment \"resolver for networks outside tor\"", rt.unbound_user);
+        }
+        let _ = write!(o, "\tchain output_nat {{\n\t\ttype nat hook output priority -100; policy accept;\n\t\toifname != {w} accept\n{exempt}");
+        let _ = writeln!(o, "\t\tmeta nfproto ipv4 meta l4proto tcp redirect to :{TOR_TRANS_PORT} comment \"tor: router's own connections\"");
+        o.push_str("\t}\n\n");
+
+        // A connection redirected into Tor just above is now addressed to
+        // this machine, but still reports the WAN as its way out for the rest
+        // of this hook, so it is recognised by its destination instead.
+        let _ = write!(o, "\tchain output {{\n\t\ttype filter hook output priority filter; policy accept;\n\t\tfib daddr type local accept\n\t\toifname != {w} accept\n{exempt}");
+        o.push_str("\t\tct state established,related accept\n");
+        o.push_str("\t\tudp sport 68 udp dport 67 accept comment \"dhcp client\"\n");
+        if cfg.tor.direct_ntp {
+            o.push_str("\t\tudp dport 123 accept comment \"time sync, which tor needs and cannot carry\"\n");
+        }
+        let wg: Vec<u16> = cfg.vpn.wireguard.iter().map(|t| t.listen_port).collect();
+        if !wg.is_empty() {
+            let _ = writeln!(o, "\t\tudp sport {} accept comment \"wireguard tunnels\"", num_set(&wg));
+        }
+        o.push_str("\t\treject with icmpx admin-prohibited comment \"tor: nothing else leaves directly\"\n");
+        o.push_str("\t}\n\n");
+    }
 
     // ---- source NAT ------------------------------------------------------
     o.push_str("\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n");
@@ -124,6 +192,15 @@ pub fn render(cfg: &Config, rt: &Runtime) -> String {
             }
             if portal.contains(&ifn.as_str()) {
                 tcp.push(PORTAL_PORT);
+            }
+            if tor_ifs.contains(&ifn.as_str()) {
+                // Redirected connections arrive here. On a portal network only
+                // signed-in guests may use them.
+                let guard = if portal.contains(&ifn.as_str()) { " ip saddr @portal_auth" } else { "" };
+                let _ = writeln!(o, "\t\tiifname \"{ifn}\"{guard} tcp dport {TOR_TRANS_PORT} accept comment \"{} tor\"", z.name);
+                if !tor_all {
+                    let _ = writeln!(o, "\t\tiifname \"{ifn}\"{guard} meta l4proto {{ tcp, udp }} th dport {TOR_DNS_PORT} accept comment \"{} tor dns\"", z.name);
+                }
             }
         }
         if z.management {
@@ -162,6 +239,19 @@ pub fn render(cfg: &Config, rt: &Runtime) -> String {
         o.push_str("\t\tct state established meta l4proto { tcp, udp } flow add @ft\n");
     }
     o.push_str("\t\tct state established,related accept\n");
+    if !tor_ifs.is_empty() {
+        // Nothing from a Tor network is routed to the internet: TCP and DNS
+        // were redirected into Tor before routing, and the rest is refused
+        // rather than leaked. The router's own networks stay reachable,
+        // subject to the rules below.
+        let t = quoted_set(&tor_ifs);
+        let _ = writeln!(o, "\t\tiifname {t} meta nfproto ipv6 drop comment \"tor: no ipv6\"");
+        if local_nets.is_empty() {
+            let _ = writeln!(o, "\t\tiifname {t} reject with icmpx admin-prohibited comment \"tor: only tcp and dns leave, through tor\"");
+        } else {
+            let _ = writeln!(o, "\t\tiifname {t} ip daddr != {} reject with icmpx admin-prohibited comment \"tor: only tcp and dns leave, through tor\"", plain_set(&local_nets));
+        }
+    }
     for r in &cfg.rules {
         match rule_line(r, &zones) {
             Some(line) if r.enabled => {
@@ -259,6 +349,7 @@ mod tests {
         let rt = Runtime {
             flow_devices: vec!["enp1s0f0".into(), "enp1s0f1".into()],
             portal_sessions: vec![("192.168.20.50".parse().unwrap(), 600)],
+            ..Runtime::default()
         };
         let text = render(&c, &rt);
         assert!(text.contains("devices = { \"enp1s0f0\", \"enp1s0f1\" }"));
@@ -273,6 +364,56 @@ mod tests {
         let text = render(&c, &rt);
         assert!(text.contains("queue flags bypass to 0"));
         assert!(!text.contains("flow add"), "IPS must see every packet");
+    }
+
+    #[test]
+    fn tor_rules_by_mode() {
+        let mut c = Config::demo();
+        let off = render(&c, &Runtime::default());
+        assert!(!off.contains("tor") && !off.contains("output"), "no trace of Tor when it is off");
+
+        // Selected network.
+        c.tor.scope = TorScope::Networks;
+        c.tor.networks = vec!["Guest".into()];
+        let t = render(&c, &Runtime::default());
+        assert!(t.contains("iifname { \"enp1s0f1.20\" } meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 redirect to :9053"));
+        assert!(t.contains("iifname { \"enp1s0f1.20\" } ip daddr 10.192.0.0/10 meta l4proto tcp redirect to :9040"));
+        assert!(t.contains("ip daddr != { 192.168.10.0/24, 192.168.20.0/24, 192.168.30.0/24 } meta l4proto tcp redirect to :9040"));
+        assert!(t.contains("iifname \"enp1s0f1.20\" tcp dport 9040 accept"));
+        assert!(t.contains("iifname { \"enp1s0f1.20\" } ip daddr != { 192.168.10.0/24, 192.168.20.0/24, 192.168.30.0/24 } reject"));
+        assert!(!t.contains("iifname \"enp1s0f1\" tcp dport 9040"), "networks outside Tor cannot reach its listener");
+        assert!(!t.contains("chain output"), "the router's own traffic is untouched");
+        // The kill switch sits before the user's rules.
+        assert!(t.find("only tcp and dns leave").unwrap() < t.find("rule:01").unwrap());
+
+        // Whole router, router direct.
+        c.tor = Tor { scope: TorScope::All, ..Tor::default() };
+        let t = render(&c, &Runtime::default());
+        assert!(t.contains("iifname { \"enp1s0f1\", \"enp1s0f1.20\", \"enp1s0f1.30\" } meta nfproto ipv4 fib daddr type != local meta l4proto { tcp, udp } th dport 53 redirect to :53"));
+        assert!(!t.contains("redirect to :9053") && !t.contains("chain output"));
+
+        // Paranoid.
+        c.tor.router_traffic = RouterTraffic::Tor;
+        let t = render(&c, &Runtime::default());
+        assert!(t.contains("chain output_nat") && t.contains("oifname != { \"enp1s0f0\" } accept"));
+        assert!(t.contains("priority filter; policy accept;\n\t\tfib daddr type local accept"), "redirected connections must pass the output filter");
+        assert!(t.contains("meta skuid \"debian-tor\" accept"));
+        assert!(!t.contains("skuid \"unbound\""), "nothing resolves directly in paranoid mode");
+        assert!(t.contains("udp dport 123 accept") && t.contains("nothing else leaves directly"));
+        c.tor.direct_ntp = false;
+        assert!(!render(&c, &Runtime::default()).contains("dport 123"));
+
+        // Router's own traffic through Tor while some networks stay direct:
+        // Unbound still has to reach the internet for them.
+        c.tor = Tor { scope: TorScope::Networks, networks: vec!["Guest".into()], router_traffic: RouterTraffic::Tor, direct_ntp: true };
+        assert!(render(&c, &Runtime::default()).contains("meta skuid \"unbound\" accept"));
+
+        // A portal network behind Tor: only signed-in guests reach Tor.
+        c.portal.enabled = true;
+        c.portal.networks = vec!["Guest".into()];
+        let t = render(&c, &Runtime::default());
+        assert!(t.contains("iifname \"enp1s0f1.20\" ip saddr @portal_auth tcp dport 9040 accept"));
+        assert!(t.find("captive portal").unwrap() < t.find("tor: all tcp").unwrap());
     }
 
     #[test]

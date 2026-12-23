@@ -27,6 +27,7 @@ mod dnsblock;
 mod portal;
 mod sys;
 mod telemetry;
+mod tor;
 mod update;
 mod vpn;
 

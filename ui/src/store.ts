@@ -4,7 +4,7 @@ import { createMemo, createRoot, createSignal } from 'solid-js';
 import { api, ApiError, onUnauthorized, type Config, type Session, type Status, type UpdateInfo } from './api';
 import { zoneLayout, zonesOf } from './topology';
 
-export const pages = ['Overview', 'Firewall', 'Networks', 'DNS & blocking', 'VPN', 'Intrusion detection', 'File sharing', 'Guest portal', 'System'] as const;
+export const pages = ['Overview', 'Firewall', 'Networks', 'DNS & blocking', 'VPN', 'Intrusion detection', 'File sharing', 'Guest portal', 'Tor', 'System'] as const;
 export type Page = (typeof pages)[number];
 
 export const [session, setSession] = createSignal<Session | null>(null);
@@ -139,6 +139,7 @@ export function renameZone(config: Config, from: string, to: string) {
   config.ids.networks = config.ids.networks.map(swap);
   config.samba.networks = config.samba.networks.map(swap);
   config.portal.networks = config.portal.networks.map(swap);
+  config.tor.networks = config.tor.networks.map(swap);
 }
 
 /** What still refers to a zone, as human-readable reasons it cannot be removed yet. */
@@ -156,4 +157,5 @@ export function dropZone(config: Config, zone: string) {
   config.ids.networks = config.ids.networks.filter(keep);
   config.samba.networks = config.samba.networks.filter(keep);
   config.portal.networks = config.portal.networks.filter(keep);
+  config.tor.networks = config.tor.networks.filter(keep);
 }

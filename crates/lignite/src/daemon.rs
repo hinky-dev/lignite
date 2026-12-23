@@ -4,7 +4,7 @@
 
 use crate::apply::{self, Invalid};
 use crate::sys::{now, Sys};
-use crate::{auth, dnsblock, portal, telemetry, update, vpn};
+use crate::{auth, dnsblock, portal, telemetry, tor, update, vpn};
 use anyhow::{Context, Result};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -127,6 +127,8 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/update", get(get_update).post(post_update))
         .route("/api/update/rollback", post(post_update_rollback))
         .route("/api/system/power", post(post_power))
+        .route("/api/tor/status", get(tor_status))
+        .route("/api/tor/newnym", post(tor_newnym))
         .fallback(static_asset)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
@@ -715,4 +717,33 @@ async fn post_power(State(app): State<Arc<App>>, Json(body): Json<PowerBody>) ->
         });
     }
     Ok(Json(json!({ "ok": true, "action": action, "scheduled": scheduled })))
+}
+
+// ---- tor ----------------------------------------------------------------------------
+
+async fn tor_status(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        let live = if a.demo && cfg.tor.active() {
+            tor::Status { running: true, bootstrap: 100, summary: "Done (demo)".into(), circuit_established: true, version: Some("demo".into()) }
+        } else {
+            tor::status(&a.sys)
+        };
+        let mut v = serde_json::to_value(live).map_err(anyhow::Error::from)?;
+        // What the applied configuration asks for, next to what Tor reports.
+        v["mode"] = json!(cfg.tor.mode());
+        v["paranoid"] = json!(cfg.tor.paranoid());
+        v["networks"] = json!(cfg.tor_zones().into_iter().map(|z| z.name).collect::<Vec<_>>());
+        Ok(v)
+    })
+    .await?
+    .map(Json)
+}
+
+async fn tor_newnym(State(app): State<Arc<App>>) -> Api {
+    if app.demo {
+        return Ok(Json(json!({ "ok": true })));
+    }
+    blocking(&app, |a| tor::new_identity(&a.sys)).await?.map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true })))
 }
