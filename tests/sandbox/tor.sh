@@ -26,9 +26,17 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 LIGNITE="$(realpath "${1:-$HERE/../../target/debug/lignite}")"
 [ -x "$LIGNITE" ] || { echo "lignite binary not found at $LIGNITE" >&2; exit 2; }
 
+# GitHub only shows a job's log to signed-in users with access, so in CI the
+# results are also published as annotations, which anyone can read.
+annotate() {  # annotate <level> <title> <text>
+  [ "${GITHUB_ACTIONS:-}" = "true" ] || return 0
+  local text="${3//'%'/%25}"; text="${text//$'\r'/}"; text="${text//$'\n'/%0A}"
+  echo "::$1 title=$2::$text"
+}
+
 if [ "${SANDBOX_STAGE:-}" != "inside" ]; then
   for tool in nft ip python3 unshare nsenter; do
-    command -v "$tool" >/dev/null || { echo "skipped: $tool is not installed"; [ "${SANDBOX_REQUIRED:-0}" = 1 ] && exit 1; exit 77; }
+    command -v "$tool" >/dev/null || { echo "skipped: $tool is not installed"; annotate error "tor sandbox" "skipped: $tool is not installed"; [ "${SANDBOX_REQUIRED:-0}" = 1 ] && exit 1; exit 77; }
   done
   if [ "$(id -u)" -eq 0 ]; then
     modprobe veth 2>/dev/null || true
@@ -37,15 +45,28 @@ if [ "${SANDBOX_STAGE:-}" != "inside" ]; then
     enter=(unshare -rn)
   fi
   "${enter[@]}" sh -c 'ip link add probe0 type veth peer name probe1' 2>/dev/null \
-    || { echo "skipped: cannot create veth devices here (as root: modprobe veth)"; [ "${SANDBOX_REQUIRED:-0}" = 1 ] && exit 1; exit 77; }
+    || { echo "skipped: cannot create veth devices here (as root: modprobe veth)"; annotate error "tor sandbox" "skipped: cannot create veth devices"; [ "${SANDBOX_REQUIRED:-0}" = 1 ] && exit 1; exit 77; }
   SANDBOX_STAGE=inside exec "${enter[@]}" bash "$0" "$LIGNITE"
 fi
 
 WORK="$(mktemp -d)"
+REPORT="$WORK/report.txt"
 PIDS=()
-cleanup() { kill "${PIDS[@]}" 2>/dev/null; rm -rf "$WORK"; }
+cleanup() {
+  local status=$?
+  kill "${PIDS[@]}" 2>/dev/null
+  if [ -s "$REPORT" ]; then
+    annotate notice "tor sandbox results" "$(cat "$REPORT")"
+    if [ "$status" -ne 0 ]; then annotate error "tor sandbox failures" "$(grep -E 'FAIL|rror' "$REPORT" || echo "exited with status $status before any check failed")"; fi
+  else
+    annotate error "tor sandbox" "no results were produced (exit status $status)"
+  fi
+  rm -rf "$WORK"
+}
 trap cleanup EXIT
 FAILED=0
+# Everything printed from here on, errors included, is also kept for the report.
+exec > >(tee -a "$REPORT") 2>&1
 
 # ---- the network -------------------------------------------------------------
 ip link set lo up
@@ -174,4 +195,5 @@ run router-traffic-only '{"scope":"off","routerTraffic":"tor"}' nobody && {
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "tor sandbox: all checks passed"; else echo "tor sandbox: FAILURES above"; fi
+sleep 0.2   # let the report writer catch up before it is read
 exit "$FAILED"
