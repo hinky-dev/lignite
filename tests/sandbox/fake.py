@@ -1,7 +1,7 @@
 """Stand-ins for Tor, dnsmasq and "the internet" used by tor.sh.
 
   fake.py tor <torrc> <dnsmasq-address>...   listen exactly where the generated torrc says
-  fake.py internet                           answer on any address (run in the "internet" namespace)
+  fake.py internet <address>...              answer on each address (run in the "internet" namespace)
   fake.py lanhost <address>                  a web server on a local network
 """
 import re, socket, sys, threading
@@ -32,7 +32,10 @@ if role == "tor":
         udp(addr, 53, b"DNSMASQ")
 elif role == "internet":
     for port in (80, 443): tcp("0.0.0.0", port, b"INTERNET")
-    for port in (53, 123, 4000): udp("0.0.0.0", port, b"INTERNET")
+    # One UDP socket per address: a reply sent from a socket bound to every
+    # address would leave from the wrong one and never match the request.
+    for addr in sys.argv[2:]:
+        for port in (53, 123, 4000): udp(addr, port, b"INTERNET")
 elif role == "lanhost":
     tcp(sys.argv[2], 80, b"LOCAL")
 threading.Event().wait()

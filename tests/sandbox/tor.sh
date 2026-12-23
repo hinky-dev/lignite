@@ -83,9 +83,11 @@ nsenter -t "$GUEST" -n sh -c 'ip link set lo up; ip addr add 192.168.20.50/24 de
 nsenter -t "$LAN" -n sh -c 'ip link set lo up; ip addr add 192.168.10.5/24 dev pc1; ip link set pc1 up; ip route add default via 192.168.10.1'
 # The "internet" owns every address the probes aim at, including ones that
 # must never get there, so anything that leaks out is answered and shows up.
-nsenter -t "$NET" -n sh -c 'ip link set lo up; ip addr add 203.0.113.1/24 dev inet0; ip link set inet0 up
-  for a in 93.184.216.34 8.8.8.8 1.2.3.4 9.9.9.9 129.6.15.28 10.200.1.1 192.168.99.1; do ip addr add $a/32 dev lo; done'
-nsenter -t "$NET" -n python3 "$HERE/fake.py" internet & PIDS+=("$!")
+OUTSIDE="93.184.216.34 8.8.8.8 1.2.3.4 9.9.9.9 129.6.15.28 10.200.1.1 192.168.99.1"
+nsenter -t "$NET" -n sh -c "ip link set lo up; ip addr add 203.0.113.1/24 dev inet0; ip link set inet0 up
+  for a in $OUTSIDE; do ip addr add \$a/32 dev lo; done"
+# shellcheck disable=SC2086
+nsenter -t "$NET" -n python3 "$HERE/fake.py" internet $OUTSIDE & PIDS+=("$!")
 nsenter -t "$LAN" -n python3 "$HERE/fake.py" lanhost 192.168.10.5 & PIDS+=("$!")
 
 config() {  # config <tor section as JSON>
@@ -135,7 +137,9 @@ run off '{"scope":"off"}' nobody && {
   expect "guest: web"                 "$(guest tcp 93.184.216.34 443)" INTERNET
   expect "guest: dns via router"      "$(guest udp 192.168.20.1 53)"   DNSMASQ
   expect "lan: web"                   "$(lan tcp 93.184.216.34 443)"   INTERNET
+  expect "lan: udp"                   "$(lan udp 1.2.3.4 4000)"        INTERNET
   expect "router: web"                "$(router tcp 93.184.216.34 443)" INTERNET
+  expect "router: udp"                "$(router udp 9.9.9.9 4000)"     INTERNET
 }
 
 run networks '{"scope":"networks","networks":["Guest"]}' nobody && {
@@ -147,6 +151,7 @@ run networks '{"scope":"networks","networks":["Guest"]}' nobody && {
   expect "guest: host on the LAN, direct" "$(guest tcp 192.168.10.5 80)"   LOCAL
   expect "guest: unknown private address" "$(guest tcp 192.168.99.1 80)"   "$NOWHERE"
   expect "lan: web stays direct"          "$(lan tcp 93.184.216.34 443)"   INTERNET
+  expect "lan: udp stays direct"          "$(lan udp 1.2.3.4 4000)"        INTERNET
   expect "lan: dns via router"            "$(lan udp 192.168.10.1 53)"     DNSMASQ
   expect "lan: cannot use tor's listener" "$(lan tcp 192.168.10.1 9040)"   "$NOWHERE"
   expect "router: web stays direct"       "$(router tcp 93.184.216.34 443)" INTERNET
