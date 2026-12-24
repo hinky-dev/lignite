@@ -23,6 +23,7 @@ macro_rules! err {
 mod apply;
 mod auth;
 mod daemon;
+mod devices;
 mod dnsblock;
 mod portal;
 mod s3;
@@ -111,6 +112,20 @@ enum Command {
     Status,
     /// List physical network interfaces.
     Interfaces,
+    /// List the machines on the local networks: reserved, leased, and seen.
+    Devices {
+        /// First ask every address of this network whether a machine is there.
+        #[arg(long, value_name = "NETWORK")]
+        scan: Option<String>,
+    },
+    /// Send a Wake-on-LAN signal to a machine.
+    Wake {
+        /// Its hardware (MAC) address, or its name or address as `lignite devices` lists it.
+        device: String,
+        /// Send on this network instead of the one the machine was last seen on.
+        #[arg(long)]
+        network: Option<String>,
+    },
     /// Set the console administrator password.
     Passwd {
         /// Read the password from standard input instead of prompting.
@@ -348,6 +363,64 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Devices { scan } => {
+            let cfg = apply::load_config(&sys)?;
+            let mut tracker = devices::Tracker::load(&sys);
+            if let Some(name) = scan {
+                let zone = devices::local_zones(&cfg).into_iter().find(|z| z.name == name).ok_or_else(|| anyhow!("{name} is not a local network"))?;
+                let asked = devices::scan(&sys, &zone)?;
+                err!("Asked {asked} addresses on {name}.");
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+            let leases = telemetry::leases(&sys, &cfg, false);
+            tracker.observe(sys::now(), &devices::local_zones(&cfg), &devices::neighbours(&sys), &leases);
+            let list = tracker.list(sys::now(), &cfg, &leases);
+            if list.is_empty() {
+                out!("No machines known yet.");
+            }
+            for d in list {
+                let seen = match (d.online, d.last_seen) {
+                    (true, _) => "online".to_string(),
+                    (false, Some(t)) => format!("last seen {} ago", ago(sys::now().saturating_sub(t))),
+                    (false, None) => "never seen".to_string(),
+                };
+                out!(
+                    "{:<20} {:<15} {:<17} {:<10} {:<8} {seen}",
+                    d.name.as_deref().unwrap_or("-"),
+                    d.address.as_deref().unwrap_or("-"),
+                    d.mac,
+                    d.zone.as_deref().unwrap_or("-"),
+                    d.addressing
+                );
+            }
+            Ok(())
+        }
+        Command::Wake { device, network } => {
+            let cfg = apply::load_config(&sys)?;
+            let mut tracker = devices::Tracker::load(&sys);
+            let leases = telemetry::leases(&sys, &cfg, false);
+            tracker.observe(sys::now(), &devices::local_zones(&cfg), &devices::neighbours(&sys), &leases);
+            let mac = match devices::normalise_mac(&device) {
+                Some(mac) => mac,
+                None => {
+                    let list = tracker.list(sys::now(), &cfg, &leases);
+                    let matches: Vec<_> = list.iter().filter(|d| d.address.as_deref() == Some(device.as_str()) || d.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&device))).collect();
+                    match matches.as_slice() {
+                        [one] => one.mac.clone(),
+                        [] => bail!("no machine called {device} is known; give its hardware (MAC) address, or see `lignite devices`"),
+                        _ => bail!("{} machines are called {device}; give the hardware (MAC) address instead", matches.len()),
+                    }
+                }
+            };
+            let zones = devices::wake_zones(&cfg, &tracker, &mac, network.as_deref())?;
+            let woken = devices::wake(&sys, &mac, &zones)?;
+            if woken.sent {
+                out!("Wake signal sent to {} on {}.", woken.mac, woken.networks.join(", "));
+            } else {
+                out!("Dry run: a wake signal for {} would go out on {}.", woken.mac, woken.networks.join(", "));
+            }
+            Ok(())
+        }
         Command::Passwd { stdin } => {
             require_root(&sys)?;
             let password = if stdin {
@@ -541,4 +614,14 @@ fn wait_for_confirmation(sys: &Sys, seconds: u64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A span of seconds in the largest unit that fits: `45 s`, `3 h`, `12 d`.
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..=119 => format!("{seconds} s"),
+        120..=7199 => format!("{} min", seconds / 60),
+        7200..=172_799 => format!("{} h", seconds / 3600),
+        _ => format!("{} d", seconds / 86400),
+    }
 }

@@ -108,6 +108,43 @@ files saved to the share that have not reached the bucket yet; until then they
 exist only on the router. `mounted` in `/api/s3/credentials` is true when the
 share is already applied and its bucket was (re)connected with the new key.
 
+## Devices
+
+Machines on the local networks, merged by hardware (MAC) address from three
+sources: hosts in the configuration that reserve an address, DHCP leases, and
+the kernel's neighbour table. The router remembers what it sees, so a machine
+that is switched off stays listed.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/devices` | | `{devices: Device[], settled}` |
+| POST | `/api/devices/wake` | `{mac, network?}` | `{ok, mac, networks, sent}` — broadcasts a Wake-on-LAN magic packet |
+| POST | `/api/devices/scan` | `{network}` | `{ok, network, asked, online}` — asks every address of a network of up to 254; `429` within 10 s of the last scan |
+| POST | `/api/devices/forget` | `{mac}` | `{ok, forgotten}` — a machine still on the network comes back when next seen |
+
+```ts
+type Device = {
+  mac: string;                 // aa:bb:cc:dd:ee:ff
+  name: string | null;         // host name from the configuration, else from DHCP
+  address: string | null;
+  zone: string | null;         // the network it is on
+  online: boolean;             // heard from within the last 90 s and not failing to answer
+  lastSeen: number | null;     // Unix seconds; null: never
+  addressing: 'reserved' | 'dhcp' | 'static';  // static: it set the address itself
+  leaseExpires: number | null; // null with 'dhcp': the lease has ended
+  remembered: boolean;         // can be forgotten
+};
+```
+
+Asking for the list starts a minute of checking on machines that have gone
+quiet (an empty UDP datagram to port 33434, which makes the kernel ask by ARP);
+`settled` is false for the first seconds of that, while "not online" may still
+mean "not asked yet". `mac` is accepted with colons, dashes or no separators.
+`wake` without `network` uses the network the machine was last seen on or is
+configured for, else every local network; an upstream network is refused.
+`sent` is false in demo mode. Nothing is ever sent on an upstream (WAN)
+network.
+
 ## Tor
 
 Tor routing is part of `Config.tor`; `scope: "all"` with `routerTraffic: "tor"`

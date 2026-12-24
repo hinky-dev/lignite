@@ -1,8 +1,9 @@
 import { createSignal, For, Show } from 'solid-js';
-import { Plus } from 'lucide-solid';
-import { api, type Lease, type Network } from '../api';
-import { cfg, dropZone, layout, renameZone, status, toast, update, zoneReferences } from '../store';
-import { cidrContains, dateTime, parseCidr, speed } from '../format';
+import { Plus, Power, Radar } from 'lucide-solid';
+import { api, type Device, type Network } from '../api';
+import { cfg, dropZone, layout, message, renameZone, status, toast, update, zoneReferences } from '../store';
+import { cidrContains, parseCidr, speed } from '../format';
+import { addressFrom, deviceStatus, normaliseMac } from '../devices';
 import { positionInRegion, validCidr, validIPv4 } from '../topology';
 import { Field, Modal, toNumber, usePoll } from '../ui';
 
@@ -14,6 +15,12 @@ export default function Networks() {
   const [editing, setEditing] = createSignal<Editing | null>(null);
   const [error, setError] = createSignal('');
   const nics = usePoll(api.interfaces, 10000);
+  const devices = usePoll(api.devices, 5000);
+  /** When a wake signal was last sent to a machine (Unix seconds), by MAC. */
+  const [wakeSent, setWakeSent] = createSignal<Record<string, number>>({});
+  const [scanning, setScanning] = createSignal(false);
+  const [scanOn, setScanOn] = createSignal('');
+  const [manual, setManual] = createSignal<{ mac: string; network: string; busy: boolean; error: string } | null>(null);
   /** Draft networks carried by a hardware port, tagged ones marked with their VLAN id. */
   const usedBy = (port: string) => cfg().networks.filter(n => n.interface === port);
   const openOn = (port: string) => {
@@ -85,17 +92,70 @@ export default function Networks() {
     setEditing(null);
   }
 
-  const zoneFor = (lease: Lease) => lease.zone || cfg().networks.find(n => cidrContains(n.address, lease.address))?.name || null;
-  const staticHost = (lease: Lease) => cfg().hosts.find(h => h.mac?.toLowerCase() === lease.mac.toLowerCase());
-  function makeStatic(lease: Lease) {
-    const zone = zoneFor(lease);
-    if (!zone) return toast('This lease does not belong to a configured network.');
+  const locals = () => cfg().networks.filter(n => n.kind === 'lan');
+  const shortTime = (time: number) => new Date(time * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const scanTarget = () => locals().find(n => n.name === scanOn())?.name || locals()[0]?.name || '';
+  const label = (d: Device) => d.name || d.address || d.mac;
+  const hostFor = (d: Device) => cfg().hosts.find(h => h.mac?.toLowerCase() === d.mac);
+  function makeStatic(d: Device) {
+    const zone = d.zone && cfg().networks.some(n => n.name === d.zone) ? d.zone : cfg().networks.find(n => cidrContains(n.address, d.address || ''))?.name;
+    if (!zone || !d.address) return toast('This device is not on a configured network.');
+    const address = d.address;
     update(c => {
-      const sameAddress = c.hosts.find(h => h.address === lease.address);
-      if (sameAddress) { sameAddress.mac = lease.mac.toLowerCase(); return; }
-      c.hosts.push({ id: crypto.randomUUID(), name: lease.hostname || lease.address, address: lease.address, zone, mac: lease.mac.toLowerCase(), position: positionInRegion(zone, c.hosts.filter(h => h.zone === zone).length, layout()) });
+      const sameAddress = c.hosts.find(h => h.address === address);
+      if (sameAddress) { sameAddress.mac = d.mac; return; }
+      c.hosts.push({ id: crypto.randomUUID(), name: d.name || address, address, zone, mac: d.mac, position: positionInRegion(zone, c.hosts.filter(h => h.zone === zone).length, layout()) });
     });
-    toast(`${lease.hostname || lease.address} will always get ${lease.address} once you apply.`);
+    toast(`${label(d)} will always get ${address} once you apply.`);
+  }
+
+  /** Sends the wake signal; true when the router accepted the request. */
+  async function wake(mac: string, name: string, network?: string) {
+    try {
+      const r = await api.wakeDevice(mac, network);
+      setWakeSent({ ...wakeSent(), [r.mac]: Date.now() / 1000 });
+      toast(r.sent ? `Wake signal sent to ${name} on ${r.networks.join(', ')}. It can take a minute to show as online.` : 'Demo mode: no wake signal was sent.');
+      void devices.refresh();
+      return true;
+    } catch (e) {
+      toast(`Could not send the wake signal: ${message(e)}`);
+      return false;
+    }
+  }
+
+  async function scan() {
+    const network = scanTarget();
+    if (!network || scanning()) return;
+    setScanning(true);
+    try {
+      const r = await api.scanDevices(network);
+      toast(r.asked ? `Scan of ${r.network} finished: ${r.online} ${r.online === 1 ? 'machine is' : 'machines are'} online.` : 'Demo mode: nothing was scanned.');
+      await devices.refresh();
+    } catch (e) {
+      toast(`Scan failed: ${message(e)}`);
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  async function forget(d: Device) {
+    try {
+      await api.forgetDevice(d.mac);
+      await devices.refresh();
+      toast(`${label(d)} was removed from the list. It will reappear if it is seen on the network again.`);
+    } catch (e) {
+      toast(message(e));
+    }
+  }
+
+  async function wakeManual(e: SubmitEvent) {
+    e.preventDefault();
+    const state = manual()!;
+    const mac = normaliseMac(state.mac);
+    if (!mac) return setManual({ ...state, error: 'Enter the machine’s hardware (MAC) address, such as 3c:22:fb:12:34:56.' });
+    setManual({ ...state, busy: true, error: '' });
+    if (await wake(mac, mac, state.network || undefined)) setManual(null);
+    else setManual({ ...state, busy: false });
   }
 
   return (
@@ -162,29 +222,61 @@ export default function Networks() {
       </section>
 
       <section class="surface rule-surface">
-        <div class="section-title"><div class="rule-title"><h2>DHCP leases</h2><span class="count-badge">{status()?.leases.length ?? 0}</span></div><span class="tiny-tag">OBSERVED</span></div>
+        <div class="section-title">
+          <div class="rule-title"><h2>Devices</h2><span class="count-badge">{devices.data()?.devices.length ?? 0}</span></div>
+          <div class="title-actions">
+            <Show when={locals().length > 1}>
+              <select aria-label="Network to scan" value={scanTarget()} onChange={e => setScanOn(e.currentTarget.value)}><For each={locals()}>{n => <option value={n.name}>{n.name}</option>}</For></select>
+            </Show>
+            <button class="button" disabled={scanning() || !scanTarget()} onClick={scan}><Radar size={14} />{scanning() ? 'Scanning…' : locals().length > 1 ? 'Scan' : 'Scan network'}</button>
+            <button class="button" onClick={() => setManual({ mac: '', network: '', busy: false, error: '' })}><Power size={14} />Wake by address</button>
+          </div>
+        </div>
         <div class="table-scroll">
           <table>
-            <thead><tr><th>DEVICE</th><th>ADDRESS</th><th>MAC</th><th>NETWORK</th><th>EXPIRES</th><th /></tr></thead>
+            <thead><tr><th>DEVICE</th><th>ADDRESS · MAC</th><th>NETWORK</th><th>STATUS</th><th>ADDRESS FROM</th><th /></tr></thead>
             <tbody>
-              <For each={status()?.leases || []}>
-                {l => (
-                  <tr>
-                    <td><span class="rule-name">{l.hostname || 'Unnamed device'}</span></td>
-                    <td><code>{l.address}</code></td>
-                    <td><code>{l.mac}</code></td>
-                    <td>{zoneFor(l) ? <span class="zone-chip">{zoneFor(l)}</span> : <span class="muted-note">—</span>}</td>
-                    <td>{dateTime(l.expires)}</td>
-                    <td><Show when={!staticHost(l)} fallback={<span class="muted-note">Static · {staticHost(l)!.address}</span>}><button class="text-button" onClick={() => makeStatic(l)}>Make static</button></Show></td>
-                  </tr>
-                )}
+              <For each={devices.data()?.devices || []}>
+                {d => {
+                  const state = () => deviceStatus(d, Date.now() / 1000, devices.data()?.settled ?? false, wakeSent()[d.mac]);
+                  return (
+                    <tr>
+                      <td><span class="rule-name">{d.name || 'Unnamed device'}</span></td>
+                      <td><code>{d.address || '—'}</code><small class="host-address">{d.mac}</small></td>
+                      <td>{d.zone ? <span class="zone-chip">{d.zone}</span> : <span class="muted-note">—</span>}</td>
+                      <td><span class="up-badge" classList={{ down: state().tone === 'down', pending: state().tone === 'pending' }}>{state().text}</span></td>
+                      <td>{addressFrom(d)}<Show when={d.addressing === 'dhcp' && d.leaseExpires}><small class="host-address">until {shortTime(d.leaseExpires!)}</small></Show></td>
+                      <td class="row-actions">
+                        <Show when={!d.online}><button class="text-button" onClick={() => wake(d.mac, label(d), d.zone || undefined)}>Wake</button></Show>
+                        <Show when={d.addressing === 'dhcp' && d.address && !hostFor(d)}><button class="text-button" onClick={() => makeStatic(d)}>Make static</button></Show>
+                        <Show when={d.remembered && !d.online && d.addressing !== 'reserved'}><button class="text-button" onClick={() => forget(d)}>Forget</button></Show>
+                      </td>
+                    </tr>
+                  );
+                }}
               </For>
             </tbody>
           </table>
-          <Show when={!status()?.leases.length}><div class="empty">{status() ? 'No devices hold a DHCP lease right now.' : 'Loading…'}</div></Show>
+          <Show when={devices.error()}><div class="empty">The device list is unavailable: {devices.error()}</div></Show>
+          <Show when={!devices.error() && !devices.data()?.devices.length}><div class="empty">{devices.data() ? 'The router has not seen any machines on its local networks yet. Scan a network to look for them.' : 'Loading…'}</div></Show>
         </div>
-        <div class="table-footer"><span>Make static adds the device as a host with its MAC address, so DHCP always hands it the same address.</span></div>
+        <div class="table-footer"><span>Every machine the router has seen on its local networks, however it got its address. Machines that are off stay listed so they can be woken. Scan looks for machines that are on but have not talked to the router. Wake only works for a machine with Wake-on-LAN switched on in its own settings, connected by cable to the same network.</span></div>
       </section>
+
+      <Show when={manual()}>
+        {state => (
+          <Modal title="Wake by address" onClose={() => !state().busy && setManual(null)} intro="For a machine that is not in the list yet. The router broadcasts a Wake-on-LAN signal carrying the machine’s hardware address; nothing confirms that it arrived.">
+            <form onSubmit={wakeManual}>
+              <div class="form-grid">
+                <label>Hardware (MAC) address<input required autofocus placeholder="3c:22:fb:12:34:56" value={state().mac} onInput={e => setManual({ ...state(), mac: e.currentTarget.value, error: '' })} /></label>
+                <label>Network<select value={state().network} onChange={e => setManual({ ...state(), network: e.currentTarget.value })}><option value="">{locals().length > 1 ? 'Every local network' : locals()[0]?.name || 'Local network'}</option><Show when={locals().length > 1}><For each={locals()}>{n => <option value={n.name}>{n.name}</option>}</For></Show></select></label>
+              </div>
+              <Show when={state().error}><p class="connection-error" role="alert">{state().error}</p></Show>
+              <div class="modal-actions"><button type="button" class="button" disabled={state().busy} onClick={() => setManual(null)}>Cancel</button><button type="submit" class="button primary" disabled={state().busy}>{state().busy ? 'Sending…' : 'Send wake signal'}</button></div>
+            </form>
+          </Modal>
+        )}
+      </Show>
 
       <Show when={editing()}>
         {state => (

@@ -122,7 +122,7 @@ pub struct ServiceStatus {
     pub active: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Lease {
     pub mac: String,
     pub address: String,
@@ -249,6 +249,14 @@ pub fn status(sys: &Sys, cfg: &Config, telemetry: &Telemetry) -> Status {
         .map(|(i, s)| ServiceStatus { unit: s.unit.to_string(), wanted: s.wanted, active: if out.skipped { s.wanted } else { states.get(i) == Some(&"active") } })
         .collect();
 
+    let leases = leases(sys, cfg, demo);
+
+    Status { system, interfaces, services, leases, history: telemetry.history.iter().cloned().collect(), apply: apply_status(sys) }
+}
+
+/// Current DHCP leases as dnsmasq records them. Demo mode invents a few.
+pub fn leases(sys: &Sys, cfg: &Config, demo: bool) -> Vec<Lease> {
+    let zones = cfg.zones();
     let zone_of = |address: &str| parse_ipv4(address).and_then(|ip| zones.iter().find(|z| z.kind != ZoneKind::Wan && z.cidr.is_some_and(|c| c.contains(ip)))).map(|z| z.name.clone());
     let mut leases: Vec<Lease> = sys
         .read(LEASES_PATH)
@@ -276,8 +284,7 @@ pub fn status(sys: &Sys, cfg: &Config, telemetry: &Telemetry) -> Status {
             }
         }
     }
-
-    Status { system, interfaces, services, leases, history: telemetry.history.iter().cloned().collect(), apply: apply_status(sys) }
+    leases
 }
 
 #[derive(Serialize)]

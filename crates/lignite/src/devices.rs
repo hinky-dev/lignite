@@ -1,0 +1,749 @@
+//! Machines on the local networks: which ones the router can see, which it
+//! has seen before, and waking the ones that are asleep.
+//!
+//! Three sources are merged by hardware (MAC) address: hosts in the
+//! configuration that reserve an address, DHCP leases, and the kernel's
+//! neighbour table, which holds every machine that has exchanged traffic with
+//! the router whether or not it took its address from DHCP. What the neighbour
+//! table shows is remembered in `devices.json`, because the machine one wants
+//! to wake is by definition not answering right now.
+//!
+//! Nothing here ever sends on an upstream (WAN) network: every socket is tied
+//! to the interface of a local network.
+
+use crate::sys::{now, Sys};
+use crate::telemetry::Lease;
+use anyhow::{anyhow, bail, Result};
+use lignite_core::config::{Config, Zone, ZoneKind};
+use lignite_core::net::{parse_ipv4, valid_mac};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::time::Duration;
+
+const STORE: &str = "/var/lib/lignite/devices.json";
+/// A machine counts as online while the router heard from it this recently.
+/// An active neighbour is re-confirmed about once a minute at the slowest.
+const ONLINE_SECS: u64 = 90;
+/// Remembered machines are dropped after this long without a sign of life.
+const FORGET_SECS: u64 = 90 * 86400;
+const MAX_REMEMBERED: usize = 2000;
+/// The store is rewritten at most this often for a new machine, and at most
+/// every `SAVE_SECS` for a changed last-seen time.
+const SAVE_NEW_SECS: u64 = 60;
+const SAVE_SECS: u64 = 600;
+/// How long after the list was last asked for the router keeps checking on
+/// quiet machines, and how long a first check takes to settle.
+const WATCH_SECS: u64 = 60;
+const SETTLE_SECS: u64 = 8;
+/// Quiet machines older than this are not checked on; neither are more than
+/// `MAX_NUDGES` at a time.
+const NUDGE_AGE_SECS: u64 = 7 * 86400;
+const MAX_NUDGES: usize = 48;
+/// Where the empty datagram that prompts an ARP exchange is addressed. The
+/// first traceroute port: universally understood as a probe, never a service.
+const NUDGE_PORT: u16 = 33434;
+const WOL_PORT: u16 = 9;
+const SCAN_MIN_PREFIX: u8 = 24;
+const SCAN_BATCH: usize = 48;
+/// How often the background job looks at the neighbour table.
+pub const TICK_SECS: u64 = 10;
+/// The shortest pause between two scans.
+pub const SCAN_GAP_SECS: u64 = 10;
+
+// ---- the neighbour table ---------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Nud {
+    /// Confirmed moments ago.
+    Reachable,
+    /// The kernel is asking right now (DELAY, PROBE).
+    Checking,
+    /// Known, not confirmed lately.
+    Stale,
+    /// Asked and got no answer (FAILED, INCOMPLETE).
+    Failed,
+    /// PERMANENT, NOARP: says nothing about presence.
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Neighbour {
+    pub address: Ipv4Addr,
+    pub dev: String,
+    pub mac: Option<String>,
+    pub state: Nud,
+    /// Seconds since the kernel last had proof the machine is there.
+    pub confirmed: Option<u64>,
+}
+
+/// Parses `ip -json -statistics neigh show`. IPv6 entries are skipped.
+pub fn parse_neighbours(json: &str) -> Vec<Neighbour> {
+    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(json) else { return vec![] };
+    entries
+        .iter()
+        .filter_map(|e| {
+            let address = parse_ipv4(e.get("dst")?.as_str()?)?;
+            let dev = e.get("dev")?.as_str()?.to_string();
+            let states: Vec<&str> = e.get("state").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let state = if states.iter().any(|s| matches!(*s, "FAILED" | "INCOMPLETE")) {
+                Nud::Failed
+            } else if states.contains(&"REACHABLE") {
+                Nud::Reachable
+            } else if states.iter().any(|s| matches!(*s, "DELAY" | "PROBE")) {
+                Nud::Checking
+            } else if states.contains(&"STALE") {
+                Nud::Stale
+            } else {
+                Nud::Other
+            };
+            let mac = e.get("lladdr").and_then(Value::as_str).and_then(normalise_mac);
+            Some(Neighbour { address, dev, mac, state, confirmed: e.get("confirmed").and_then(Value::as_u64) })
+        })
+        .collect()
+}
+
+pub fn neighbours(sys: &Sys) -> Vec<Neighbour> {
+    parse_neighbours(&sys.run("ip", &["-json", "-statistics", "neigh", "show"]).stdout)
+}
+
+/// A hardware address as Lignite writes it: `aa:bb:cc:dd:ee:ff`. Accepts
+/// dashes or no separators. Refuses group and all-zero addresses, which no
+/// single machine has.
+pub fn normalise_mac(input: &str) -> Option<String> {
+    let mut s = input.trim().to_ascii_lowercase().replace('-', ":");
+    if s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        s = s.as_bytes().chunks(2).map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join(":");
+    }
+    let first = u8::from_str_radix(s.get(0..2)?, 16).ok()?;
+    (valid_mac(&s) && first & 1 == 0 && s != "00:00:00:00:00:00").then_some(s)
+}
+
+/// The networks machines live on: local ones, not upstream and not tunnels.
+pub fn local_zones(cfg: &Config) -> Vec<Zone> {
+    cfg.zones().into_iter().filter(|z| z.kind == ZoneKind::Lan).collect()
+}
+
+// ---- what the router remembers -----------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Seen {
+    address: String,
+    zone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
+    /// Its address last came from DHCP rather than its own settings.
+    #[serde(default)]
+    leased: bool,
+    first_seen: u64,
+    /// 0 when the machine is only known from a DHCP lease.
+    last_seen: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Store {
+    devices: BTreeMap<String, Seen>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    pub mac: String,
+    pub name: Option<String>,
+    pub address: Option<String>,
+    /// The network it is on.
+    pub zone: Option<String>,
+    pub online: bool,
+    /// When the router last heard from it. `None`: never.
+    pub last_seen: Option<u64>,
+    /// How it gets its address: `reserved` (a host in the configuration),
+    /// `dhcp` or `static` (it set the address itself).
+    pub addressing: &'static str,
+    /// When its DHCP lease runs out. `None` with `dhcp`: the lease has ended.
+    pub lease_expires: Option<u64>,
+    /// The router remembers it by itself, so it can be forgotten.
+    pub remembered: bool,
+}
+
+#[derive(Default)]
+pub struct Tracker {
+    seen: BTreeMap<String, Seen>,
+    /// From the newest look at the neighbour table.
+    live: HashMap<String, Nud>,
+    unanswered: HashSet<Ipv4Addr>,
+    dirty: bool,
+    new_device: bool,
+    saved_at: u64,
+    watch_since: u64,
+    watch_until: u64,
+}
+
+impl Tracker {
+    pub fn load(sys: &Sys) -> Self {
+        let store: Store = sys.read(STORE).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let seen = store.devices.into_iter().filter_map(|(mac, s)| Some((normalise_mac(&mac)?, s))).collect();
+        // `saved_at` stays 0: the first new machine is written down at once.
+        Self { seen, ..Self::default() }
+    }
+
+    /// Takes in a look at the neighbour table and the current leases.
+    pub fn observe(&mut self, time: u64, zones: &[Zone], neighbours: &[Neighbour], leases: &[Lease]) {
+        self.live.clear();
+        self.unanswered.clear();
+        // One machine may answer for several addresses; keep the freshest.
+        let mut best: HashMap<&str, (&Neighbour, &Zone)> = HashMap::new();
+        for n in neighbours {
+            let Some(zone) = zones.iter().find(|z| z.ifname == n.dev) else { continue };
+            match (&n.mac, n.state) {
+                (Some(mac), state) if state != Nud::Failed => {
+                    let rank = |n: &Neighbour| (n.confirmed.unwrap_or(u64::MAX), u32::from(n.address));
+                    if best.get(mac.as_str()).is_none_or(|(old, _)| rank(n) < rank(old)) {
+                        best.insert(mac.as_str(), (n, zone));
+                    }
+                }
+                _ => {
+                    self.unanswered.insert(n.address);
+                }
+            }
+        }
+        for (mac, (n, zone)) in best {
+            self.live.insert(mac.to_string(), n.state);
+            let heard = match n.state {
+                Nud::Reachable => Some(time.saturating_sub(n.confirmed.unwrap_or(0))),
+                Nud::Stale | Nud::Checking => n.confirmed.map(|c| time.saturating_sub(c)),
+                Nud::Failed | Nud::Other => None,
+            };
+            let address = n.address.to_string();
+            match self.seen.get_mut(mac) {
+                Some(s) => {
+                    if s.address != address || s.zone != zone.name {
+                        s.address = address;
+                        s.zone = zone.name.clone();
+                        self.dirty = true;
+                    }
+                    if heard.is_some_and(|h| h > s.last_seen) {
+                        s.last_seen = heard.unwrap_or(0);
+                        self.dirty = true;
+                    }
+                }
+                None => {
+                    self.seen.insert(mac.to_string(), Seen { address, zone: zone.name.clone(), hostname: None, leased: false, first_seen: time, last_seen: heard.unwrap_or(0) });
+                    self.new_device = true;
+                }
+            }
+        }
+        // A lease is worth remembering too: it runs out long before a machine
+        // that sleeps for a week wakes up.
+        let mut leased: HashSet<String> = HashSet::new();
+        for lease in leases {
+            let (Some(mac), Some(zone)) = (normalise_mac(&lease.mac), lease.zone.as_ref()) else { continue };
+            if !zones.iter().any(|z| &z.name == zone) {
+                continue;
+            }
+            match self.seen.get_mut(&mac) {
+                Some(s) => {
+                    if lease.hostname.is_some() && s.hostname != lease.hostname {
+                        s.hostname = lease.hostname.clone();
+                        self.dirty = true;
+                    }
+                }
+                None => {
+                    self.seen.insert(mac.clone(), Seen { address: lease.address.clone(), zone: zone.clone(), hostname: lease.hostname.clone(), leased: true, first_seen: time, last_seen: 0 });
+                    self.new_device = true;
+                }
+            }
+            leased.insert(mac);
+        }
+        // Where an address came from is only known while the machine is
+        // around: a lease says DHCP, presence without one says its own settings.
+        for (mac, s) in &mut self.seen {
+            let from_dhcp = leased.contains(mac);
+            if (from_dhcp || self.live.contains_key(mac)) && s.leased != from_dhcp {
+                s.leased = from_dhcp;
+                self.dirty = true;
+            }
+        }
+        self.prune(time);
+    }
+
+    fn prune(&mut self, time: u64) {
+        let age = |s: &Seen| time.saturating_sub(s.last_seen.max(s.first_seen));
+        let before = self.seen.len();
+        self.seen.retain(|_, s| age(s) <= FORGET_SECS);
+        if self.seen.len() > MAX_REMEMBERED {
+            let mut ages: Vec<u64> = self.seen.values().map(age).collect();
+            ages.sort_unstable();
+            let limit = ages[MAX_REMEMBERED - 1];
+            self.seen.retain(|_, s| age(s) <= limit);
+        }
+        self.dirty |= self.seen.len() != before;
+    }
+
+    fn is_online(&self, time: u64, mac: &str, address: Option<Ipv4Addr>) -> bool {
+        let heard_recently = self.seen.get(mac).is_some_and(|s| time.saturating_sub(s.last_seen) <= ONLINE_SECS);
+        heard_recently && self.live.get(mac).is_some_and(|s| *s != Nud::Failed) && !address.is_some_and(|a| self.unanswered.contains(&a))
+    }
+
+    /// Every machine known from the configuration, DHCP or the network itself.
+    pub fn list(&self, time: u64, cfg: &Config, leases: &[Lease]) -> Vec<Device> {
+        let mut devices: BTreeMap<String, Device> = self
+            .seen
+            .iter()
+            .map(|(mac, s)| {
+                let device = Device {
+                    mac: mac.clone(),
+                    name: s.hostname.clone(),
+                    address: Some(s.address.clone()),
+                    zone: Some(s.zone.clone()),
+                    online: false,
+                    last_seen: (s.last_seen > 0).then_some(s.last_seen),
+                    addressing: if s.leased { "dhcp" } else { "static" },
+                    lease_expires: None,
+                    remembered: true,
+                };
+                (mac.clone(), device)
+            })
+            .collect();
+        let blank = |mac: &str| Device { mac: mac.to_string(), name: None, address: None, zone: None, online: false, last_seen: None, addressing: "static", lease_expires: None, remembered: false };
+        for lease in leases {
+            let Some(mac) = normalise_mac(&lease.mac) else { continue };
+            let d = devices.entry(mac.clone()).or_insert_with(|| blank(&mac));
+            d.address = Some(lease.address.clone());
+            d.zone = lease.zone.clone().or(d.zone.take());
+            d.name = lease.hostname.clone().or(d.name.take());
+            d.addressing = "dhcp";
+            d.lease_expires = Some(lease.expires);
+        }
+        for host in &cfg.hosts {
+            match host.mac.as_deref().and_then(normalise_mac) {
+                Some(mac) => {
+                    let d = devices.entry(mac.clone()).or_insert_with(|| blank(&mac));
+                    d.name = Some(host.name.clone());
+                    d.addressing = "reserved";
+                    d.address.get_or_insert_with(|| host.address.clone());
+                    d.zone.get_or_insert_with(|| host.zone.clone());
+                }
+                // A host known only by address lends its name to whoever holds it.
+                None => {
+                    if let Some(d) = devices.values_mut().find(|d| d.address.as_deref() == Some(&host.address) && d.zone.as_deref() == Some(&host.zone)) {
+                        d.name = Some(host.name.clone());
+                    }
+                }
+            }
+        }
+        let order: HashMap<&str, usize> = cfg.networks.iter().enumerate().map(|(i, n)| (n.name.as_str(), i)).collect();
+        let mut out: Vec<Device> = devices.into_values().collect();
+        for d in &mut out {
+            d.online = self.is_online(time, &d.mac, d.address.as_deref().and_then(parse_ipv4));
+        }
+        out.sort_by_key(|d| {
+            let zone = d.zone.as_deref().and_then(|z| order.get(z).copied()).unwrap_or(usize::MAX);
+            (zone, !d.online, d.address.as_deref().and_then(parse_ipv4).map(u32::from).unwrap_or(u32::MAX), d.mac.clone())
+        });
+        out
+    }
+
+    /// Quiet machines worth checking on: an empty datagram makes the kernel
+    /// ask (by ARP) whether they are still there.
+    fn nudge_targets(&self, time: u64, cfg: &Config, leases: &[Lease]) -> Vec<(String, Ipv4Addr)> {
+        let zones = local_zones(cfg);
+        self.list(time, cfg, leases)
+            .iter()
+            .filter(|d| !matches!(self.live.get(&d.mac), Some(Nud::Reachable | Nud::Checking)))
+            .filter(|d| d.addressing == "reserved" || d.lease_expires.is_some() || d.last_seen.is_some_and(|t| time.saturating_sub(t) <= NUDGE_AGE_SECS))
+            .filter_map(|d| {
+                let address = parse_ipv4(d.address.as_deref()?)?;
+                let zone = zones.iter().find(|z| Some(&z.name) == d.zone.as_ref() && z.cidr.is_some_and(|c| c.contains(address) && c.addr != address))?;
+                Some((zone.ifname.clone(), address))
+            })
+            .take(MAX_NUDGES)
+            .collect()
+    }
+
+    /// Notes that someone is looking at the list. True when nobody was.
+    pub fn watch(&mut self, time: u64) -> bool {
+        let fresh = time > self.watch_until;
+        if fresh {
+            self.watch_since = time;
+        }
+        self.watch_until = time + WATCH_SECS;
+        fresh
+    }
+
+    /// False for the first seconds of a watch, while quiet machines are still
+    /// being asked whether they are there.
+    pub fn settled(&self, time: u64) -> bool {
+        time.saturating_sub(self.watch_since) >= SETTLE_SECS
+    }
+
+    pub fn forget(&mut self, mac: &str) -> bool {
+        let known = self.seen.remove(mac).is_some();
+        self.live.remove(mac);
+        self.dirty |= known;
+        known
+    }
+
+    /// The network a machine was last seen on.
+    pub fn zone_of(&self, mac: &str) -> Option<&str> {
+        self.seen.get(mac).map(|s| s.zone.as_str())
+    }
+
+    pub fn save(&mut self, sys: &Sys, time: u64) -> Result<()> {
+        let store = Store { devices: self.seen.clone() };
+        sys.write(STORE, &serde_json::to_string_pretty(&store)?, 0o600)?;
+        self.dirty = false;
+        self.new_device = false;
+        self.saved_at = time;
+        Ok(())
+    }
+
+    fn save_if_due(&mut self, sys: &Sys, time: u64) {
+        let since = time.saturating_sub(self.saved_at);
+        if (self.new_device && since >= SAVE_NEW_SECS) || (self.dirty && since >= SAVE_SECS) {
+            if let Err(e) = self.save(sys, time) {
+                err!("lignite: could not save the device list: {e:#}");
+            }
+        }
+    }
+
+    /// Invented machines for demo mode: the leases, one with a fixed address,
+    /// and one that is asleep.
+    fn demo(&mut self, time: u64, cfg: &Config, leases: &[Lease]) {
+        self.seen.clear();
+        self.live.clear();
+        for (i, lease) in leases.iter().enumerate() {
+            let (Some(mac), Some(zone)) = (normalise_mac(&lease.mac), lease.zone.clone()) else { continue };
+            let asleep = i == 1;
+            self.seen.insert(mac.clone(), Seen { address: lease.address.clone(), zone, hostname: lease.hostname.clone(), leased: true, first_seen: time - 86400, last_seen: if asleep { time - 5400 } else { time } });
+            if !asleep {
+                self.live.insert(mac, Nud::Reachable);
+            }
+        }
+        if let Some((zone, c)) = local_zones(cfg).into_iter().find_map(|z| z.cidr.map(|c| (z, c))) {
+            let at = |n: u32| Ipv4Addr::from(u32::from(c.network()) + n).to_string();
+            self.seen.insert("02:00:5e:aa:00:10".into(), Seen { address: at(10), zone: zone.name.clone(), hostname: Some("nas".into()), leased: false, first_seen: time - 40 * 86400, last_seen: time });
+            self.live.insert("02:00:5e:aa:00:10".into(), Nud::Reachable);
+            self.seen.insert("02:00:5e:aa:00:20".into(), Seen { address: at(20), zone: zone.name, hostname: Some("buildbox".into()), leased: false, first_seen: time - 40 * 86400, last_seen: time - 3 * 86400 });
+        }
+    }
+}
+
+/// One round of the background job: look, remember, and — while someone is
+/// watching the list — check on the quiet machines.
+pub fn tick(sys: &Sys, cfg: &Config, leases: &[Lease], demo: bool, tracker: &std::sync::Mutex<Tracker>) {
+    let time = now();
+    if demo {
+        tracker.lock().unwrap().demo(time, cfg, leases);
+        return;
+    }
+    let seen = neighbours(sys);
+    let targets = {
+        let mut t = tracker.lock().unwrap();
+        t.observe(time, &local_zones(cfg), &seen, leases);
+        t.save_if_due(sys, time);
+        if time <= t.watch_until { t.nudge_targets(time, cfg, leases) } else { vec![] }
+    };
+    nudge(sys, &targets);
+}
+
+// ---- sending ---------------------------------------------------------------------
+
+/// A UDP socket that can only ever send out of one interface.
+fn socket_on(ifname: &str) -> std::io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    socket.bind_device(Some(ifname.as_bytes()))?;
+    socket.set_broadcast(true)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+fn nudge(sys: &Sys, targets: &[(String, Ipv4Addr)]) {
+    if !sys.exec {
+        return;
+    }
+    let mut sockets: HashMap<&str, Option<UdpSocket>> = HashMap::new();
+    for (ifname, address) in targets {
+        if let Some(socket) = sockets.entry(ifname).or_insert_with(|| socket_on(ifname).ok()) {
+            let _ = socket.send_to(&[], SocketAddrV4::new(*address, NUDGE_PORT));
+        }
+    }
+}
+
+/// Asks every address of a small network whether a machine is there. The
+/// answers arrive in the neighbour table over the next second or two.
+pub fn scan(sys: &Sys, zone: &Zone) -> Result<u32> {
+    let cidr = zone.cidr.ok_or_else(|| anyhow!("{} has no address range to scan", zone.name))?;
+    if zone.kind != ZoneKind::Lan {
+        bail!("{} is not a local network", zone.name);
+    }
+    if cidr.prefix < SCAN_MIN_PREFIX {
+        bail!("{} has more than 254 addresses; scanning is limited to networks of /{SCAN_MIN_PREFIX} or smaller", zone.name);
+    }
+    let (first, last) = (u32::from(cidr.network()) + 1, u32::from(cidr.broadcast()));
+    if !sys.exec {
+        return Ok(0);
+    }
+    let open = || socket_on(&zone.ifname).map_err(|e| anyhow!("could not send on {}: {e}", zone.ifname));
+    let mut socket = open()?;
+    let mut asked = 0;
+    for (i, address) in (first..last).map(Ipv4Addr::from).filter(|a| *a != cidr.addr).enumerate() {
+        // Each datagram waits in the kernel, counted against its socket's
+        // send buffer, until its address answers or is given up on. One
+        // socket for a whole network fills that buffer and the last
+        // addresses are silently never asked; a fresh socket per batch
+        // keeps every batch well inside it.
+        if i > 0 && i % SCAN_BATCH == 0 {
+            socket = open()?;
+        }
+        if socket.send_to(&[], SocketAddrV4::new(address, NUDGE_PORT)).is_ok() {
+            asked += 1;
+        }
+        // Spread the ARP requests over half a second.
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(asked)
+}
+
+/// The Wake-on-LAN "magic packet": six 0xff bytes, then the machine's
+/// hardware address sixteen times.
+pub fn magic_packet(mac: &str) -> Option<[u8; 102]> {
+    let mac = normalise_mac(mac)?;
+    let mut bytes = [0u8; 6];
+    for (i, part) in mac.split(':').enumerate() {
+        bytes[i] = u8::from_str_radix(part, 16).ok()?;
+    }
+    let mut packet = [0xffu8; 102];
+    for chunk in packet[6..].chunks_mut(6) {
+        chunk.copy_from_slice(&bytes);
+    }
+    Some(packet)
+}
+
+#[derive(Debug, Serialize)]
+pub struct Woken {
+    pub mac: String,
+    /// The networks the signal went out on.
+    pub networks: Vec<String>,
+    /// False when commands are off (demo mode, `--dry-run`).
+    pub sent: bool,
+}
+
+/// Broadcasts a wake signal for `mac` on the given local networks.
+pub fn wake(sys: &Sys, mac: &str, zones: &[Zone]) -> Result<Woken> {
+    let mac = normalise_mac(mac).ok_or_else(|| anyhow!("not a hardware (MAC) address of a single machine: {mac}"))?;
+    let packet = magic_packet(&mac).ok_or_else(|| anyhow!("not a hardware (MAC) address: {mac}"))?;
+    if zones.is_empty() {
+        bail!("there is no local network to send the wake signal on");
+    }
+    if !sys.exec {
+        return Ok(Woken { mac, networks: zones.iter().map(|z| z.name.clone()).collect(), sent: false });
+    }
+    let mut networks = vec![];
+    let mut failures = vec![];
+    for zone in zones {
+        let sent = socket_on(&zone.ifname).and_then(|socket| {
+            // Three copies: the signal is a single unacknowledged broadcast.
+            for i in 0..3 {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                socket.send_to(&packet, SocketAddrV4::new(Ipv4Addr::BROADCAST, WOL_PORT))?;
+            }
+            Ok(())
+        });
+        match sent {
+            Ok(()) => networks.push(zone.name.clone()),
+            Err(e) => failures.push(format!("{} ({}): {e}", zone.name, zone.ifname)),
+        }
+    }
+    if networks.is_empty() {
+        bail!("the wake signal could not be sent: {}", failures.join("; "));
+    }
+    Ok(Woken { mac, networks, sent: true })
+}
+
+/// The networks to wake a machine on: the one asked for, else the one it was
+/// last seen on or is configured for, else every local network.
+pub fn wake_zones(cfg: &Config, tracker: &Tracker, mac: &str, network: Option<&str>) -> Result<Vec<Zone>> {
+    let zones = local_zones(cfg);
+    let wanted = network.map(str::to_string).or_else(|| tracker.zone_of(mac).map(str::to_string)).or_else(|| {
+        cfg.hosts.iter().find(|h| h.mac.as_deref().and_then(normalise_mac).as_deref() == Some(mac)).map(|h| h.zone.clone())
+    });
+    match wanted {
+        Some(name) => match zones.into_iter().find(|z| z.name == name) {
+            Some(zone) => Ok(vec![zone]),
+            None if network.is_some() => Err(anyhow!("{name} is not a local network")),
+            // It was last seen on a network that no longer exists.
+            None => Ok(local_zones(cfg)),
+        },
+        None => Ok(zones),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TABLE: &str = r#"[
+      {"dst":"192.168.11.20","dev":"lan0","lladdr":"AA:BB:CC:00:00:20","refcnt":1,"used":3,"confirmed":2,"updated":3,"probes":1,"state":["REACHABLE"]},
+      {"dst":"192.168.11.21","dev":"lan0","lladdr":"aa:bb:cc:00:00:21","used":700,"confirmed":650,"updated":640,"probes":1,"state":["STALE"]},
+      {"dst":"192.168.11.22","dev":"lan0","used":4,"confirmed":900,"updated":1,"probes":6,"state":["FAILED"]},
+      {"dst":"203.0.113.1","dev":"wan0","lladdr":"aa:bb:cc:00:00:01","used":1,"confirmed":0,"updated":1,"state":["REACHABLE"]},
+      {"dst":"fe80::1","dev":"lan0","lladdr":"aa:bb:cc:00:00:20","state":["STALE"]},
+      {"dst":"192.168.11.30","dev":"lan0","lladdr":"aa:bb:cc:00:00:20","used":90,"confirmed":80,"updated":90,"state":["STALE"]}
+    ]"#;
+
+    fn cfg() -> Config {
+        Config::starter("wan0", "lan0", "192.168.11.1/24")
+    }
+
+    fn lease(mac: &str, address: &str, name: &str) -> Lease {
+        Lease { mac: mac.into(), address: address.into(), hostname: Some(name.into()), expires: 5000, zone: Some("LAN".into()) }
+    }
+
+    #[test]
+    fn reads_the_neighbour_table() {
+        let n = parse_neighbours(TABLE);
+        assert_eq!(n.len(), 5, "the IPv6 entry is skipped");
+        assert_eq!(n[0], Neighbour { address: Ipv4Addr::new(192, 168, 11, 20), dev: "lan0".into(), mac: Some("aa:bb:cc:00:00:20".into()), state: Nud::Reachable, confirmed: Some(2) });
+        assert_eq!((n[2].state, n[2].mac.clone()), (Nud::Failed, None));
+        assert!(parse_neighbours("").is_empty());
+        assert!(parse_neighbours("{}").is_empty());
+    }
+
+    #[test]
+    fn hardware_addresses() {
+        assert_eq!(normalise_mac(" AA-BB-CC-DD-EE-0F ").as_deref(), Some("aa:bb:cc:dd:ee:0f"));
+        assert_eq!(normalise_mac("aabbccddee0f").as_deref(), Some("aa:bb:cc:dd:ee:0f"));
+        assert_eq!(normalise_mac("ff:ff:ff:ff:ff:ff"), None);
+        assert_eq!(normalise_mac("01:00:5e:00:00:01"), None, "a group address is not a machine");
+        assert_eq!(normalise_mac("00:00:00:00:00:00"), None);
+        assert_eq!(normalise_mac("aa:bb:cc:dd:ee"), None);
+        assert_eq!(normalise_mac("aa:bb:cc:dd:ee:0g"), None);
+        assert_eq!(normalise_mac("é0:bb:cc:dd:ee:ff"), None);
+    }
+
+    #[test]
+    fn the_magic_packet() {
+        let p = magic_packet("AA:BB:CC:DD:EE:0F").unwrap();
+        assert_eq!(p.len(), 102);
+        assert_eq!(&p[..6], &[0xff; 6]);
+        for copy in p[6..].chunks(6) {
+            assert_eq!(copy, &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]);
+        }
+        assert!(magic_packet("nonsense").is_none());
+    }
+
+    #[test]
+    fn merges_what_it_knows() {
+        let mut cfg = cfg();
+        cfg.hosts.push(lignite_core::config::Host { id: "h1".into(), name: "build-1".into(), address: "192.168.11.21".into(), zone: "LAN".into(), mac: None, position: [0.0; 3] });
+        cfg.hosts.push(lignite_core::config::Host { id: "h2".into(), name: "printer".into(), address: "192.168.11.40".into(), zone: "LAN".into(), mac: Some("AA:BB:CC:00:00:40".into()), position: [0.0; 3] });
+        let leases = [lease("aa:bb:cc:00:00:50", "192.168.11.150", "phone")];
+        let mut t = Tracker::default();
+        t.observe(10_000, &local_zones(&cfg), &parse_neighbours(TABLE), &leases);
+        let list = t.list(10_000, &cfg, &leases);
+        let by = |mac: &str| list.iter().find(|d| d.mac == mac).unwrap_or_else(|| panic!("{mac} missing"));
+
+        assert_eq!(list.len(), 4, "nothing from the WAN side, nothing without a hardware address");
+        // Seen on the network with an address of its own choosing; the freshest of its two addresses wins.
+        let d = by("aa:bb:cc:00:00:20");
+        assert_eq!((d.address.as_deref(), d.addressing, d.online, d.last_seen), (Some("192.168.11.20"), "static", true, Some(9_998)));
+        // Not confirmed for a while: known, not online; named after the host with that address.
+        let d = by("aa:bb:cc:00:00:21");
+        assert_eq!((d.name.as_deref(), d.online, d.last_seen), (Some("build-1"), false, Some(9_350)));
+        // Reserved in the configuration, never seen.
+        let d = by("aa:bb:cc:00:00:40");
+        assert_eq!((d.name.as_deref(), d.addressing, d.online, d.last_seen, d.remembered), (Some("printer"), "reserved", false, None, false));
+        // A lease, never in the neighbour table: remembered for later.
+        let d = by("aa:bb:cc:00:00:50");
+        assert_eq!((d.name.as_deref(), d.addressing, d.lease_expires, d.remembered), (Some("phone"), "dhcp", Some(5000), true));
+        // Online machines first, then by address.
+        assert_eq!(list.iter().map(|d| &d.mac[15..]).collect::<Vec<_>>(), ["20", "21", "40", "50"]);
+
+        // The lease is gone and so is the neighbour entry: the machine is still listed, with its name.
+        t.observe(20_000, &local_zones(&cfg), &[], &[]);
+        let later = t.list(20_000, &cfg, &[]);
+        let d = later.iter().find(|d| d.mac == "aa:bb:cc:00:00:50").unwrap();
+        assert_eq!((d.name.as_deref(), d.address.as_deref(), d.addressing, d.lease_expires, d.online), (Some("phone"), Some("192.168.11.150"), "dhcp", None, false));
+        assert!(!later.iter().any(|d| d.online));
+    }
+
+    #[test]
+    fn a_machine_that_stops_answering_is_offline_at_once() {
+        let cfg = cfg();
+        let zones = local_zones(&cfg);
+        let mut t = Tracker::default();
+        t.observe(1000, &zones, &parse_neighbours(TABLE), &[]);
+        assert!(t.list(1000, &cfg, &[]).iter().any(|d| d.mac == "aa:bb:cc:00:00:20" && d.online));
+        let gone = r#"[{"dst":"192.168.11.20","dev":"lan0","used":1,"confirmed":5,"updated":1,"state":["FAILED"]}]"#;
+        t.observe(1005, &zones, &parse_neighbours(gone), &[]);
+        let d = t.list(1005, &cfg, &[]).into_iter().find(|d| d.mac == "aa:bb:cc:00:00:20").unwrap();
+        assert_eq!((d.online, d.last_seen), (false, Some(998)));
+    }
+
+    #[test]
+    fn checks_on_quiet_machines_only_inside_local_networks() {
+        let mut cfg = cfg();
+        cfg.hosts.push(lignite_core::config::Host { id: "h".into(), name: "elsewhere".into(), address: "10.9.9.9".into(), zone: "LAN".into(), mac: Some("aa:bb:cc:00:00:99".into()), position: [0.0; 3] });
+        let leases = [lease("aa:bb:cc:00:00:50", "192.168.11.150", "phone")];
+        let mut t = Tracker::default();
+        t.observe(10_000, &local_zones(&cfg), &parse_neighbours(TABLE), &leases);
+        let targets = t.nudge_targets(10_000, &cfg, &leases);
+        // Not the one just confirmed, not the address outside the network; yes the stale one and the lease.
+        assert_eq!(targets, [("lan0".to_string(), Ipv4Addr::new(192, 168, 11, 21)), ("lan0".to_string(), Ipv4Addr::new(192, 168, 11, 150))]);
+        // A machine with its own address that has been silent for weeks is left alone.
+        assert_eq!(t.nudge_targets(10_000 + 30 * 86400, &cfg, &[]).len(), 0);
+    }
+
+    #[test]
+    fn forgets_what_it_is_told_to_and_what_is_old() {
+        let cfg = cfg();
+        let zones = local_zones(&cfg);
+        let mut t = Tracker::default();
+        t.observe(10_000, &zones, &parse_neighbours(TABLE), &[]);
+        assert!(t.forget("aa:bb:cc:00:00:21"));
+        assert!(!t.forget("aa:bb:cc:00:00:21"));
+        assert_eq!(t.list(10_000, &cfg, &[]).len(), 1);
+        t.observe(10_000 + FORGET_SECS + 1, &zones, &[], &[]);
+        assert!(t.list(10_000 + FORGET_SECS + 1, &cfg, &[]).is_empty());
+    }
+
+    #[test]
+    fn remembers_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("lignite-devices-{}", std::process::id()));
+        let sys = Sys::new(Some(dir.clone()), false);
+        let cfg = cfg();
+        let mut t = Tracker::default();
+        t.observe(now(), &local_zones(&cfg), &parse_neighbours(TABLE), &[lease("aa:bb:cc:00:00:20", "192.168.11.20", "desk")]);
+        t.save(&sys, now()).unwrap();
+        let again = Tracker::load(&sys);
+        let list = again.list(now(), &cfg, &[]);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name.as_deref(), Some("desk"));
+        assert!(!list[0].online, "a restart knows who exists, not who is there now");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn picks_the_network_to_wake_on() {
+        let mut cfg = cfg();
+        let mut second = cfg.networks[1].clone();
+        second.name = "Lab".into();
+        second.interface = "lab0".into();
+        second.address = Some("192.168.12.1/24".into());
+        cfg.networks.push(second);
+        let mut t = Tracker::default();
+        t.observe(100, &local_zones(&cfg), &parse_neighbours(TABLE), &[]);
+        let names = |r: Result<Vec<Zone>>| r.map(|z| z.into_iter().map(|z| z.name).collect::<Vec<_>>()).map_err(|e| e.to_string());
+        assert_eq!(names(wake_zones(&cfg, &t, "aa:bb:cc:00:00:20", None)), Ok(vec!["LAN".to_string()]));
+        assert_eq!(names(wake_zones(&cfg, &t, "aa:bb:cc:00:00:20", Some("Lab"))), Ok(vec!["Lab".to_string()]));
+        assert_eq!(names(wake_zones(&cfg, &t, "aa:bb:cc:00:00:77", None)), Ok(vec!["LAN".to_string(), "Lab".to_string()]), "unknown machine: every local network");
+        assert!(names(wake_zones(&cfg, &t, "aa:bb:cc:00:00:20", Some("WAN"))).is_err(), "never on the upstream side");
+        // Dry runs send nothing and say so.
+        let dry = wake(&Sys::new(None, false), "AA-BB-CC-00-00-20", &local_zones(&cfg)).unwrap();
+        assert_eq!((dry.mac.as_str(), dry.sent, dry.networks.len()), ("aa:bb:cc:00:00:20", false, 2));
+    }
+}

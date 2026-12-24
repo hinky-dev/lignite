@@ -99,6 +99,15 @@ export type StatusInterface = {
   txBps: number;
 };
 
+/** A machine on a local network: reserved in the configuration, holding a DHCP lease, or simply seen by the router. */
+export type Device = {
+  mac: string; name: string | null; address: string | null; zone: string | null;
+  online: boolean; lastSeen: number | null;
+  /** `static`: the machine set its own address. `dhcp` with no `leaseExpires`: its lease has ended. */
+  addressing: 'reserved' | 'dhcp' | 'static'; leaseExpires: number | null;
+  /** The router remembers it by itself, so it can be forgotten. */
+  remembered: boolean;
+};
 export type Lease = { mac: string; address: string; hostname: string | null; expires: number; zone: string | null };
 
 export type Status = {
@@ -240,6 +249,10 @@ export const api = {
   s3SetCredentials: (share: string, accessKeyId: string, secretAccessKey: string) => post<{ ok: boolean; mounted: boolean }>('/api/s3/credentials', { share, accessKeyId, secretAccessKey }),
   s3DeleteCredentials: (share: string) => post<{ ok: boolean; removed: boolean }>('/api/s3/credentials/delete', { share }),
   s3Test: (share: Share) => post<{ ok: boolean; message: string }>('/api/s3/test', { share }),
+  devices: () => get<{ devices: Device[]; settled: boolean }>('/api/devices'),
+  wakeDevice: (mac: string, network?: string) => post<{ ok: boolean; mac: string; networks: string[]; sent: boolean }>('/api/devices/wake', { mac, network }),
+  scanDevices: (network: string) => post<{ ok: boolean; network: string; asked: number; online: number }>('/api/devices/scan', { network }),
+  forgetDevice: (mac: string) => post<{ ok: boolean; forgotten: boolean }>('/api/devices/forget', { mac }),
   torStatus: () => get<TorStatus>('/api/tor/status'),
   torNewnym: () => post<{ ok: boolean }>('/api/tor/newnym'),
   power: (action: 'reboot' | 'poweroff') => post<{ ok: boolean; action: string; scheduled: boolean }>('/api/system/power', { action }),

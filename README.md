@@ -18,6 +18,7 @@ configuration for the ones in Debian and tells them to reload.
 | IDS / IPS | `suricata`, `suricata-update` | chooses interfaces (IDS) or the netfilter queue (IPS), reads alerts |
 | File sharing | `samba` | generates `smb.conf` |
 | File shares stored in S3 | `rclone` mount (FUSE) under Samba | generates one mount unit per share, keeps the access keys apart from the configuration |
+| Device list, Wake-on-LAN | the kernel's neighbour table (`iproute2`), `dnsmasq` leases | merges and remembers the machines it sees, sends the wake signal |
 | Captive portal | `nftables` set + redirect | serves the splash page, adds clients to the set |
 | Routing through Tor | `tor` (transparent proxy) + `nftables` redirects | generates `torrc` and the redirect and no-leak rules |
 
@@ -170,6 +171,48 @@ identify themselves through logins and cookies. Use Tor Browser for that.
 network of namespaces with a stand-in Tor and a stand-in internet; it runs on
 every push and before every release.
 
+## Devices and Wake-on-LAN
+
+**Networks → Devices** lists every machine on the local networks, not only the
+ones that took an address from DHCP. Three sources are merged by hardware
+(MAC) address:
+
+* hosts in the configuration that reserve an address,
+* current DHCP leases,
+* the kernel's neighbour table: every machine that has exchanged traffic with
+  the router, whichever way it got its address.
+
+What the router sees it remembers (`/var/lib/lignite/devices.json`, for 90
+days after the last sign of life), so a machine that is switched off stays in
+the list with a **Wake** button. While the list is open the router quietly
+asks the machines that have gone silent whether they are still there, so
+"online" is current; **Scan** asks every address of a network (up to 254) to
+find machines that are on but have never talked to the router.
+
+**Wake** broadcasts a Wake-on-LAN magic packet on the machine's own network,
+never upstream. **Wake by address** does the same for a machine that is not in
+the list yet. From a shell:
+
+```bash
+lignite devices [--scan NETWORK]
+```
+
+```bash
+lignite wake NAME-OR-ADDRESS-OR-MAC [--network NETWORK]
+```
+
+Wake-on-LAN has to be switched on in the machine itself (firmware setup, and
+on Linux usually `ethtool -s <port> wol g`), and it reaches machines connected
+by cable to the same network as the router: not Wi-Fi clients, and not
+machines behind another router. Nothing confirms that a wake signal arrived;
+the machine showing up as online is the confirmation.
+
+`tests/sandbox/devices.sh` builds a small network inside a namespace, with the
+far end of each port held by the test, and checks on the wire that the magic
+packet is correct, that a scan finds machines with fixed addresses, that a
+machine which stops answering stays listed, and that nothing leaves on the
+upstream port; it runs on every push and before every release.
+
 ## Console extras
 
 * **Networks → Hardware interfaces** lists every network port the machine
@@ -263,6 +306,8 @@ the router runs no Node.js.
 ```
 lignite status                 what is applied, what is pending
 lignite interfaces             physical network cards
+lignite devices [--scan NET]   machines on the local networks: reserved, leased, seen
+lignite wake DEVICE            send a Wake-on-LAN signal (name, address or MAC)
 lignite check [FILE]           validate a configuration
 lignite render [--out DIR]     show the files a configuration generates
 lignite apply [FILE]           activate, then wait for confirmation
@@ -336,6 +381,9 @@ adjust details on first boot. Known gaps:
 * **S3 shares and discovery** have not run on a router. The mount is tested
   with real `rclone` against a stand-in, not against AWS and not through
   Samba; the discovery daemons' configuration is untested.
+* **Devices and Wake-on-LAN** are tested on a virtual network, not yet on a
+  router with real machines. Machines are found by IPv4 only; a scan is
+  limited to networks of 254 addresses or fewer.
 * **Captive portal** identifies clients by IPv4 address and redirects plain
   HTTP; it does not implement the RFC 8908 API.
 * **Console TLS** is a self-signed certificate generated on first start.

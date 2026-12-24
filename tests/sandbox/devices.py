@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Plays a local network for tests/sandbox/devices.sh, inside a private
+network namespace.
+
+Two virtual Ethernet ports are created with their other ends held by this
+script: `lan0`, a local network with two pretend machines on it, and `wan0`,
+the upstream side. Every frame the kernel sends out of either port is read
+here, so the test sees exactly what would be on the wire: the wake signal, the
+ARP questions Lignite's discovery causes, and that nothing of either leaves
+on the upstream side.
+
+    devices.py <lignite binary> <scratch dir>
+"""
+import fcntl
+import json
+import os
+import secrets
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+LIGNITE, WORK = sys.argv[1], sys.argv[2]
+ROOT = os.path.join(WORK, "root")
+ROUTER = "192.168.50.1"
+DESK = ("192.168.50.20", "52:54:00:00:00:20")
+SLEEPER = ("192.168.50.30", "52:54:00:00:00:30")
+LEASED = ("192.168.50.140", "52:54:00:00:00:40")
+PORT = 18490
+API = f"http://127.0.0.1:{PORT}"
+
+failed = False
+
+
+def check(label, ok, detail=""):
+    global failed
+    print(f"    {'ok  ' if ok else 'FAIL'}  {label}" + (f"\n          {detail}" if detail and not ok else ""), flush=True)
+    failed = failed or not ok
+
+
+def sh(*args, check_status=True):
+    done = subprocess.run(args, capture_output=True, text=True)
+    if check_status and done.returncode != 0:
+        raise SystemExit(f"{' '.join(args)} failed: {done.stderr.strip() or done.stdout.strip()}")
+    return done
+
+
+def lignite(*args):
+    return subprocess.run([LIGNITE, "--root", ROOT, *args], capture_output=True, text=True)
+
+
+def mac_bytes(mac):
+    return bytes(int(part, 16) for part in mac.split(":"))
+
+
+def ip_bytes(address):
+    return bytes(int(part) for part in address.split("."))
+
+
+class Port:
+    """One end of a virtual Ethernet port; the kernel holds the other."""
+
+    def __init__(self, name):
+        self.name = name
+        self.fd = os.open("/dev/net/tun", os.O_RDWR)
+        fcntl.ioctl(self.fd, 0x400454CA, struct.pack("16sH", name.encode(), 0x0002 | 0x1000))  # TUNSETIFF, IFF_TAP | IFF_NO_PI
+        self.frames = []
+        self.lock = threading.Lock()
+        # Pretend machines: address -> hardware address. Silent ones are asleep.
+        self.machines = {}
+        self.asleep = set()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        while True:
+            frame = os.read(self.fd, 4096)
+            with self.lock:
+                self.frames.append(frame)
+            # An ARP question for one of the pretend machines gets its answer.
+            if frame[12:14] == b"\x08\x06" and frame[20:22] == b"\x00\x01":
+                target = ".".join(str(b) for b in frame[38:42])
+                mac = self.machines.get(target)
+                if mac and target not in self.asleep:
+                    me = mac_bytes(mac)
+                    reply = frame[6:12] + me + b"\x08\x06" + b"\x00\x01\x08\x00\x06\x04\x00\x02" + me + frame[38:42] + frame[22:28] + frame[28:32]
+                    os.write(self.fd, reply)
+
+    def take(self):
+        with self.lock:
+            frames, self.frames = self.frames, []
+        return frames
+
+    def peek(self):
+        with self.lock:
+            return list(self.frames)
+
+
+def udp(frame):
+    """(destination address, destination port, payload, destination MAC, source address) of an IPv4 UDP frame."""
+    if frame[12:14] != b"\x08\x00" or frame[23] != 17:
+        return None
+    header = 14 + (frame[14] & 0x0F) * 4
+    length = struct.unpack("!H", frame[header + 4:header + 6])[0]
+    return (".".join(str(b) for b in frame[30:34]), struct.unpack("!H", frame[header + 2:header + 4])[0], frame[header + 8:header + length], frame[0:6], ".".join(str(b) for b in frame[26:30]))
+
+
+def wake_signals(frames, mac):
+    magic = b"\xff" * 6 + mac_bytes(mac) * 16
+    return [u for u in map(udp, frames) if u and u[1] == 9 and u[2] == magic]
+
+
+def arp_targets(frames):
+    return {".".join(str(b) for b in f[38:42]) for f in frames if f[12:14] == b"\x08\x06" and f[20:22] == b"\x00\x01"}
+
+
+def leaked(frames):
+    """Frames on the upstream side that this feature must never cause."""
+    probes = [u for u in map(udp, frames) if u and u[1] in (9, 33434)]
+    return probes or [t for t in arp_targets(frames) if t.startswith("192.168.50.")]
+
+
+class Console:
+    """A signed-in session with the management API."""
+
+    def __init__(self):
+        self.cookie = None
+
+    def call(self, path, body=None, header=True, cookie=True):
+        request = urllib.request.Request(API + path, data=None if body is None else json.dumps(body).encode(), method="GET" if body is None else "POST")
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
+            if header:
+                request.add_header("X-Lignite", "1")
+        if cookie and self.cookie:
+            request.add_header("Cookie", self.cookie)
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                if response.headers.get("Set-Cookie"):
+                    self.cookie = response.headers["Set-Cookie"].split(";")[0]
+                return response.status, json.loads(response.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def devices(self):
+        status, body = self.call("/api/devices")
+        return {d["mac"]: d for d in body.get("devices", [])} if status == 200 else {}
+
+
+def wait_for(seconds, probe):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        value = probe()
+        if value:
+            return value
+        time.sleep(0.5)
+    return probe()
+
+
+def main():
+    sh("ip", "link", "set", "lo", "up")
+    lan, wan = Port("lan0"), Port("wan0")
+    lan.machines = {DESK[0]: DESK[1], SLEEPER[0]: SLEEPER[1]}
+    sh("ip", "addr", "add", f"{ROUTER}/24", "dev", "lan0")
+    sh("ip", "addr", "add", "203.0.113.2/24", "dev", "wan0")
+    for name in ("lan0", "wan0"):
+        sh("ip", "link", "set", name, "up")
+    sh("ip", "route", "add", "default", "via", "203.0.113.1")
+    # Shorter ARP timers than a real network's, so the test takes seconds, not minutes.
+    sh("ip", "ntable", "change", "name", "arp_cache", "dev", "lan0", "base_reachable", "3000", "delay_probe", "1000", "retrans", "300")
+
+    done = lignite("--dry-run", "init", "--wan", "wan0", "--lan", "lan0", "--lan-address", f"{ROUTER}/24")
+    if done.returncode != 0:
+        raise SystemExit(f"lignite init failed: {done.stderr}")
+    leases = os.path.join(ROOT, "var/lib/misc/dnsmasq.leases")
+    os.makedirs(os.path.dirname(leases), exist_ok=True)
+    with open(leases, "w") as f:
+        f.write(f"{int(time.time()) + 3600} {LEASED[1]} {LEASED[0]} laptop *\n")
+    time.sleep(1)
+    lan.take(), wan.take()
+
+    print("== the wake signal, as it appears on the wire")
+    done = lignite("wake", "52-54-00-00-00-30", "--network", "LAN")
+    time.sleep(0.5)
+    frames = lan.take()
+    signals = wake_signals(frames, SLEEPER[1])
+    check("lignite wake succeeds", done.returncode == 0 and "Wake signal sent to 52:54:00:00:00:30 on LAN" in done.stdout, done.stdout + done.stderr)
+    check("three copies go out on the local network", len(signals) == 3, f"{len(signals)} found among {len(frames)} frames")
+    check("as an Ethernet broadcast", bool(signals) and all(s[3] == b"\xff" * 6 and s[0] == "255.255.255.255" for s in signals))
+    check("from the router's address on that network", bool(signals) and all(s[4] == ROUTER for s in signals))
+    done = lignite("wake", "52:54:00:00:00:77")
+    time.sleep(0.5)
+    check("a machine never seen is woken on every local network", done.returncode == 0 and len(wake_signals(lan.take(), "52:54:00:00:00:77")) == 3, done.stdout + done.stderr)
+    check("refuses the upstream network", lignite("wake", SLEEPER[1], "--network", "WAN").returncode != 0)
+    check("refuses what is not a hardware address", lignite("wake", "ff:ff:ff:ff:ff:ff").returncode != 0 and lignite("wake", "nobody").returncode != 0)
+    check("--dry-run sends nothing", lignite("--dry-run", "wake", SLEEPER[1]).returncode == 0 and not wake_signals(lan.take(), SLEEPER[1]))
+
+    print("== finding machines that never asked for an address")
+    before = lignite("devices").stdout
+    check("nothing but the lease is known at first", DESK[1] not in before and SLEEPER[1] not in before and LEASED[1] in before, before)
+    done = lignite("devices", "--scan", "LAN")
+    listing = {line.split()[2]: line for line in done.stdout.splitlines() if len(line.split()) > 4}
+    asked = arp_targets(lan.take())
+    check("the scan asks every address of the network", len([a for a in asked if a.startswith("192.168.50.")]) >= 253, f"{len(asked)} addresses asked")
+    check("the machine with a fixed address is found", DESK[1] in listing and DESK[0] in listing[DESK[1]] and "online" in listing[DESK[1]], done.stdout + done.stderr)
+    check("and listed as setting its own address", "static" in listing.get(DESK[1], ""))
+    check("the second machine is found", "online" in listing.get(SLEEPER[1], ""))
+    check("the leased machine is listed by name, never seen", "laptop" in listing.get(LEASED[1], "") and "never seen" in listing.get(LEASED[1], "") and "dhcp" in listing.get(LEASED[1], ""), listing.get(LEASED[1], "(missing)"))
+    check("nothing else is invented", len(listing) == 3, done.stdout)
+    check("a network that is not local cannot be scanned", lignite("devices", "--scan", "WAN").returncode != 0)
+
+    print("== the console's view, through the running service")
+    password = secrets.token_urlsafe(12)
+    done = subprocess.run([LIGNITE, "--root", ROOT, "passwd", "--stdin"], input=password + "\n", capture_output=True, text=True)
+    if done.returncode != 0:
+        raise SystemExit(f"lignite passwd failed: {done.stderr}")
+    log = open(os.path.join(WORK, "daemon.log"), "w")
+    daemon = subprocess.Popen([LIGNITE, "--root", ROOT, "daemon", "--http", f"127.0.0.1:{PORT}"], stdout=log, stderr=subprocess.STDOUT)
+    try:
+        console = Console()
+        if not wait_for(20, lambda: console.call("/api/session")[0] == 200):
+            raise SystemExit("the daemon did not start; see daemon.log")
+        check("the list needs a signed-in session", console.call("/api/devices")[0] == 401)
+        check("signing in works", console.call("/api/login", {"password": password})[0] == 200)
+
+        both = lambda: (lambda d: d if d.get(DESK[1], {}).get("online") and d.get(SLEEPER[1], {}).get("online") else None)(console.devices())
+        devices = wait_for(30, both) or console.devices()
+        check("both machines are online", bool(both()), json.dumps(devices, indent=1))
+        desk = devices.get(DESK[1], {})
+        check("with address, network and how they are addressed", (desk.get("address"), desk.get("zone"), desk.get("addressing")) == (DESK[0], "LAN", "static"), json.dumps(desk))
+        check("the lease is listed with its name", devices.get(LEASED[1], {}).get("name") == "laptop" and devices[LEASED[1]].get("addressing") == "dhcp" and not devices[LEASED[1]].get("online"))
+        status, body = console.call("/api/devices/scan", {"network": "LAN"})
+        check("a scan from the console reports who answered", status == 200 and body.get("asked") == 253 and body.get("online") == 2, f"{status} {body}")
+        check("a second scan straight away is turned down", console.call("/api/devices/scan", {"network": "LAN"})[0] == 429)
+        check("the upstream network cannot be scanned", console.call("/api/devices/scan", {"network": "WAN"})[0] == 400)
+        store = os.path.join(ROOT, "var/lib/lignite/devices.json")
+        check("the router writes down who it saw", wait_for(15, lambda: os.path.exists(store)) and SLEEPER[1] in open(store).read() and DESK[1] in open(store).read())
+        check("in a file only root can read", os.path.exists(store) and oct(os.stat(store).st_mode & 0o777) == "0o600")
+
+        print("== a machine goes to sleep and is woken")
+        lan.asleep.add(SLEEPER[0])
+        asleep = lambda: (lambda d: d if d.get(SLEEPER[1]) and not d[SLEEPER[1]]["online"] else None)(console.devices())
+        devices = wait_for(60, asleep) or console.devices()
+        check("it is shown as offline once it stops answering", bool(asleep()), json.dumps(devices.get(SLEEPER[1])))
+        check("but stays in the list, with when it was last seen", bool(devices.get(SLEEPER[1], {}).get("lastSeen")) and devices[SLEEPER[1]].get("address") == SLEEPER[0])
+        check("the other machine is still online", devices.get(DESK[1], {}).get("online") is True, json.dumps(devices.get(DESK[1])))
+        lan.take()
+        status, body = console.call("/api/devices/wake", {"mac": SLEEPER[1].upper()})
+        time.sleep(0.5)
+        check("the console's Wake sends the signal on the machine's network", status == 200 and body.get("networks") == ["LAN"] and body.get("sent") is True and len(wake_signals(lan.take(), SLEEPER[1])) == 3, f"{status} {body}")
+        lan.asleep.discard(SLEEPER[0])
+        check("it is shown as online again after it wakes", bool(wait_for(40, lambda: console.devices().get(SLEEPER[1], {}).get("online"))), json.dumps(console.devices().get(SLEEPER[1])))
+        check("Wake refuses a bad address", console.call("/api/devices/wake", {"mac": "not-a-mac"})[0] == 400)
+        check("Wake refuses the upstream network", console.call("/api/devices/wake", {"mac": SLEEPER[1], "network": "WAN"})[0] == 400)
+        check("Wake needs the console's request header", console.call("/api/devices/wake", {"mac": SLEEPER[1]}, header=False)[0] == 403)
+        check("Wake needs a signed-in session", console.call("/api/devices/wake", {"mac": SLEEPER[1]}, cookie=False)[0] == 401)
+
+        print("== forgetting")
+        os.remove(leases)
+        time.sleep(0.2)
+        first = console.call("/api/devices/forget", {"mac": LEASED[1]})
+        check("a remembered machine can be forgotten", first == (200, {"ok": True, "forgotten": True}), str(first))
+        check("once", console.call("/api/devices/forget", {"mac": LEASED[1]})[1].get("forgotten") is False)
+        check("and is gone from the list", LEASED[1] not in console.devices() and DESK[1] in console.devices())
+    finally:
+        daemon.send_signal(signal.SIGTERM)
+        try:
+            daemon.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            daemon.kill()
+        log.close()
+
+    print("== after a restart")
+    lan.asleep.update((DESK[0], SLEEPER[0]))
+    sh("ip", "neigh", "flush", "dev", "lan0")
+    after = lignite("devices").stdout
+    check("machines that are off are still listed, so they can be woken", DESK[1] in after and SLEEPER[1] in after and "last seen" in after and LEASED[1] not in after, after)
+    done = lignite("wake", "192.168.50.30")
+    time.sleep(0.5)
+    check("and can be woken by address", done.returncode == 0 and len(wake_signals(lan.take(), SLEEPER[1])) == 3, done.stdout + done.stderr)
+
+    print("== the upstream side")
+    upstream = wan.take()
+    check("no wake signal, probe or question about local addresses left on it", not leaked(upstream), str(leaked(upstream))[:300])
+
+    print()
+    print("devices sandbox: all checks passed" if not failed else "devices sandbox: FAILURES above")
+    if failed:
+        print("--- daemon log:")
+        print("".join(open(os.path.join(WORK, "daemon.log")).readlines()[-25:]))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

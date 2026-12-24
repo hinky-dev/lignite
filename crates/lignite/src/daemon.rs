@@ -4,7 +4,7 @@
 
 use crate::apply::{self, Invalid};
 use crate::sys::{now, Sys};
-use crate::{auth, dnsblock, portal, s3, telemetry, tor, update, vpn};
+use crate::{auth, devices, dnsblock, portal, s3, telemetry, tor, update, vpn};
 use anyhow::{Context, Result};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -39,6 +39,10 @@ pub struct App {
     pub telemetry: Mutex<telemetry::Telemetry>,
     pub dns: Mutex<dnsblock::Stats>,
     pub portal_lock: Mutex<()>,
+    /// Machines seen on the local networks, and when.
+    pub devices: Mutex<devices::Tracker>,
+    /// When a network was last scanned for machines.
+    scanned: Mutex<u64>,
     refreshing: Mutex<bool>,
     /// When releases were last checked, and the newest version found (or why not).
     update_check: Mutex<Option<(u64, Result<String, String>)>>,
@@ -88,6 +92,7 @@ async fn blocking<T: Send + 'static>(app: &Arc<App>, f: impl FnOnce(&App) -> T +
 // ---- entry point ---------------------------------------------------------------
 
 pub async fn run(opts: Options) -> Result<()> {
+    let tracker = if opts.demo { devices::Tracker::default() } else { devices::Tracker::load(&opts.sys) };
     let app = Arc::new(App {
         sys: opts.sys,
         demo: opts.demo,
@@ -96,6 +101,8 @@ pub async fn run(opts: Options) -> Result<()> {
         telemetry: Mutex::new(telemetry::Telemetry::new(opts.demo)),
         dns: Mutex::new(dnsblock::Stats::default()),
         portal_lock: Mutex::new(()),
+        devices: Mutex::new(tracker),
+        scanned: Mutex::new(0),
         refreshing: Mutex::new(false),
         update_check: Mutex::new(None),
     });
@@ -131,6 +138,10 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/s3/credentials", post(s3_set_credentials))
         .route("/api/s3/credentials/delete", post(s3_delete_credentials))
         .route("/api/s3/test", post(s3_test))
+        .route("/api/devices", get(get_devices))
+        .route("/api/devices/wake", post(devices_wake))
+        .route("/api/devices/scan", post(devices_scan))
+        .route("/api/devices/forget", post(devices_forget))
         .route("/api/tor/status", get(tor_status))
         .route("/api/tor/newnym", post(tor_newnym))
         .fallback(static_asset)
@@ -230,6 +241,22 @@ fn spawn_jobs(app: &Arc<App>) {
                 } else {
                     dns.poll(&a.sys);
                 }
+            })
+            .await;
+        }
+    });
+
+    // Machines on the local networks.
+    let a = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(devices::TICK_SECS));
+        loop {
+            tick.tick().await;
+            let a = a.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let Ok(cfg) = apply::load_config(&a.sys) else { return };
+                let leases = telemetry::leases(&a.sys, &cfg, a.demo);
+                devices::tick(&a.sys, &cfg, &leases, a.demo, &a.devices);
             })
             .await;
         }
@@ -721,6 +748,101 @@ async fn post_power(State(app): State<Arc<App>>, Json(body): Json<PowerBody>) ->
         });
     }
     Ok(Json(json!({ "ok": true, "action": action, "scheduled": scheduled })))
+}
+
+// ---- devices ------------------------------------------------------------------------
+
+/// Every machine known on the local networks. Asking also starts a minute of
+/// checking on the quiet ones, so "online" is current while the list is open.
+async fn get_devices(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        let leases = telemetry::leases(&a.sys, &cfg, a.demo);
+        let first_look = a.devices.lock().unwrap().watch(now());
+        if first_look {
+            devices::tick(&a.sys, &cfg, &leases, a.demo, &a.devices);
+        }
+        let tracker = a.devices.lock().unwrap();
+        Ok(json!({ "devices": tracker.list(now(), &cfg, &leases), "settled": a.demo || tracker.settled(now()) }))
+    })
+    .await?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct WakeBody {
+    mac: String,
+    #[serde(default)]
+    network: Option<String>,
+}
+
+async fn devices_wake(State(app): State<Arc<App>>, Json(body): Json<WakeBody>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        let bad = |e: anyhow::Error| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}"));
+        let mac = devices::normalise_mac(&body.mac).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "That is not the hardware (MAC) address of a machine."))?;
+        let zones = devices::wake_zones(&cfg, &a.devices.lock().unwrap(), &mac, body.network.as_deref().filter(|n| !n.is_empty())).map_err(bad)?;
+        let woken = devices::wake(&a.sys, &mac, &zones)?;
+        if woken.sent {
+            err!("lignite: wake signal for {} sent on {}", woken.mac, woken.networks.join(", "));
+        }
+        Ok(json!({ "ok": true, "mac": woken.mac, "networks": woken.networks, "sent": woken.sent }))
+    })
+    .await?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct ScanBody {
+    network: String,
+}
+
+/// Asks every address of a network whether a machine is there, waits for the
+/// answers, and reports how many machines are now known to be online on it.
+async fn devices_scan(State(app): State<Arc<App>>, Json(body): Json<ScanBody>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        let zone = devices::local_zones(&cfg).into_iter().find(|z| z.name == body.network).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, format!("{} is not a local network.", body.network)))?;
+        {
+            let mut last = a.scanned.lock().unwrap();
+            if now().saturating_sub(*last) < devices::SCAN_GAP_SECS {
+                return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "A scan ran a moment ago. Try again in a few seconds."));
+            }
+            *last = now();
+        }
+        let asked = devices::scan(&a.sys, &zone).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+        if a.sys.exec {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        let leases = telemetry::leases(&a.sys, &cfg, a.demo);
+        a.devices.lock().unwrap().watch(now());
+        devices::tick(&a.sys, &cfg, &leases, a.demo, &a.devices);
+        let online = a.devices.lock().unwrap().list(now(), &cfg, &leases).iter().filter(|d| d.online && d.zone.as_deref() == Some(&zone.name)).count();
+        Ok(json!({ "ok": true, "network": zone.name, "asked": asked, "online": online }))
+    })
+    .await?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct ForgetBody {
+    mac: String,
+}
+
+/// Drops a machine the router remembers. One that is still on the network
+/// comes back the next time it is seen.
+async fn devices_forget(State(app): State<Arc<App>>, Json(body): Json<ForgetBody>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let mac = devices::normalise_mac(&body.mac).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "That is not the hardware (MAC) address of a machine."))?;
+        let mut tracker = a.devices.lock().unwrap();
+        let forgotten = tracker.forget(&mac);
+        if forgotten && !a.demo {
+            tracker.save(&a.sys, now())?;
+        }
+        Ok(json!({ "ok": true, "forgotten": forgotten }))
+    })
+    .await?
+    .map(Json)
 }
 
 // ---- tor ----------------------------------------------------------------------------
