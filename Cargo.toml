@@ -5,7 +5,7 @@ members = ["crates/lignite-core", "crates/lignite"]
 [workspace.package]
 # No license has been chosen yet; add `license = "…"` here together with a LICENSE file.
 publish = false
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
 rust-version = "1.89"
 
