@@ -201,10 +201,11 @@ def main():
     print("== finding machines that never asked for an address")
     before = lignite("devices").stdout
     check("nothing but the lease is known at first", DESK[1] not in before and SLEEPER[1] not in before and LEASED[1] in before, before)
-    done = lignite("devices", "--scan", "LAN")
+    done = lignite("devices", "--scan")  # no network named: every local network
     listing = {line.split()[2]: line for line in done.stdout.splitlines() if len(line.split()) > 4}
     asked = arp_targets(lan.take())
-    check("the scan asks every address of the network", len([a for a in asked if a.startswith("192.168.50.")]) >= 253, f"{len(asked)} addresses asked")
+    check("a scan of every local network asks every address", len([a for a in asked if a.startswith("192.168.50.")]) >= 253 and "Asked 253 addresses on LAN" in done.stderr, f"{len(asked)} addresses asked; {done.stderr.strip()}")
+    check("a scan of one named network works too", lignite("devices", "--scan", "LAN").returncode == 0)
     check("the machine with a fixed address is found", DESK[1] in listing and DESK[0] in listing[DESK[1]] and "online" in listing[DESK[1]], done.stdout + done.stderr)
     check("and listed as setting its own address", "static" in listing.get(DESK[1], ""))
     check("the second machine is found", "online" in listing.get(SLEEPER[1], ""))
@@ -257,6 +258,9 @@ def main():
         check("Wake refuses the upstream network", console.call("/api/devices/wake", {"mac": SLEEPER[1], "network": "WAN"})[0] == 400)
         check("Wake needs the console's request header", console.call("/api/devices/wake", {"mac": SLEEPER[1]}, header=False)[0] == 403)
         check("Wake needs a signed-in session", console.call("/api/devices/wake", {"mac": SLEEPER[1]}, cookie=False)[0] == 401)
+
+        status, body = console.call("/api/devices/scan", {})
+        check("a scan with no network named covers every local network", status == 200 and body.get("networks") == ["LAN"] and body.get("skipped") == [] and body.get("asked") == 253 and body.get("online") == 2, f"{status} {body}")
 
         print("== forgetting")
         os.remove(leases)

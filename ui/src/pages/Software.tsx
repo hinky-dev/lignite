@@ -9,7 +9,7 @@ type Phase =
   | { step: 'confirm'; rollback: boolean }
   | { step: 'working'; rollback: boolean }
   | { step: 'restarting'; result: UpdateResult }
-  | { step: 'done'; result: UpdateResult }
+  | { step: 'done'; result: UpdateResult; awaySeconds?: number }
   | { step: 'stuck'; result: UpdateResult };
 
 const RESTART_WAIT_MS = 90_000;
@@ -22,7 +22,11 @@ export default function Software() {
   const [checking, setChecking] = createSignal(false);
   const [error, setError] = createSignal('');
   let timer: ReturnType<typeof setInterval> | undefined;
-  onCleanup(() => { clearInterval(timer); setUpdating(false); });
+  let ticker: ReturnType<typeof setInterval> | undefined;
+  /** What the router is doing right now, and for how long, while the console can only wait. */
+  const [working, setWorking] = createSignal<{ step: string | null; seconds: number }>({ step: null, seconds: 0 });
+  const [away, setAway] = createSignal(0);
+  onCleanup(() => { clearInterval(timer); clearInterval(ticker); setUpdating(false); });
 
   const info = updateInfo;
   const target = () => (phase().step === 'confirm' && (phase() as { rollback: boolean }).rollback ? info()?.previous : info()?.latest) || '';
@@ -36,32 +40,53 @@ export default function Software() {
   /** The daemon restarts on the new binary; wait until it answers with the new version. */
   function waitForRestart(result: UpdateResult) {
     const started = Date.now();
+    const elapsed = () => Math.round((Date.now() - started) / 1000);
+    setAway(0);
     setPhase({ step: 'restarting', result });
+    let asking = false;
     timer = setInterval(async () => {
+      setAway(elapsed());
+      if (asking) return;
+      asking = true;
       try {
         const now = await api.session();
         if (now.version === result.to) {
           clearInterval(timer);
-          setPhase({ step: 'done', result });
+          setPhase({ step: 'done', result, awaySeconds: elapsed() });
           return;
         }
-      } catch { /* not back yet */ }
+      } catch { /* not back yet */ } finally { asking = false; }
       if (Date.now() - started > RESTART_WAIT_MS) {
         clearInterval(timer);
         setPhase({ step: 'stuck', result });
       }
-    }, 2000);
+    }, 1000);
+  }
+
+  /** While the router downloads and checks, ask it which step it is on. */
+  function watchProgress() {
+    const started = Date.now();
+    setWorking({ step: null, seconds: 0 });
+    ticker = setInterval(async () => {
+      try {
+        const now = await api.updateProgress();
+        setWorking(now.step ? now : { step: null, seconds: Math.round((Date.now() - started) / 1000) });
+      } catch { /* the answer to the update itself will say what happened */ }
+    }, 1000);
   }
 
   async function run(rollback: boolean) {
     setError('');
     setPhase({ step: 'working', rollback });
     setUpdating(true);
+    if (!rollback) watchProgress();
     try {
       const result = rollback ? await api.updateRollback() : await api.update();
+      clearInterval(ticker);
       if (result.restarting) waitForRestart(result);
       else { setUpdating(false); setPhase({ step: 'done', result }); }
     } catch (e) {
+      clearInterval(ticker);
       setUpdating(false);
       setPhase({ step: 'idle' });
       setError(message(e));
@@ -100,18 +125,21 @@ export default function Software() {
         </Match>
         <Match when={phase().step === 'working'}>
           <Modal title={(phase() as { rollback: boolean }).rollback ? 'Switching version…' : 'Installing update…'}>
-            <p>Downloading and checking the release. This usually takes less than a minute. Keep this page open.</p>
+            <p>Downloading and checking the release. This usually takes a few seconds. Keep this page open.</p>
+            <p class="update-now" role="status">{working().step ? `Now: ${working().step}` : 'Working'} · {working().seconds} s</p>
+            <Show when={working().step?.startsWith('downloading') && working().seconds >= 20}><p class="muted-note">The download is slow or has stalled. A download that makes no progress for 30 seconds is abandoned and tried again.</p></Show>
           </Modal>
         </Match>
         <Match when={phase().step === 'restarting'}>
           <Modal title="Restarting the console…">
             <p>Version {(phase() as { result: UpdateResult }).result.to} is installed. Waiting for the management service to come back. Your network is not affected.</p>
+            <p class="update-now" role="status">Waiting · {away()} s</p>
             <Steps log={(phase() as { result: UpdateResult }).result.log} />
           </Modal>
         </Match>
         <Match when={phase().step === 'done'}>
           <Modal title={(phase() as { result: UpdateResult }).result.restarting ? `Lignite ${(phase() as { result: UpdateResult }).result.to} is running` : 'Nothing was changed'} onClose={(phase() as { result: UpdateResult }).result.restarting ? undefined : close}>
-            <Steps log={(phase() as { result: UpdateResult }).result.log} />
+            <Steps log={(phase() as { result: UpdateResult }).result.log} extra={(phase() as { awaySeconds?: number }).awaySeconds !== undefined ? `management service restarted and answering again (${(phase() as { awaySeconds?: number }).awaySeconds} s)` : undefined} />
             <Show when={(phase() as { result: UpdateResult }).result.restarting} fallback={<div class="modal-actions"><button class="button primary" onClick={close}>Close</button></div>}>
               <p>The console needs to reload to pick up the new version, and you will be asked to sign in again.</p>
               <div class="modal-actions"><button class="button primary" onClick={() => location.reload()}><Check size={14} />Reload console</button></div>
@@ -130,6 +158,6 @@ export default function Software() {
   );
 }
 
-function Steps(props: { log: string[] }) {
-  return <ul class="update-steps"><For each={props.log}>{line => <li><Check size={12} />{line}</li>}</For></ul>;
+function Steps(props: { log: string[]; extra?: string }) {
+  return <ul class="update-steps"><For each={props.extra ? [...props.log, props.extra] : props.log}>{line => <li><Check size={12} />{line}</li>}</For></ul>;
 }

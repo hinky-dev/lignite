@@ -184,17 +184,19 @@ ones that took an address from DHCP. Three sources are merged by hardware
 
 What the router sees it remembers (`/var/lib/lignite/devices.json`, for 90
 days after the last sign of life), so a machine that is switched off stays in
-the list with a **Wake** button. While the list is open the router quietly
-asks the machines that have gone silent whether they are still there, so
-"online" is current; **Scan** asks every address of a network (up to 254) to
-find machines that are on but have never talked to the router.
+the list with its **Wake-on-LAN** link. While the list is open the router
+quietly asks the machines that have gone silent whether they are still there,
+so "online" is current; **Scan** asks every address of every local network (of
+up to 254 addresses each) to find machines that are on but have never talked
+to the router. Column headings sort the list, by network for example.
 
-**Wake** broadcasts a Wake-on-LAN magic packet on the machine's own network,
-never upstream. **Wake by address** does the same for a machine that is not in
-the list yet. From a shell:
+**Wake-on-LAN**, on every row, broadcasts a magic packet on that machine's own
+network, never upstream. A machine the router has never seen gets a row once
+it is added as a host with its MAC address (Firewall page), or can be woken by
+MAC address from a shell:
 
 ```bash
-lignite devices [--scan NETWORK]
+lignite devices [--scan [NETWORK]]
 ```
 
 ```bash
@@ -218,7 +220,15 @@ upstream port; it runs on every push and before every release.
 * **Networks → Hardware interfaces** lists every network port the machine
   has, including ones no network uses yet (a newly installed card shows up
   here), with driver, MAC, link state and which networks use it.
+* **Receive buffers.** Lignite sets the receive ring of its network ports to
+  4096 packets where the card allows it (a systemd `.link` drop-in for boot,
+  and `ethtool` during activation, which restarts a port once for a second or
+  two). Card defaults of a few hundred overflow when a burst arrives while
+  the processor is in a deep idle state, which shows as `rx_missed_errors`
+  in `ip -s link`.
 * **System → Power** restarts or powers off the router.
+* **Overview → System** shows the load averages of the last 1, 5 and 15
+  minutes against the number of processor cores, and memory and swap in use.
 
 ## Update
 
@@ -241,6 +251,23 @@ release's SHA-256, run on this machine and report the expected version, and
 accept the router's current configuration. The daemon also looks for a newer
 release once a day and the console shows a marker when there is one; nothing
 is installed automatically.
+
+Every step is timed. The console shows the step in progress and how long it
+has been on it, then how long the management service was away; `lignite
+update` prints each step with its duration; and the daemon writes the same to
+its log, along with how long re-activating the configuration took at start-up
+and any activation step that took three seconds or more:
+
+```bash
+journalctl -u lignite -o short-precise | grep -E "update:|re-activated|took"
+```
+
+Downloads do not sit on a bad connection. A connection can crawl for its whole
+life while the next one to the same server is fine, so the first three tries
+give up on a transfer that stays under 100 kB/s for 6 seconds and start again
+on a new connection; only the fourth and last is patient, for lines that really
+are that slow. The installer and the blocklist downloads follow the same rule,
+and an update that needed more than one connection says so in its steps.
 
 The replaced binary is kept as `/usr/local/bin/lignite.previous`:
 
@@ -381,6 +408,8 @@ adjust details on first boot. Known gaps:
 * **S3 shares and discovery** have not run on a router. The mount is tested
   with real `rclone` against a stand-in, not against AWS and not through
   Samba; the discovery daemons' configuration is untested.
+* **Receive buffer sizing** is tested for what it generates and decides, not
+  on a card: no machine here has a port whose ring can be changed.
 * **Devices and Wake-on-LAN** are tested on a virtual network, not yet on a
   router with real machines. Machines are found by IPv4 only; a scan is
   limited to networks of 254 addresses or fewer.

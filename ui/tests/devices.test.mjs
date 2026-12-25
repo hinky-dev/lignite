@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addressFrom, ago, deviceStatus, normaliseMac } from '../src/devices.ts';
+import { addressFrom, ago, deviceStatus, nextSort, sortDevices } from '../src/devices.ts';
 
 const device = (over = {}) => ({ online: false, lastSeen: null, addressing: 'static', leaseExpires: null, ...over });
 
@@ -31,9 +31,35 @@ test('where an address comes from', () => {
   assert.equal(addressFrom(device()), 'Set on the device');
 });
 
-test('hardware addresses as people paste them', () => {
-  assert.equal(normaliseMac(' AA-BB-CC-DD-EE-0F '), 'aa:bb:cc:dd:ee:0f');
-  assert.equal(normaliseMac('aabbccddee0f'), 'aa:bb:cc:dd:ee:0f');
-  assert.equal(normaliseMac('aa:bb:cc:dd:ee:0f'), 'aa:bb:cc:dd:ee:0f');
-  for (const bad of ['ff:ff:ff:ff:ff:ff', '01:00:5e:00:00:01', '00:00:00:00:00:00', 'aa:bb:cc:dd:ee', 'aa:bb:cc:dd:ee:0g', '']) assert.equal(normaliseMac(bad), null, bad);
+const list = [
+  { mac: 'aa:00:00:00:00:01', name: 'nas', address: '192.168.11.10', zone: 'LAN', online: true, lastSeen: 900 },
+  { mac: 'aa:00:00:00:00:02', name: null, address: '192.168.20.5', zone: 'Guest', online: false, lastSeen: 500 },
+  { mac: 'aa:00:00:00:00:03', name: 'Build-2', address: '192.168.11.9', zone: 'LAN', online: false, lastSeen: 800 },
+  { mac: 'aa:00:00:00:00:04', name: 'printer', address: null, zone: null, online: false, lastSeen: null },
+  { mac: 'aa:00:00:00:00:05', name: 'build-10', address: '192.168.11.100', zone: 'LAN', online: true, lastSeen: 950 },
+].map(d => device(d));
+const order = (sort) => sortDevices(list, sort).map(d => d.mac.slice(-1)).join('');
+
+test('sorting by network groups each network, in address order', () => {
+  assert.equal(order({ key: 'network', descending: false }), '23154');
+  assert.equal(order({ key: 'network', descending: true }), '31524');
+});
+
+test('sorting by the other columns', () => {
+  assert.equal(order(null), '12345', 'no sort keeps the order the router gave');
+  assert.equal(order({ key: 'name', descending: false }), '35142', 'Build-2 before build-10; the unnamed one last');
+  assert.equal(order({ key: 'name', descending: true }), '41532');
+  assert.equal(order({ key: 'address', descending: false }), '31524');
+  assert.equal(order({ key: 'address', descending: true }), '25134', 'no address stays last');
+  assert.equal(order({ key: 'status', descending: false }), '51324', 'online first, then most recently seen');
+  assert.deepEqual(sortDevices(list, { key: 'name', descending: false }).length, list.length);
+  assert.equal(order(null), '12345', 'the list itself is not reordered');
+});
+
+test('a column header cycles ascending, descending, off', () => {
+  const up = nextSort(null, 'network');
+  assert.deepEqual(up, { key: 'network', descending: false });
+  assert.deepEqual(nextSort(up, 'network'), { key: 'network', descending: true });
+  assert.equal(nextSort(nextSort(up, 'network'), 'network'), null);
+  assert.deepEqual(nextSort(up, 'name'), { key: 'name', descending: false });
 });

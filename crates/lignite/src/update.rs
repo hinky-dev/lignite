@@ -19,6 +19,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub const DEFAULT_REPO: &str = "hinky-dev/lignite";
 pub const BIN_PATH: &str = "/usr/local/bin/lignite";
@@ -118,20 +119,26 @@ impl Source {
         })
     }
 
-    fn fetch(&self, sys: &Sys, version: Option<Version>, file: &str, dest: &Path, max_secs: u32) -> Result<()> {
+    /// Downloads one release file. Returns how many connections it took: a
+    /// connection that is too slow is dropped for a new one (see `fetch`).
+    fn fetch(&self, sys: &Sys, version: Option<Version>, file: &str, dest: &Path, max_secs: u32, retrying: &mut dyn FnMut(u32, &str)) -> Result<u32> {
         if let Source::Dir(dir) = self {
             fs::copy(dir.join(file), dest).with_context(|| format!("reading {} from {}", file, dir.display()))?;
-            return Ok(());
+            return Ok(1);
         }
         let url = self.url(version, file)?;
-        let out = sys.run("curl", &["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "10", "--max-time", &max_secs.to_string(), "--speed-limit", "1024", "--speed-time", "30", "--retry", "2", "--max-filesize", MAX_DOWNLOAD, "-o", &dest.to_string_lossy(), "--", &url]);
-        if out.skipped {
+        let max = max_secs.to_string();
+        let dest = dest.to_string_lossy();
+        let args = ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "10", "--max-time", &max, "--max-filesize", MAX_DOWNLOAD, "-o", &dest];
+        let fetched = crate::fetch::download(sys, &args, &url, retrying);
+        if fetched.output.skipped {
             bail!("updates need the real system; this is a dry run");
         }
-        if !out.ok {
-            bail!("could not download {url}: {}", out.reason());
+        if !fetched.output.ok {
+            let tries = if fetched.attempts > 1 { format!(" after {} attempts", fetched.attempts) } else { String::new() };
+            bail!("could not download {url}{tries}: {}", fetched.output.reason());
         }
-        Ok(())
+        Ok(fetched.attempts)
     }
 }
 
@@ -162,7 +169,7 @@ pub fn latest(sys: &Sys, source: &Source) -> Result<Version> {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     let file = dir.join(VERSION_FILE);
-    let result = source.fetch(sys, None, VERSION_FILE, &file, 20).and_then(|()| {
+    let result = source.fetch(sys, None, VERSION_FILE, &file, 20, &mut |_, _| {}).and_then(|_| {
         let text = fs::read_to_string(&file)?;
         Version::parse(&text).ok_or_else(|| anyhow!("the release's VERSION file is not a version number"))
     });
@@ -213,18 +220,64 @@ pub struct Installed {
     pub log: Vec<String>,
 }
 
+/// What an update is doing, for whoever is watching it.
+pub enum Progress<'a> {
+    /// A step has begun.
+    Started(&'a str),
+    /// A step is done; the text says what was achieved and how long it took.
+    Finished(&'a str),
+}
+
+/// Collects the finished steps of an update, each with the time it took, and
+/// tells the watcher as they start and finish.
+struct Steps<'a> {
+    log: Vec<String>,
+    began: Instant,
+    report: &'a mut dyn FnMut(Progress),
+}
+
+impl Steps<'_> {
+    fn start(&mut self, what: &str) {
+        self.began = Instant::now();
+        (self.report)(Progress::Started(what));
+    }
+
+    /// Says more about the step in progress without restarting its clock.
+    fn note(&mut self, what: &str) {
+        (self.report)(Progress::Started(what));
+    }
+
+    fn done(&mut self, achieved: impl Into<String>) {
+        let line = format!("{} ({})", achieved.into(), seconds(self.began.elapsed()));
+        (self.report)(Progress::Finished(&line));
+        self.log.push(line);
+        self.began = Instant::now();
+    }
+}
+
+/// `0.4 s`, `12.0 s`, `75 s`.
+pub fn seconds(d: std::time::Duration) -> String {
+    if d.as_secs() >= 60 { format!("{} s", d.as_secs()) } else { format!("{:.1} s", d.as_secs_f64()) }
+}
+
 /// Downloads, verifies and installs a release. `target` of `None` means the
 /// newest one. Going to an older version needs `allow_downgrade`.
 /// The caller restarts the daemon afterwards.
-pub fn install(sys: &Sys, source: &Source, target: Option<Version>, allow_downgrade: bool) -> Result<Installed> {
+pub fn install(sys: &Sys, source: &Source, target: Option<Version>, allow_downgrade: bool, report: &mut dyn FnMut(Progress)) -> Result<Installed> {
     let _guard = lock(sys)?;
     if apply::load_state(sys).pending.is_some() {
         bail!("a configuration change is waiting for confirmation; confirm or roll it back before updating");
     }
     let current = Version::current();
+    let mut steps = Steps { log: vec![], began: Instant::now(), report };
     let to = match target {
         Some(v) => v,
-        None => latest(sys, source)?,
+        None => {
+            steps.start("looking up the newest release");
+            let v = latest(sys, source)?;
+            steps.done(format!("the newest release is {v}"));
+            v
+        }
     };
     if to == current {
         bail!("version {current} is already installed");
@@ -232,42 +285,52 @@ pub fn install(sys: &Sys, source: &Source, target: Option<Version>, allow_downgr
     if to < current && !allow_downgrade {
         bail!("the release on offer ({to}) is older than the installed version ({current})");
     }
-    let mut log = vec![];
     let dir = work_dir(sys)?;
-    let result = stage(sys, source, to, &dir, &mut log).and_then(|new| {
+    let result = stage(sys, source, to, &dir, &mut steps).and_then(|new| {
+        steps.start("installing");
         let bin = sys.path(BIN_PATH);
         if bin.exists() {
             place(&bin, &sys.path(PREVIOUS_PATH))?;
-            log.push(format!("kept version {current} as {PREVIOUS_PATH}"));
+            steps.done(format!("kept version {current} as {PREVIOUS_PATH}"));
         }
         if let Some(parent) = bin.parent() {
             fs::create_dir_all(parent)?;
         }
         place(&new, &bin)?;
-        log.push(format!("installed version {to} as {BIN_PATH}"));
+        steps.done(format!("installed version {to} as {BIN_PATH}"));
         Ok(())
     });
     let _ = fs::remove_dir_all(&dir);
     result?;
-    Ok(Installed { from: current.to_string(), to: to.to_string(), log })
+    Ok(Installed { from: current.to_string(), to: to.to_string(), log: steps.log })
 }
 
 /// Everything up to, but not including, touching the installed binary.
 /// Returns the path of the verified new binary.
-fn stage(sys: &Sys, source: &Source, to: Version, dir: &Path, log: &mut Vec<String>) -> Result<PathBuf> {
+fn stage(sys: &Sys, source: &Source, to: Version, dir: &Path, steps: &mut Steps) -> Result<PathBuf> {
     let archive = dir.join(ARTIFACT);
     let sums = dir.join(SUMS);
-    source.fetch(sys, Some(to), ARTIFACT, &archive, 300)?;
-    source.fetch(sys, Some(to), SUMS, &sums, 60)?;
-    log.push(format!("downloaded version {to} from {}", source.describe()));
+    steps.start(&format!("downloading version {to}"));
+    let mut attempts = 0;
+    for (file, dest, max_secs) in [(ARTIFACT, &archive, 300), (SUMS, &sums, 60)] {
+        attempts += source.fetch(sys, Some(to), file, dest, max_secs, &mut |n, _| steps.note(&format!("downloading version {to}: attempt {n}, on a new connection, because the last one was too slow or broke off")))? - 1;
+    }
+    let retried = match attempts {
+        0 => String::new(),
+        1 => ", after 1 connection that was too slow or broke off".into(),
+        n => format!(", after {n} connections that were too slow or broke off"),
+    };
+    steps.done(format!("downloaded version {to} from {}{retried}", source.describe()));
 
+    steps.start("verifying the checksum");
     let expected = listed_checksum(&fs::read_to_string(&sums)?, ARTIFACT).ok_or_else(|| anyhow!("the release's {SUMS} does not list {ARTIFACT}"))?;
     let actual = sha256_hex(&fs::read(&archive)?);
     if actual != expected {
         bail!("checksum mismatch for {ARTIFACT}: nothing was installed");
     }
-    log.push("checksum verified".into());
+    steps.done("checksum verified");
 
+    steps.start("trying the new version");
     let unpacked = dir.join("unpacked");
     fs::create_dir_all(&unpacked)?;
     let out = sys.run("tar", &["-xzf", &archive.to_string_lossy(), "-C", &unpacked.to_string_lossy(), "--no-same-owner", "--no-same-permissions", "lignite"]);
@@ -282,14 +345,15 @@ fn stage(sys: &Sys, source: &Source, to: Version, dir: &Path, log: &mut Vec<Stri
     if reported != to {
         bail!("the downloaded binary is version {reported}, not {to}: nothing was installed");
     }
-    log.push(format!("new binary runs and reports version {reported}"));
+    steps.done(format!("new binary runs and reports version {reported}"));
 
     if sys.exists(apply::CONFIG_PATH) {
+        steps.start("checking it against this router's configuration");
         let out = sys.run(&new.to_string_lossy(), &["--root", &sys.root.to_string_lossy(), "check"]);
         if !out.ok {
             bail!("version {to} does not accept this router's configuration ({}): nothing was installed", out.reason());
         }
-        log.push("new version accepts the current configuration".into());
+        steps.done("new version accepts the current configuration");
     }
     Ok(new)
 }

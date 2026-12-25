@@ -64,8 +64,10 @@ the API at all proves the change did not lock them out.
 
 ```ts
 type Status = {
-  system: {hostname: string; version: string; uptimeSecs: number; load1: number;
-           memTotalKb: number; memAvailableKb: number; cpuCount: number};
+  system: {hostname: string; version: string; uptimeSecs: number;
+           load1: number; load5: number; load15: number; cpuCount: number;
+           memTotalKb: number; memAvailableKb: number;
+           swapTotalKb: number; swapFreeKb: number};
   interfaces: Array<{zone: string; kind: 'wan'|'lan'|'vpn'; ifname: string;
            present: boolean; up: boolean; speedMbps: number|null; mac: string|null;
            addresses: string[]; rxBytes: number; txBytes: number;
@@ -119,7 +121,7 @@ that is switched off stays listed.
 |---|---|---|---|
 | GET | `/api/devices` | | `{devices: Device[], settled}` |
 | POST | `/api/devices/wake` | `{mac, network?}` | `{ok, mac, networks, sent}` — broadcasts a Wake-on-LAN magic packet |
-| POST | `/api/devices/scan` | `{network}` | `{ok, network, asked, online}` — asks every address of a network of up to 254; `429` within 10 s of the last scan |
+| POST | `/api/devices/scan` | `{network?}` | `{ok, networks, skipped, asked, online}` — asks every address of one network, or of every local network of up to 254 addresses (`skipped` names the larger ones); `429` within 10 s of the last scan |
 | POST | `/api/devices/forget` | `{mac}` | `{ok, forgotten}` — a machine still on the network comes back when next seen |
 
 ```ts
@@ -176,6 +178,7 @@ console should poll `/api/session` until it has failed and then succeeded.
 | GET | `/api/update` | | `UpdateInfo`; add `?refresh=1` to ask the release location again now |
 | POST | `/api/update` | `{version?}` | `{ok, from, to, log, restarting}`; `409 {error}` when nothing was installed |
 | POST | `/api/update/rollback` | | same shape; swaps back to the version kept from before the last update |
+| GET | `/api/update/progress` | | `{step, seconds}` — the step a running update is on and how long it has been on it; `step` is null when none is running |
 
 ```ts
 type UpdateInfo = {
@@ -196,6 +199,12 @@ binary must run and report the expected version, and it must accept the
 current configuration. When `restarting` is true the daemon restarts about a
 second after responding: sessions end, so the console should poll
 `/api/session` until `version` equals `to`, then reload.
+
+Each entry of `log` is a finished step followed by the time it took, such as
+`downloaded version 0.1.8 from github.com/hinky-dev/lignite (0.9 s)`. The same
+lines go to the daemon's log, prefixed `lignite: update:`. `load1`, `load5` and
+`load15` in `Status.system` are the load averages; compare them with
+`cpuCount`.
 
 ## Config
 

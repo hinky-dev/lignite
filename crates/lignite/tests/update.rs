@@ -144,3 +144,76 @@ fn older_releases_need_an_explicit_version() {
     let out = s.lignite(&["update", "--yes", "--version", "newest", "--from", arg(&old)]);
     assert!(!out.status.success() && text(&out).contains("not a version"), "{}", text(&out));
 }
+
+/// A stand-in for curl, put first on the PATH: it serves the files of a
+/// release directory, but fails the first `slow` requests for the archive the
+/// way curl does when a transfer is under the speed floor (exit 28), or with
+/// `code` every time. Each request is written to `calls` as "file floor".
+fn fake_curl(s: &Scratch, release: &Path, slow: u32, code: Option<i32>) -> (PathBuf, PathBuf) {
+    let dir = s.0.join("fakebin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let calls = s.0.join("calls");
+    let _ = std::fs::remove_file(&calls);
+    let fail = code.map(|c| format!("[ \"$file\" = lignite-x86_64-linux.tar.gz ] && exit {c}\n")).unwrap_or_default();
+    let script = format!(
+        "#!/bin/sh\ndest=''; url=''; floor=''\nwhile [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift ;; --speed-limit) floor=\"$2\"; shift ;; --) url=\"$2\"; shift ;; esac; shift; done\n\
+         file=$(basename \"$url\")\necho \"$file $floor\" >> {calls}\nn=$(grep -c \"^$file \" {calls})\n\
+         if [ \"$file\" = lignite-x86_64-linux.tar.gz ] && [ \"$n\" -le {slow} ]; then echo \"curl: (28) Operation too slow. Less than $floor bytes/sec transferred the last 6 seconds\" >&2; exit 28; fi\n\
+         {fail}cp {release}/\"$file\" \"$dest\"\n",
+        calls = calls.display(),
+        release = release.display()
+    );
+    std::fs::write(dir.join("curl"), script).unwrap();
+    assert!(Command::new("chmod").args(["755", arg(&dir.join("curl"))]).status().unwrap().success());
+    (dir, calls)
+}
+
+fn update_with(s: &Scratch, bin_dir: &Path) -> Output {
+    let path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    Command::new(env!("CARGO_BIN_EXE_lignite")).arg("--root").arg(s.root()).args(["update", "--yes", "--no-restart"]).env("PATH", path).stdin(std::process::Stdio::null()).output().unwrap()
+}
+
+fn archive_floors(calls: &Path) -> Vec<String> {
+    std::fs::read_to_string(calls).unwrap_or_default().lines().filter_map(|l| l.strip_prefix("lignite-x86_64-linux.tar.gz ").map(str::to_string)).collect()
+}
+
+#[test]
+fn a_slow_connection_is_dropped_for_a_new_one() {
+    let s = Scratch::new("slow");
+    assert!(s.lignite(&["--dry-run", "init", "--wan", "eth0", "--lan", "eth1"]).status.success());
+    install_fake_current(&s);
+    let release = s.release("net", "9.9.9", "9.9.9", true);
+    std::fs::create_dir_all(s.root().join("etc/lignite")).unwrap();
+    std::fs::write(s.root().join("etc/lignite/update.json"), r#"{"baseUrl":"https://releases.example.invalid/lignite"}"#).unwrap();
+
+    // Two connections crawl; the third is fine. Every try used the quick rule.
+    let (bin, calls) = fake_curl(&s, &release, 2, None);
+    let out = update_with(&s, &bin);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("after 2 connections that were too slow or broke off"), "{}", text(&out));
+    assert_eq!(archive_floors(&calls), ["100000", "100000", "100000"]);
+    assert_eq!(s.installed_version(), "lignite 9.9.9");
+
+    // Three crawl: the fourth and last try is the patient one, for lines that really are slow.
+    install_fake_current(&s);
+    let (bin, calls) = fake_curl(&s, &release, 3, None);
+    let out = update_with(&s, &bin);
+    assert!(out.status.success() && text(&out).contains("after 3 connections"), "{}", text(&out));
+    assert_eq!(archive_floors(&calls), ["100000", "100000", "100000", "1024"]);
+    assert_eq!(s.installed_version(), "lignite 9.9.9");
+
+    // Every connection fails: it gives up after four, says so, and installs nothing.
+    install_fake_current(&s);
+    let (bin, calls) = fake_curl(&s, &release, 99, None);
+    let out = update_with(&s, &bin);
+    assert!(!out.status.success() && text(&out).contains("after 4 attempts") && text(&out).contains("too slow"), "{}", text(&out));
+    assert_eq!(archive_floors(&calls).len(), 4);
+    assert_eq!(s.installed_version(), "lignite 0.0.1");
+
+    // The server saying no (curl's exit 22, e.g. a 404) is final: no second try.
+    let (bin, calls) = fake_curl(&s, &release, 0, Some(22));
+    let out = update_with(&s, &bin);
+    assert!(!out.status.success() && !text(&out).contains("attempts"), "{}", text(&out));
+    assert_eq!(archive_floors(&calls).len(), 1);
+    assert_eq!(s.installed_version(), "lignite 0.0.1");
+}

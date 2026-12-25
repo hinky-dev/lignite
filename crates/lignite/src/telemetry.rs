@@ -92,9 +92,16 @@ pub struct SystemInfo {
     pub hostname: String,
     pub version: &'static str,
     pub uptime_secs: u64,
+    /// Load averages over the last 1, 5 and 15 minutes: the number of tasks
+    /// running or waiting to run. Compare with `cpu_count`.
     pub load1: f64,
+    pub load5: f64,
+    pub load15: f64,
     pub mem_total_kb: u64,
+    /// What programs could still get without swapping (the kernel's estimate).
     pub mem_available_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
     pub cpu_count: usize,
 }
 
@@ -165,6 +172,12 @@ pub struct Status {
     pub apply: ApplyStatus,
 }
 
+/// The three load averages at the start of `/proc/loadavg`.
+fn load_averages(text: &str) -> [f64; 3] {
+    let mut fields = text.split_whitespace().map(|f| f.parse().unwrap_or(0.0));
+    [fields.next().unwrap_or(0.0), fields.next().unwrap_or(0.0), fields.next().unwrap_or(0.0)]
+}
+
 fn proc_value(text: &str, key: &str) -> u64 {
     text.lines().find_map(|l| l.strip_prefix(key)).and_then(|rest| rest.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
@@ -194,13 +207,18 @@ pub fn status(sys: &Sys, cfg: &Config, telemetry: &Telemetry) -> Status {
     let demo = telemetry.demo;
     let zones = cfg.zones();
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let load = load_averages(&std::fs::read_to_string("/proc/loadavg").unwrap_or_default());
     let system = SystemInfo {
         hostname: cfg.system.hostname.clone(),
         version: env!("CARGO_PKG_VERSION"),
         uptime_secs: std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split('.').next()?.parse().ok()).unwrap_or(0),
-        load1: std::fs::read_to_string("/proc/loadavg").ok().and_then(|t| t.split_whitespace().next()?.parse().ok()).unwrap_or(0.0),
+        load1: load[0],
+        load5: load[1],
+        load15: load[2],
         mem_total_kb: proc_value(&meminfo, "MemTotal:"),
         mem_available_kb: proc_value(&meminfo, "MemAvailable:"),
+        swap_total_kb: proc_value(&meminfo, "SwapTotal:"),
+        swap_free_kb: proc_value(&meminfo, "SwapFree:"),
         cpu_count: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
     };
 
@@ -403,6 +421,13 @@ pub fn alerts(sys: &Sys, limit: usize) -> Vec<Alert> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_all_three_load_averages() {
+        assert_eq!(load_averages("0.52 1.25 2.00 3/811 40212\n"), [0.52, 1.25, 2.0]);
+        assert_eq!(load_averages(""), [0.0, 0.0, 0.0]);
+        assert_eq!(load_averages("0.4 nonsense"), [0.4, 0.0, 0.0]);
+    }
 
     #[test]
     fn lists_every_physical_port_including_unused_ones() {

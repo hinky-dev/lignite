@@ -6,7 +6,7 @@
 //! A change that cuts off the administrator therefore heals itself.
 
 use crate::sys::{now, Sys};
-use crate::{s3, vpn};
+use crate::{nic, s3, vpn};
 use anyhow::{anyhow, bail, Context, Result};
 use lignite_core::config::Config;
 use lignite_core::render::{self, Runtime, Subsystem};
@@ -23,6 +23,8 @@ pub const PORTAL_SESSIONS_PATH: &str = "/var/lib/lignite/portal-sessions.json";
 const LOCK_PATH: &str = "/run/lignite/apply.lock";
 const CHECK_DIR: &str = "/run/lignite/check";
 const KEEP_GENERATIONS: usize = 30;
+/// Steps of an activation that take at least this long are reported.
+const SLOW_STEP: std::time::Duration = std::time::Duration::from_secs(3);
 pub const DEFAULT_CONFIRM_SECS: u64 = 90;
 /// Pseudo-generation: the network setup Lignite found on first activation.
 pub const PRE_LIGNITE: u64 = 0;
@@ -334,7 +336,13 @@ impl Run<'_> {
     }
 
     fn step(&mut self, what: &str, program: &str, args: &[&str]) -> bool {
+        let began = std::time::Instant::now();
         let out = self.sys.run(program, args);
+        // A step that keeps everyone waiting says so, so a slow apply or a
+        // slow start can be traced to its cause.
+        if began.elapsed() >= SLOW_STEP {
+            self.note(format!("{what} took {} s", began.elapsed().as_secs()));
+        }
         if !out.ok {
             self.ok = false;
             self.note(format!("{what} failed: {}", out.reason()));
@@ -483,6 +491,14 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
         run.note("network configuration reloaded");
     }
     wait_for_interfaces(sys, cfg);
+    // The link drop-in sets the ports' receive rings from the next boot on;
+    // this makes it true now. A port that is already large enough is left
+    // alone, so it only ever restarts a port once.
+    for port in nic::ports(cfg) {
+        if let Some(done) = nic::ensure_rx_ring(sys, &port) {
+            run.note(done);
+        }
+    }
 
     // 4. The full ruleset, now that devices exist.
     load_live_ruleset(sys, cfg, run.log);
@@ -589,6 +605,11 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
             }
             let _ = sys.remove(&format!("{}/{name}", render::NETWORKD_DIR));
         }
+    }
+    let _ = sys.remove(render::LINK_DROPIN);
+    if let Some(dir) = sys.path(render::LINK_DROPIN).parent() {
+        // Only goes if nothing else was put there.
+        let _ = std::fs::remove_dir(dir);
     }
     let restored = restore_backup(sys, INTERFACES);
     restore_backup(sys, render::RESOLV_CONF);

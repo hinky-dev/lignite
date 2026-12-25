@@ -471,15 +471,48 @@ fn nudge(sys: &Sys, targets: &[(String, Ipv4Addr)]) {
     }
 }
 
+/// Which networks a scan covers.
+#[derive(Debug)]
+pub struct ScanPlan {
+    pub zones: Vec<Zone>,
+    /// Local networks left out because they are too large to scan.
+    pub skipped: Vec<String>,
+}
+
+fn scannable(zone: &Zone) -> bool {
+    zone.kind == ZoneKind::Lan && zone.cidr.is_some_and(|c| c.prefix >= SCAN_MIN_PREFIX)
+}
+
+/// The network asked for, or every local network small enough to scan.
+pub fn scan_plan(cfg: &Config, network: Option<&str>) -> Result<ScanPlan> {
+    let too_large = |name: &str| anyhow!("{name} has more than 254 addresses; scanning is limited to networks of /{SCAN_MIN_PREFIX} or smaller");
+    let local = local_zones(cfg);
+    match network {
+        Some(name) => {
+            let zone = local.into_iter().find(|z| z.name == name).ok_or_else(|| anyhow!("{name} is not a local network"))?;
+            if !scannable(&zone) {
+                return Err(too_large(name));
+            }
+            Ok(ScanPlan { zones: vec![zone], skipped: vec![] })
+        }
+        None => {
+            let (zones, rest): (Vec<Zone>, Vec<Zone>) = local.into_iter().partition(scannable);
+            let skipped: Vec<String> = rest.into_iter().map(|z| z.name).collect();
+            match (zones.is_empty(), skipped.first()) {
+                (false, _) => Ok(ScanPlan { zones, skipped }),
+                (true, Some(name)) => Err(too_large(name)),
+                (true, None) => Err(anyhow!("there is no local network to scan")),
+            }
+        }
+    }
+}
+
 /// Asks every address of a small network whether a machine is there. The
 /// answers arrive in the neighbour table over the next second or two.
 pub fn scan(sys: &Sys, zone: &Zone) -> Result<u32> {
     let cidr = zone.cidr.ok_or_else(|| anyhow!("{} has no address range to scan", zone.name))?;
-    if zone.kind != ZoneKind::Lan {
-        bail!("{} is not a local network", zone.name);
-    }
-    if cidr.prefix < SCAN_MIN_PREFIX {
-        bail!("{} has more than 254 addresses; scanning is limited to networks of /{SCAN_MIN_PREFIX} or smaller", zone.name);
+    if !scannable(zone) {
+        bail!("{} cannot be scanned: it is not a local network of 254 addresses or fewer", zone.name);
     }
     let (first, last) = (u32::from(cidr.network()) + 1, u32::from(cidr.broadcast()));
     if !sys.exec {
@@ -742,6 +775,15 @@ mod tests {
         assert_eq!(names(wake_zones(&cfg, &t, "aa:bb:cc:00:00:20", Some("Lab"))), Ok(vec!["Lab".to_string()]));
         assert_eq!(names(wake_zones(&cfg, &t, "aa:bb:cc:00:00:77", None)), Ok(vec!["LAN".to_string(), "Lab".to_string()]), "unknown machine: every local network");
         assert!(names(wake_zones(&cfg, &t, "aa:bb:cc:00:00:20", Some("WAN"))).is_err(), "never on the upstream side");
+        // A scan covers the network asked for, or every local network small enough.
+        cfg.networks[2].address = Some("10.20.0.1/16".into());
+        let plan = scan_plan(&cfg, None).unwrap();
+        assert_eq!((plan.zones.iter().map(|z| z.name.as_str()).collect::<Vec<_>>(), plan.skipped), (vec!["LAN"], vec!["Lab".to_string()]));
+        assert_eq!(scan_plan(&cfg, Some("LAN")).unwrap().zones.len(), 1);
+        assert!(scan_plan(&cfg, Some("Lab")).unwrap_err().to_string().contains("more than 254"));
+        assert!(scan_plan(&cfg, Some("WAN")).unwrap_err().to_string().contains("not a local network"));
+        cfg.networks[1].address = Some("10.30.0.1/16".into());
+        assert!(scan_plan(&cfg, None).is_err(), "nothing small enough to scan");
         // Dry runs send nothing and say so.
         let dry = wake(&Sys::new(None, false), "AA-BB-CC-00-00-20", &local_zones(&cfg)).unwrap();
         assert_eq!((dry.mac.as_str(), dry.sent, dry.networks.len()), ("aa:bb:cc:00:00:20", false, 2));

@@ -83,7 +83,8 @@ pub fn refresh(sys: &Sys, cfg: &Config) -> Meta {
     let mut statuses = vec![];
     let mut bodies: Vec<String> = vec![];
     for list in cfg.dns.blocking.lists.iter().filter(|l| l.enabled) {
-        let out = sys.run("curl", &["-fsSL", "--proto", "=https,http", "--proto-redir", "=https", "--max-time", "120", "--max-filesize", MAX_LIST_BYTES, "--", &list.url]);
+        // A list on a connection that crawls is fetched again on a new one.
+        let out = crate::fetch::download(sys, &["-fsSL", "--proto", "=https,http", "--proto-redir", "=https", "--connect-timeout", "15", "--max-time", "120", "--max-filesize", MAX_LIST_BYTES], &list.url, &mut |_, _| {}).output;
         let mut status = ListStatus { url: list.url.clone(), ..ListStatus::default() };
         if out.skipped {
             status.error = Some("not fetched in dry-run mode".into());

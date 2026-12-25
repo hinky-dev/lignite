@@ -28,10 +28,39 @@ export function addressFrom(device: DeviceLike): string {
   return 'Set on the device';
 }
 
-/** `aa:bb:cc:dd:ee:ff` from the forms people paste; null for what is not one machine's hardware address. Mirrors the router. */
-export function normaliseMac(input: string): string | null {
-  let s = input.trim().toLowerCase().replace(/-/g, ':');
-  if (/^[0-9a-f]{12}$/.test(s)) s = s.match(/../g)!.join(':');
-  if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(s) || s === '00:00:00:00:00:00') return null;
-  return parseInt(s.slice(0, 2), 16) & 1 ? null : s;
+export type SortKey = 'name' | 'address' | 'network' | 'status';
+export type Sort = { key: SortKey; descending: boolean } | null;
+type Sortable = DeviceLike & { mac: string; name: string | null; address: string | null; zone: string | null };
+
+const addressNumber = (address: string | null) => {
+  const parts = (address || '').split('.').map(Number);
+  return parts.length === 4 && parts.every(n => Number.isInteger(n) && n >= 0 && n <= 255) ? parts.reduce((sum, n) => sum * 256 + n, 0) : Number.MAX_SAFE_INTEGER;
+};
+const text = (a: string | null, b: string | null) => (a === null || b === null ? 0 : a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }));
+
+/**
+ * The list in the order a column header asks for; `null` keeps the router's
+ * own order. Machines without a value for the column (no name, no network)
+ * stay at the end either way, and ties fall back to address, so a sort by
+ * network lists each network's machines in address order.
+ */
+export function sortDevices<T extends Sortable>(devices: T[], sort: Sort): T[] {
+  if (!sort) return devices;
+  const flip = sort.descending ? -1 : 1;
+  const missingLast = (a: unknown, b: unknown) => Number(a === null) - Number(b === null);
+  const byAddress = (a: T, b: T) => addressNumber(a.address) - addressNumber(b.address) || a.mac.localeCompare(b.mac);
+  const compare: Record<SortKey, (a: T, b: T) => number> = {
+    name: (a, b) => missingLast(a.name, b.name) || flip * text(a.name, b.name),
+    address: (a, b) => missingLast(a.address, b.address) || flip * byAddress(a, b),
+    network: (a, b) => missingLast(a.zone, b.zone) || flip * text(a.zone, b.zone),
+    // Online first, then most recently seen.
+    status: (a, b) => flip * (Number(b.online) - Number(a.online) || (b.lastSeen ?? 0) - (a.lastSeen ?? 0)),
+  };
+  return [...devices].sort((a, b) => compare[sort.key](a, b) || byAddress(a, b));
+}
+
+/** What clicking a column header does: ascending, then descending, then back to the router's order. */
+export function nextSort(current: Sort, key: SortKey): Sort {
+  if (current?.key !== key) return { key, descending: false };
+  return current.descending ? null : { key, descending: true };
 }

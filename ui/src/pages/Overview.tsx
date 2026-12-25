@@ -1,5 +1,5 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
-import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, Ban, Globe, Network, RotateCcw, Shield, X } from 'lucide-solid';
+import { Activity, AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight, Ban, Globe, Network, RotateCcw, Shield, X } from 'lucide-solid';
 import NetworkScene from '../NetworkScene';
 import { api } from '../api';
 import { shadowed } from '../policy';
@@ -7,6 +7,7 @@ import { cfg, meta, pending, selectedZone, setPage, setSelectedZone, status, sta
 import { setSimOpen, simResult } from '../Simulator';
 import { clock, duration, rate, rateText, speed } from '../format';
 import { usePoll } from '../ui';
+import { loadMeter, memoryMeter, swapMeter, type Meter } from '../system';
 
 export default function Overview() {
   const [reset, setReset] = createSignal(0);
@@ -37,6 +38,15 @@ export default function Overview() {
     for (const q of (dns.data()?.recent || []).filter(q => q.blocked)) out.push({ key: `d${q.time}${q.domain}${q.client}`, kind: 'block', title: q.domain, detail: `DNS query from ${q.client} blocked`, time: q.time, order: q.time });
     return out.sort((a, b) => b.order - a.order).slice(0, 6);
   });
+  // One named reading against its limit: name, bar, figure. The bar's colour
+  // follows the level, and a level worth remarking on is also said in words.
+  const meterRow = (name: string, m: Meter) => (
+    <div class="meter-row" title={`${name}: ${m.figure}${m.note ? ` · ${m.note}` : ''}`}>
+      <span class="meter-name">{name}</span>
+      <div class={`meter-track ${m.level}`} role="meter" aria-label={name} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(m.fraction * 100)} aria-valuetext={m.figure}><div class="meter-fill" style={{ width: `${Math.max(m.fraction > 0 ? 1.5 : 0, m.fraction * 100)}%` }} /></div>
+      <span class="meter-figure">{m.figure}<Show when={m.note}><small class={`meter-note ${m.level}`}><AlertTriangle size={10} />{m.note}</small></Show></span>
+    </div>
+  );
   const metric = (title: string, value: string, unit: string, sub: string, icon: any) => (
     <div class="metric"><div class="metric-title">{title}{icon}</div><div class="metric-number">{value}<span>{unit}</span></div><div class="metric-foot">{sub}</div></div>
   );
@@ -51,7 +61,7 @@ export default function Overview() {
       </section>
       <div class="sample-note">
         <Show when={status()} fallback={<><span /> {statusError() || 'Loading live state…'}</>}>
-          <span /> Live from the router · up {duration(status()!.system.uptimeSecs)} · load {status()!.system.load1.toFixed(2)} · {Math.round((1 - status()!.system.memAvailableKb / Math.max(1, status()!.system.memTotalKb)) * 100)}% memory in use
+          <span /> Live from the router · up {duration(status()!.system.uptimeSecs)}
         </Show>
       </div>
       <section class="visual-grid">
@@ -105,6 +115,27 @@ export default function Overview() {
           </For>
           <Show when={!events().length}><div class="empty">{alerts.error() || dns.error() || 'Nothing to report. Intrusion alerts and blocked DNS queries appear here.'}</div></Show>
         </div>
+      </section>
+      <section class="surface system-surface">
+        <div class="section-title"><h2>System</h2><span class="tiny-tag">{status() ? `${status()!.system.cpuCount} ${status()!.system.cpuCount === 1 ? 'CORE' : 'CORES'} · UP ${duration(status()!.system.uptimeSecs).toUpperCase()}` : 'LOAD · MEMORY'}</span></div>
+        <Show when={status()} fallback={<span class="muted-note">{statusError() || 'Loading…'}</span>}>
+          <div class="meter-columns">
+            <div class="meter-list">
+              <h3>Load</h3>
+              {meterRow('Last minute', loadMeter(status()!.system.load1, status()!.system.cpuCount))}
+              {meterRow('Last 5 minutes', loadMeter(status()!.system.load5, status()!.system.cpuCount))}
+              {meterRow('Last 15 minutes', loadMeter(status()!.system.load15, status()!.system.cpuCount))}
+            </div>
+            <div class="meter-list">
+              <h3>Memory</h3>
+              {meterRow('In use', memoryMeter(status()!.system.memTotalKb, status()!.system.memAvailableKb))}
+              <Show when={swapMeter(status()!.system.swapTotalKb, status()!.system.swapFreeKb)} fallback={<p class="meter-aside">No swap space is configured.</p>}>
+                {swap => meterRow('Swap', swap())}
+              </Show>
+            </div>
+          </div>
+        </Show>
+        <p class="section-note">Load is the number of tasks running or waiting to run: at the number of cores every core is busy, and above it work queues up. Memory in use leaves out what the system only holds as cache and can give back at once.</p>
       </section>
       <section class="surface services-surface">
         <div class="section-title"><h2>Services</h2><span class="tiny-tag">SYSTEMD UNITS</span></div>

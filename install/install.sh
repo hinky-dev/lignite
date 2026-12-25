@@ -131,10 +131,23 @@ install_packages() {
   done
 }
 
-# A stalled transfer (under 1 kB/s for 30 s) is abandoned and retried rather
-# than left hanging.
+# A connection can crawl for its whole life while the next one, to the same
+# server, is fine. So the first tries give up on a transfer that stays under
+# 100 kB/s for 6 s and start again on a new connection. The last try is the
+# patient one, for lines that really are that slow: it only abandons a
+# transfer that has all but stopped (under 1 kB/s for 30 s).
 curl_https() {
-  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --retry 3 "$@"
+  local try rc
+  for try in 1 2 3; do
+    rc=0
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --speed-limit 100000 --speed-time 6 "$@" || rc=$?
+    case "$rc" in
+      0) return 0 ;;
+      5|6|7|18|28|35|52|55|56|92) ;;   # lookup, connect or transfer trouble: worth a new connection
+      *) return "$rc" ;;               # the server said no: final
+    esac
+  done
+  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --retry 2 "$@"
 }
 
 # Downloads $1 from a plain HTTPS location: a public GitHub release, or

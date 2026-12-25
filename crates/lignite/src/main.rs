@@ -25,6 +25,8 @@ mod auth;
 mod daemon;
 mod devices;
 mod dnsblock;
+mod fetch;
+mod nic;
 mod portal;
 mod s3;
 mod sys;
@@ -114,8 +116,9 @@ enum Command {
     Interfaces,
     /// List the machines on the local networks: reserved, leased, and seen.
     Devices {
-        /// First ask every address of this network whether a machine is there.
-        #[arg(long, value_name = "NETWORK")]
+        /// First ask every address whether a machine is there: on NETWORK, or
+        /// on every local network when none is named.
+        #[arg(long, value_name = "NETWORK", num_args = 0..=1, default_missing_value = "")]
         scan: Option<String>,
     },
     /// Send a Wake-on-LAN signal to a machine.
@@ -367,9 +370,13 @@ fn run(cli: Cli) -> Result<()> {
             let cfg = apply::load_config(&sys)?;
             let mut tracker = devices::Tracker::load(&sys);
             if let Some(name) = scan {
-                let zone = devices::local_zones(&cfg).into_iter().find(|z| z.name == name).ok_or_else(|| anyhow!("{name} is not a local network"))?;
-                let asked = devices::scan(&sys, &zone)?;
-                err!("Asked {asked} addresses on {name}.");
+                let plan = devices::scan_plan(&cfg, Some(name.as_str()).filter(|n| !n.is_empty()))?;
+                for zone in &plan.zones {
+                    err!("Asked {} addresses on {}.", devices::scan(&sys, zone)?, zone.name);
+                }
+                for name in &plan.skipped {
+                    err!("Skipped {name}: it has more than 254 addresses.");
+                }
                 std::thread::sleep(std::time::Duration::from_millis(1500));
             }
             let leases = telemetry::leases(&sys, &cfg, false);
@@ -486,12 +493,21 @@ fn run(cli: Cli) -> Result<()> {
                 if !confirmed(yes, &format!("Update Lignite from {current} to {target}?"))? {
                     return Ok(());
                 }
-                update::install(&sys, &source, Some(target), version.is_some())?
+                // Each step is printed as it finishes, with the time it took.
+                let mut done = update::install(&sys, &source, Some(target), version.is_some(), &mut |p| {
+                    if let update::Progress::Finished(line) = p {
+                        out!("  {line}");
+                    }
+                })?;
+                done.log.clear();
+                done
             };
             done.log.iter().for_each(|l| out!("  {l}"));
+            let restart = std::time::Instant::now();
             if no_restart {
                 out!("Version {} is installed. The running daemon stays on {} until `systemctl restart lignite`.", done.to, done.from);
             } else if update::restart_daemon(&sys, true) {
+                out!("  management daemon restarted ({})", update::seconds(restart.elapsed()));
                 out!("Lignite {} is installed and the management daemon has been restarted. The network was not interrupted.", done.to);
             } else if sys.exec && sys.root == std::path::Path::new("/") {
                 bail!("version {} is installed, but the daemon did not restart; check `systemctl status lignite`, or run `lignite update --rollback`", done.to);

@@ -46,6 +46,8 @@ pub struct App {
     refreshing: Mutex<bool>,
     /// When releases were last checked, and the newest version found (or why not).
     update_check: Mutex<Option<(u64, Result<String, String>)>>,
+    /// The step a running update is on, and when that step began.
+    update_step: Mutex<Option<(String, std::time::Instant)>>,
 }
 
 pub struct Options {
@@ -105,6 +107,7 @@ pub async fn run(opts: Options) -> Result<()> {
         scanned: Mutex::new(0),
         refreshing: Mutex::new(false),
         update_check: Mutex::new(None),
+        update_step: Mutex::new(None),
     });
 
     startup(&app).await?;
@@ -133,6 +136,7 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/portal/revoke", post(portal_revoke))
         .route("/api/update", get(get_update).post(post_update))
         .route("/api/update/rollback", post(post_update_rollback))
+        .route("/api/update/progress", get(get_update_progress))
         .route("/api/system/power", post(post_power))
         .route("/api/s3/status", get(s3_status))
         .route("/api/s3/credentials", post(s3_set_credentials))
@@ -198,8 +202,12 @@ async fn startup(app: &Arc<App>) -> Result<()> {
             err!("lignite: rolled back to generation {} at startup", out.generation);
         } else if apply::load_state(sys).applied {
             // After a reboot only the boot ruleset is loaded; bring up the rest.
+            let began = std::time::Instant::now();
             match apply::reactivate(sys) {
-                Ok(log) => log.iter().for_each(|l| err!("lignite: {l}")),
+                Ok(log) => {
+                    log.iter().for_each(|l| err!("lignite: {l}"));
+                    err!("lignite: configuration re-activated in {}", update::seconds(began.elapsed()));
+                }
                 Err(e) => err!("lignite: could not re-activate the configuration: {e:#}"),
             }
         } else {
@@ -699,12 +707,35 @@ async fn post_update(State(app): State<Arc<App>>, body: Option<Json<UpdateBody>>
         return Ok(Json(json!({ "ok": true, "from": update::Version::current().to_string(), "to": to, "log": ["Demo mode: nothing was downloaded or installed."], "restarting": false })));
     }
     let done = blocking(&app, move |a| {
-        let source = update::Source::configured(&a.sys)?;
-        update::install(&a.sys, &source, target, target.is_some())
+        let began = std::time::Instant::now();
+        err!("lignite: update: requested from the console");
+        // Every step goes to the journal with the time it took, and the step
+        // in progress is kept for the console to show while it waits.
+        let result = update::Source::configured(&a.sys).and_then(|source| {
+            update::install(&a.sys, &source, target, target.is_some(), &mut |p| match p {
+                update::Progress::Started(step) => *a.update_step.lock().unwrap() = Some((step.to_string(), std::time::Instant::now())),
+                update::Progress::Finished(line) => err!("lignite: update: {line}"),
+            })
+        });
+        let last = a.update_step.lock().unwrap().take();
+        match &result {
+            Ok(done) => err!("lignite: update: version {} installed in {}", done.to, update::seconds(began.elapsed())),
+            Err(e) => err!("lignite: update: failed after {}{}: {e:#}", update::seconds(began.elapsed()), last.map(|(step, since)| format!(", while {step} ({})", update::seconds(since.elapsed()))).unwrap_or_default()),
+        }
+        result
     })
     .await?
     .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
     update_response(&app, done)
+}
+
+/// What a running update is doing right now. `step` is null when none is.
+async fn get_update_progress(State(app): State<Arc<App>>) -> Json<Value> {
+    let step = app.update_step.lock().unwrap().clone();
+    Json(match step {
+        Some((step, since)) => json!({ "step": step, "seconds": since.elapsed().as_secs() }),
+        None => json!({ "step": null, "seconds": 0 }),
+    })
 }
 
 async fn post_update_rollback(State(app): State<Arc<App>>) -> Api {
@@ -794,15 +825,20 @@ async fn devices_wake(State(app): State<Arc<App>>, Json(body): Json<WakeBody>) -
 
 #[derive(Deserialize)]
 struct ScanBody {
-    network: String,
+    /// One network; every local network when absent.
+    #[serde(default)]
+    network: Option<String>,
 }
 
-/// Asks every address of a network whether a machine is there, waits for the
-/// answers, and reports how many machines are now known to be online on it.
+/// Asks every address of a network (or of every local network small enough)
+/// whether a machine is there, waits for the answers, and reports how many
+/// machines are now known to be online there.
 async fn devices_scan(State(app): State<Arc<App>>, Json(body): Json<ScanBody>) -> Api {
     blocking(&app, move |a| -> Result<Value, ApiError> {
         let cfg = apply::load_config(&a.sys)?;
-        let zone = devices::local_zones(&cfg).into_iter().find(|z| z.name == body.network).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, format!("{} is not a local network.", body.network)))?;
+        let bad = |message: String| ApiError::new(StatusCode::BAD_REQUEST, message);
+        let wanted = body.network.as_deref().filter(|n| !n.is_empty());
+        let plan = devices::scan_plan(&cfg, wanted).map_err(|e| bad(format!("{e:#}")))?;
         {
             let mut last = a.scanned.lock().unwrap();
             if now().saturating_sub(*last) < devices::SCAN_GAP_SECS {
@@ -810,15 +846,19 @@ async fn devices_scan(State(app): State<Arc<App>>, Json(body): Json<ScanBody>) -
             }
             *last = now();
         }
-        let asked = devices::scan(&a.sys, &zone).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+        let mut asked = 0;
+        for zone in &plan.zones {
+            asked += devices::scan(&a.sys, zone).map_err(|e| bad(format!("{e:#}")))?;
+        }
         if a.sys.exec {
             std::thread::sleep(Duration::from_millis(1500));
         }
         let leases = telemetry::leases(&a.sys, &cfg, a.demo);
         a.devices.lock().unwrap().watch(now());
         devices::tick(&a.sys, &cfg, &leases, a.demo, &a.devices);
-        let online = a.devices.lock().unwrap().list(now(), &cfg, &leases).iter().filter(|d| d.online && d.zone.as_deref() == Some(&zone.name)).count();
-        Ok(json!({ "ok": true, "network": zone.name, "asked": asked, "online": online }))
+        let names: Vec<&str> = plan.zones.iter().map(|z| z.name.as_str()).collect();
+        let online = a.devices.lock().unwrap().list(now(), &cfg, &leases).iter().filter(|d| d.online && d.zone.as_deref().is_some_and(|z| names.contains(&z))).count();
+        Ok(json!({ "ok": true, "networks": names, "skipped": plan.skipped, "asked": asked, "online": online }))
     })
     .await?
     .map(Json)

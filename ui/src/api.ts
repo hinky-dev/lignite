@@ -111,7 +111,7 @@ export type Device = {
 export type Lease = { mac: string; address: string; hostname: string | null; expires: number; zone: string | null };
 
 export type Status = {
-  system: { hostname: string; version: string; uptimeSecs: number; load1: number; memTotalKb: number; memAvailableKb: number; cpuCount: number };
+  system: { hostname: string; version: string; uptimeSecs: number; load1: number; load5: number; load15: number; memTotalKb: number; memAvailableKb: number; swapTotalKb: number; swapFreeKb: number; cpuCount: number };
   interfaces: StatusInterface[];
   services: Array<{ unit: string; wanted: boolean; active: boolean }>;
   leases: Lease[];
@@ -245,13 +245,16 @@ export const api = {
   updateInfo: (refresh = false) => get<UpdateInfo>(refresh ? '/api/update?refresh=1' : '/api/update'),
   update: (version?: string) => post<UpdateResult>('/api/update', version ? { version } : {}),
   updateRollback: () => post<UpdateResult>('/api/update/rollback'),
+  /** The step a running update is on and how long it has been on it; `step` is null when none is running. */
+  updateProgress: () => get<{ step: string | null; seconds: number }>('/api/update/progress'),
   s3Status: () => get<{ shares: S3ShareStatus[] }>('/api/s3/status'),
   s3SetCredentials: (share: string, accessKeyId: string, secretAccessKey: string) => post<{ ok: boolean; mounted: boolean }>('/api/s3/credentials', { share, accessKeyId, secretAccessKey }),
   s3DeleteCredentials: (share: string) => post<{ ok: boolean; removed: boolean }>('/api/s3/credentials/delete', { share }),
   s3Test: (share: Share) => post<{ ok: boolean; message: string }>('/api/s3/test', { share }),
   devices: () => get<{ devices: Device[]; settled: boolean }>('/api/devices'),
   wakeDevice: (mac: string, network?: string) => post<{ ok: boolean; mac: string; networks: string[]; sent: boolean }>('/api/devices/wake', { mac, network }),
-  scanDevices: (network: string) => post<{ ok: boolean; network: string; asked: number; online: number }>('/api/devices/scan', { network }),
+  /** Scans one network, or every local network small enough when none is named. */
+  scanDevices: (network?: string) => post<{ ok: boolean; networks: string[]; skipped: string[]; asked: number; online: number }>('/api/devices/scan', network ? { network } : {}),
   forgetDevice: (mac: string) => post<{ ok: boolean; forgotten: boolean }>('/api/devices/forget', { mac }),
   torStatus: () => get<TorStatus>('/api/tor/status'),
   torNewnym: () => post<{ ok: boolean }>('/api/tor/newnym'),

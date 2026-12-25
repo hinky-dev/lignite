@@ -23,6 +23,8 @@ pub struct Output {
     pub skipped: bool,
     pub stdout: String,
     pub stderr: String,
+    /// The program's exit status, when it ran and ended by itself.
+    pub code: Option<i32>,
 }
 
 impl Output {
@@ -109,7 +111,7 @@ impl Sys {
         cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return Output { ok: false, skipped: false, stdout: String::new(), stderr: format!("{program}: {e}") },
+            Err(e) => return Output { ok: false, skipped: false, stdout: String::new(), stderr: format!("{program}: {e}"), code: None },
         };
         if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
             let _ = stdin.write_all(text.as_bytes());
@@ -120,8 +122,9 @@ impl Sys {
                 skipped: false,
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                code: out.status.code(),
             },
-            Err(e) => Output { ok: false, skipped: false, stdout: String::new(), stderr: format!("{program}: {e}") },
+            Err(e) => Output { ok: false, skipped: false, stdout: String::new(), stderr: format!("{program}: {e}"), code: None },
         }
     }
 

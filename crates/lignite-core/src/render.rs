@@ -47,6 +47,8 @@ pub enum Subsystem {
     S3,
     /// Announcing the file server on local networks.
     Discovery,
+    /// Hardware settings of the network ports, applied by udev at boot.
+    Link,
     System,
 }
 
@@ -70,6 +72,12 @@ pub struct Service {
 pub const NFTABLES_CONF: &str = "/etc/nftables.conf";
 pub const NETWORKD_DIR: &str = "/etc/systemd/network";
 pub const NETWORKD_PREFIX: &str = "10-lignite-";
+/// Added to systemd's own `99-default.link`, which names every port: a
+/// drop-in changes one setting and leaves the naming rules alone.
+pub const LINK_DROPIN: &str = "/etc/systemd/network/99-default.link.d/10-lignite.conf";
+/// Slots in a port's receive ring. Card defaults (512 on Intel X710) overflow
+/// when a burst arrives while the processor is in a deep idle state.
+pub const RX_RING: u32 = 4096;
 pub const DNSMASQ_CONF: &str = "/etc/dnsmasq.d/lignite.conf";
 pub const UNBOUND_CONF: &str = "/etc/unbound/unbound.conf.d/lignite.conf";
 pub const SMB_CONF: &str = "/etc/samba/smb.conf";
@@ -111,6 +119,7 @@ pub fn render(cfg: &Config, rt: &Runtime) -> Vec<RenderedFile> {
         // the router's own traffic is meant to leave only through Tor.
         file(RESOLV_CONF, format!("{HEADER}nameserver {}\nsearch {}\n", if cfg.tor.router_traffic == RouterTraffic::Tor { TOR_DNS_LOOPBACK } else { "127.0.0.1" }, cfg.system.domain), Subsystem::System),
         file(HOSTNAME_FILE, format!("{}\n", cfg.system.hostname), Subsystem::System),
+        file(LINK_DROPIN, format!("{HEADER}# A receive ring large enough for a burst that arrives while the processor\n# is in a deep idle state. Applied by udev when a port appears; ports that\n# cannot do it keep what they have.\n[Link]\nRxBufferSize={RX_RING}\n"), Subsystem::Link),
     ];
     files.extend(networkd(cfg));
     if cfg.tor.active() {
