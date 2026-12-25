@@ -47,6 +47,8 @@ pub enum Subsystem {
     S3,
     /// Announcing the file server on local networks.
     Discovery,
+    /// The DLNA media server.
+    Media,
     /// Hardware settings of the network ports, applied by udev at boot.
     Link,
     /// SSH keys added in the console, and the setting that makes the SSH
@@ -109,6 +111,8 @@ pub const UNIT_DIR: &str = "/etc/systemd/system";
 pub const S3_UNIT_PREFIX: &str = "lignite-s3-";
 /// Holds the access keys, so it is written by the daemon, never rendered here.
 pub const RCLONE_CONF: &str = "/etc/lignite/rclone.conf";
+pub const MINIDLNA_CONF: &str = "/etc/minidlna.conf";
+pub const MINIDLNA_UNIT: &str = "minidlna.service";
 pub const AVAHI_CONF: &str = "/etc/avahi/avahi-daemon.conf";
 pub const WSDD_DROPIN: &str = "/etc/systemd/system/wsdd2.service.d/10-lignite.conf";
 
@@ -144,6 +148,9 @@ pub fn render(cfg: &Config, rt: &Runtime) -> Vec<RenderedFile> {
             files.push(file(WSDD_DROPIN, format!("{HEADER}[Service]\nType=simple\nExecStart=\nExecStart=/usr/sbin/wsdd2 -w -4\n"), Subsystem::Discovery));
         }
     }
+    if cfg.media.enabled {
+        files.push(file(MINIDLNA_CONF, minidlna(cfg), Subsystem::Media));
+    }
     if cfg.ids.enabled {
         files.push(file(SURICATA_DROPIN, suricata_dropin(cfg), Subsystem::Suricata));
         if cfg.ids.mode == IdsMode::Ips {
@@ -174,6 +181,7 @@ pub fn services(cfg: &Config) -> Vec<Service> {
         s("nmbd.service", false, Subsystem::Samba),
         s("avahi-daemon.service", cfg.samba.enabled && cfg.samba.discovery, Subsystem::Discovery),
         s("wsdd2.service", cfg.samba.enabled && cfg.samba.discovery, Subsystem::Discovery),
+        s(MINIDLNA_UNIT, cfg.media.enabled, Subsystem::Media),
         s("suricata.service", cfg.ids.enabled, Subsystem::Suricata),
     ]
 }
@@ -575,6 +583,43 @@ fn samba(cfg: &Config) -> String {
     s
 }
 
+/// MiniDLNA's settings. It listens only on the chosen networks' interfaces,
+/// which is also where it announces itself; the firewall says the same.
+fn minidlna(cfg: &Config) -> String {
+    let zones = cfg.zones();
+    let ifs: Vec<String> = cfg.media.networks.iter().filter_map(|n| zones.iter().find(|z| &z.name == n)).map(|z| z.ifname.clone()).collect();
+    let mut s = String::from(HEADER);
+    let _ = write!(
+        s,
+        "friendly_name={}
+network_interface={}
+port={MEDIA_PORT}
+",
+        cfg.media.name.chars().filter(|c| !c.is_control()).take(64).collect::<String>(),
+        ifs.join(","),
+    );
+    for f in &cfg.media.folders {
+        let kind = match f.kind {
+            MediaKind::All => "",
+            MediaKind::Audio => "A,",
+            MediaKind::Video => "V,",
+            MediaKind::Pictures => "P,",
+        };
+        let _ = writeln!(s, "media_dir={kind}{}", f.path);
+    }
+    // New and changed files are picked up as they appear. Links that lead
+    // out of a folder are not followed, so a folder serves only what is in it.
+    s.push_str("db_dir=/var/cache/minidlna
+log_dir=/var/log/minidlna
+inotify=yes
+wide_links=no
+notify_interval=895
+strict_dlna=no
+enable_tivo=no
+");
+    s
+}
+
 /// Mounts one share's bucket with rclone. Files are buffered under the cache
 /// directory and uploaded shortly after they are closed; the unit comes up
 /// only once the mount is in place.
@@ -815,6 +860,44 @@ mod tests {
         assert!(unit(&c, TOR_UNIT) && !unit(&c, "unbound.service"));
         // Blocking still applies, because dnsmasq is still the one answering.
         assert!(get(&files, DNSMASQ_CONF).contains("conf-file=/var/lib/lignite/dns/blocklist.conf"));
+    }
+
+    #[test]
+    fn media_server() {
+        let wanted = |c: &Config, unit: &str| services(c).iter().any(|s| s.unit == unit && s.wanted);
+        let mut c = Config::demo();
+        assert!(!render(&c, &Runtime::default()).iter().any(|f| f.path == MINIDLNA_CONF) && !wanted(&c, MINIDLNA_UNIT));
+        c.media.enabled = true;
+        c.media.name = "Living room".into();
+        c.media.networks = vec!["LAN".into(), "IoT".into()];
+        c.media.folders = vec![
+            MediaFolder { path: "/srv/media/films".into(), kind: MediaKind::Video },
+            MediaFolder { path: "/srv/music".into(), kind: MediaKind::Audio },
+            MediaFolder { path: "/srv/photos 2024".into(), kind: MediaKind::Pictures },
+            MediaFolder { path: "/srv/everything".into(), kind: MediaKind::All },
+        ];
+        let files = render(&c, &Runtime::default());
+        let conf = get(&files, MINIDLNA_CONF);
+        let zones = c.zones();
+        let ifname = |name: &str| zones.iter().find(|z| z.name == name).unwrap().ifname.clone();
+        assert!(conf.contains("friendly_name=Living room\n"));
+        assert!(conf.contains(&format!("network_interface={},{}\n", ifname("LAN"), ifname("IoT"))), "only the chosen networks:\n{conf}");
+        assert!(conf.contains("port=8200\n"));
+        assert!(conf.contains("media_dir=V,/srv/media/films\nmedia_dir=A,/srv/music\nmedia_dir=P,/srv/photos 2024\nmedia_dir=/srv/everything\n"));
+        assert!(conf.contains("inotify=yes\n") && conf.contains("wide_links=no\n"));
+        // One setting a line, and nothing a name could smuggle in.
+        assert!(conf.lines().all(|l| l.starts_with('#') || l.split_once('=').is_some_and(|(k, _)| k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))), "{conf}");
+        assert!(wanted(&c, MINIDLNA_UNIT));
+        // The firewall opens it on those networks and nowhere else.
+        let rules = live_ruleset(&c, &Runtime::default());
+        let input: Vec<&str> = rules.lines().filter(|l| l.contains("8200")).collect();
+        assert_eq!(input.len(), 2, "{input:?}");
+        for name in ["LAN", "IoT"] {
+            assert!(input.iter().any(|l| l.contains(&format!("iifname \"{}\"", ifname(name))) && l.contains("tcp dport")), "{name}: {input:?}");
+            assert!(rules.lines().any(|l| l.contains(&format!("iifname \"{}\"", ifname(name))) && l.contains("udp dport") && l.contains("1900")), "{name} ssdp");
+        }
+        assert!(!rules.lines().any(|l| l.contains(&format!("iifname \"{}\"", ifname("Guest"))) && l.contains("1900")));
+        assert!(!rules.lines().any(|l| l.contains(&format!("iifname \"{}\"", ifname("WAN"))) && (l.contains("1900") || l.contains("8200"))));
     }
 
     #[test]

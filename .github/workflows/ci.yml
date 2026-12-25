@@ -74,3 +74,32 @@ jobs:
         run: cargo build --locked -p lignite
       - name: SSH key test
         run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true SSH_TEST_USER=lignitetest tests/sandbox/ssh.sh target/debug/lignite
+
+  media-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minidlna nftables iproute2 curl python3
+          # The package starts its own copy with stock settings; the test runs one of its own.
+          sudo systemctl disable --now minidlna.service || true
+      - name: Build lignite
+        run: cargo build --locked -p lignite
+      - name: Media server test
+        run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/media.sh target/debug/lignite
+
+  ddns-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ddclient iproute2 openssl python3 curl
+          sudo systemctl disable --now ddclient.service || true
+      - name: Build lignite
+        run: cargo build --locked -p lignite
+      - name: Dynamic DNS test
+        run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/ddns.sh target/debug/lignite

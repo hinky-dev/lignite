@@ -23,10 +23,13 @@ macro_rules! err {
 mod apply;
 mod auth;
 mod daemon;
+mod ddns;
 mod devices;
 mod dnsblock;
 mod fetch;
+mod media;
 mod nic;
+mod oui;
 mod portal;
 mod s3;
 mod sys;
@@ -120,6 +123,10 @@ enum Command {
         /// on every local network when none is named.
         #[arg(long, value_name = "NETWORK", num_args = 0..=1, default_missing_value = "")]
         scan: Option<String>,
+        /// Also try the usual web ports on every machine that is online, and
+        /// show which answer.
+        #[arg(long)]
+        web: bool,
     },
     /// Send a Wake-on-LAN signal to a machine.
     Wake {
@@ -167,6 +174,30 @@ enum Command {
     SmbUser {
         #[command(subcommand)]
         action: SmbUser,
+    },
+    /// Dynamic DNS: what was last published, and the stored passwords.
+    Ddns {
+        #[command(subcommand)]
+        action: DdnsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DdnsCommand {
+    /// Show each name, what was last published for it, and whether its
+    /// account has a password or token stored.
+    Status,
+    /// Store the password or token for the account that keeps NAME up to
+    /// date. It is prompted for, never taken from the command line.
+    Secret {
+        /// One of the account's names, or its id.
+        name: String,
+        /// Read it from standard input instead of prompting.
+        #[arg(long)]
+        stdin: bool,
+        /// Remove the stored password or token instead.
+        #[arg(long, conflicts_with = "stdin")]
+        remove: bool,
     },
 }
 
@@ -366,7 +397,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Devices { scan } => {
+        Command::Devices { scan, web } => {
             let cfg = apply::load_config(&sys)?;
             let mut tracker = devices::Tracker::load(&sys);
             if let Some(name) = scan {
@@ -381,23 +412,34 @@ fn run(cli: Cli) -> Result<()> {
             }
             let leases = telemetry::leases(&sys, &cfg, false);
             tracker.observe(sys::now(), &devices::local_zones(&cfg), &devices::neighbours(&sys), &leases);
-            let list = tracker.list(sys::now(), &cfg, &leases);
+            let tracker = std::sync::Mutex::new(tracker);
+            if web {
+                err!("Looked at {} machine(s) for web pages.", devices::check_ports(&sys, &cfg, &leases, false, &tracker, None));
+            }
+            let list = tracker.lock().unwrap().list(sys::now(), &cfg, &leases);
             if list.is_empty() {
                 out!("No machines known yet.");
             }
+            let vendors = oui::Vendors::load(&sys);
             for d in list {
                 let seen = match (d.online, d.last_seen) {
                     (true, _) => "online".to_string(),
                     (false, Some(t)) => format!("last seen {} ago", ago(sys::now().saturating_sub(t))),
                     (false, None) => "never seen".to_string(),
                 };
+                let pages = match &d.ports {
+                    Some(ports) if !ports.is_empty() => format!("  web: {}", ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",")),
+                    Some(_) => "  web: none".to_string(),
+                    None => String::new(),
+                };
                 out!(
-                    "{:<20} {:<15} {:<17} {:<10} {:<8} {seen}",
+                    "{:<20} {:<15} {:<17} {:<10} {:<8} {seen:<22} {}{pages}",
                     d.name.as_deref().unwrap_or("-"),
                     d.address.as_deref().unwrap_or("-"),
                     d.mac,
                     d.zone.as_deref().unwrap_or("-"),
-                    d.addressing
+                    d.addressing,
+                    vendors.lookup(&d.mac).unwrap_or_default()
                 );
             }
             Ok(())
@@ -444,6 +486,47 @@ fn run(cli: Cli) -> Result<()> {
             auth::set_password(&sys, &password)?;
             out!("Console password set.");
             Ok(())
+        }
+        Command::Ddns { action } => {
+            let cfg = apply::load_config(&sys)?;
+            match action {
+                DdnsCommand::Status => {
+                    let status = ddns::status(&sys, &cfg, false);
+                    if cfg.ddns.entries.is_empty() {
+                        out!("No names are set up for dynamic DNS.");
+                    }
+                    for h in &status.hosts {
+                        let address = [h.ipv4.as_deref(), h.ipv6.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+                        let when = h.updated.map(|t| format!("accepted {} ago", ago(sys::now().saturating_sub(t)))).unwrap_or_default();
+                        let stored = if status.stored.contains(&h.entry) { "" } else { "  (no password or token stored)" };
+                        out!("{:<32} {:<10} {:<40} {when}{stored}", h.host, h.result.as_deref().unwrap_or("-"), if address.is_empty() { "-" } else { &address });
+                    }
+                    Ok(())
+                }
+                DdnsCommand::Secret { name, stdin, remove } => {
+                    require_root(&sys)?;
+                    let wanted = name.to_ascii_lowercase();
+                    let entry = cfg.ddns.entries.iter().find(|e| e.id == name || e.hostnames.iter().any(|h| h.eq_ignore_ascii_case(&wanted))).ok_or_else(|| anyhow::anyhow!("no dynamic DNS account keeps {name} up to date; add it in the console first"))?;
+                    if remove {
+                        out!("{}", if ddns::remove_secret(&sys, &entry.id)? { "Removed." } else { "Nothing was stored." });
+                    } else {
+                        let secret = if stdin {
+                            let mut line = String::new();
+                            std::io::stdin().lock().read_line(&mut line)?;
+                            line.trim_end_matches(['\r', '\n']).to_string()
+                        } else {
+                            rpassword::prompt_password(format!("Password or token for {}: ", entry.hostnames.join(", ")))?
+                        };
+                        ddns::set_secret(&sys, &entry.id, &secret)?;
+                        out!("Stored.");
+                    }
+                    // On the router itself, a running updater takes the change at once.
+                    if sys.root == *"/" && apply::load_state(&sys).applied && cfg.ddns.enabled {
+                        ddns::refresh(&sys, &cfg);
+                    }
+                    Ok(())
+                }
+            }
         }
         Command::Blocklists => {
             require_root(&sys)?;

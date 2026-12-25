@@ -1,7 +1,8 @@
 import { createSignal, For, Index, Show } from 'solid-js';
-import { Cloud, Plus } from 'lucide-solid';
+import { Cloud, Plus, RefreshCw, X } from 'lucide-solid';
 import { api, type S3Backing, type S3ShareStatus, type Share } from '../api';
-import { cfg, message, toast, update, zones } from '../store';
+import { applied, cfg, message, toast, update, zones } from '../store';
+import { folderProblem, folderStatus, kindLabels, serverState, type MediaKind } from '../media';
 import { bytes } from '../format';
 import { s3Policy } from '../s3';
 import { Modal, Setting, Toggle, usePoll, ZoneChecks } from '../ui';
@@ -16,6 +17,36 @@ export default function Sharing() {
   const [error, setError] = createSignal('');
   const live = usePoll(api.s3Status, 5000);
   const samba = () => cfg().samba;
+  const media = () => cfg().media;
+  const mediaLive = usePoll(api.mediaStatus, 10000);
+  const [folder, setFolder] = createSignal<{ path: string; kind: MediaKind }>({ path: '', kind: 'all' });
+  const [folderError, setFolderError] = createSignal('');
+  const [rescanning, setRescanning] = createSignal(false);
+  const mediaApplied = () => applied()?.media;
+  const mediaState = () => serverState(media().enabled, !!mediaApplied()?.enabled, mediaLive.data());
+  const folderState = (path: string) => folderStatus(mediaLive.data()?.folders.find(f => f.path === path)?.state, !!mediaApplied()?.enabled && !!mediaApplied()?.folders.some(f => f.path === path));
+  /** Folders of the file shares that are on the router's disk and not served yet: the likely candidates. */
+  const suggestions = () => samba().shares.filter(s => !s.s3 && s.path && !folderProblem(s.path, media().folders.map(f => f.path))).map(s => s.path);
+  function addFolder() {
+    const path = folder().path.trim();
+    const problem = folderProblem(path, media().folders.map(f => f.path));
+    setFolderError(problem);
+    if (problem) return;
+    update(c => { c.media.folders.push({ path, kind: folder().kind }); });
+    setFolder({ path: '', kind: 'all' });
+  }
+  async function rescan() {
+    setRescanning(true);
+    try {
+      await api.mediaRescan();
+      toast('The media server is going through its folders again. A large library takes a few minutes to reappear on players.');
+      await mediaLive.refresh();
+    } catch (e) {
+      toast(message(e));
+    } finally {
+      setRescanning(false);
+    }
+  }
   const liveFor = (name: string): S3ShareStatus | undefined => live.data()?.shares.find(s => s.share === name);
   const open = (index: number | null) => {
     const share: Share = index === null ? { name: '', path: '/srv/', comment: '', readOnly: false, guest: false, users: [] } : structuredClone(samba().shares[index]);
@@ -123,6 +154,57 @@ export default function Sharing() {
           <Show when={!samba().shares.length}><div class="empty">No shares yet.</div></Show>
         </div>
         <div class="table-footer"><span>S3 shares keep files on the router only while they are being transferred. A saved file exists only on the router until its upload finishes, usually a few seconds later.</span></div>
+      </section>
+      <section class="surface rule-surface">
+        <div class="section-title">
+          <div class="rule-title"><h2>Media server</h2><span class="tiny-tag">DLNA · TCP 8200</span><span class="up-badge" classList={{ down: mediaState().tone === 'down', pending: mediaState().tone === 'pending' }}>{mediaState().text}</span></div>
+          <Toggle label="Media server" checked={media().enabled} onChange={v => update(c => { c.media.enabled = v; })} />
+        </div>
+        <div class="media-settings">
+          <p class="section-note">Televisions, consoles and players on the networks you choose find the media server by themselves and play the films, music and pictures in its folders. There are no accounts: anyone on those networks can play everything in them, and nobody can change anything through it.</p>
+          <div class="media-fields">
+            <label class="field">Name players show<input maxlength={64} value={media().name} onInput={e => update(c => { c.media.name = e.currentTarget.value; })} /></label>
+            <div><span class="field-title">Offered on</span><ZoneChecks zones={zones().filter(z => z.kind !== 'wan')} value={media().networks} onChange={v => update(c => { c.media.networks = v; })} /></div>
+          </div>
+          <Show when={media().enabled && !media().networks.length}><div class="connection-warning">The media server is on but no network can reach it.</div></Show>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>FOLDER ON THE ROUTER</th><th>LOOK FOR</th><th>STATUS</th><th /></tr></thead>
+            <tbody>
+              <Index each={media().folders}>
+                {(f, i) => (
+                  <tr>
+                    <td><code>{f().path}</code></td>
+                    <td>
+                      <select aria-label={`What to look for in ${f().path}`} value={f().kind} onChange={e => update(c => { c.media.folders[i].kind = e.currentTarget.value as MediaKind; })}>
+                        <For each={Object.entries(kindLabels)}>{([value, label]) => <option value={value}>{label}</option>}</For>
+                      </select>
+                    </td>
+                    <td><span class="up-badge" classList={{ down: folderState(f().path).tone === 'down', pending: folderState(f().path).tone === 'pending' }}>{folderState(f().path).text}</span></td>
+                    <td class="row-actions"><button class="icon-button" aria-label={`Remove ${f().path}`} onClick={() => update(c => { c.media.folders.splice(i, 1); })}><X size={13} /></button></td>
+                  </tr>
+                )}
+              </Index>
+            </tbody>
+          </table>
+          <Show when={!media().folders.length}><div class="empty">No folders yet. Add the folders that hold your films, music and pictures.</div></Show>
+        </div>
+        <div class="media-settings">
+          <div class="inline-add">
+            <input aria-label="Folder on the router" list="media-folder-suggestions" placeholder="/srv/media" value={folder().path} onInput={e => { setFolder({ ...folder(), path: e.currentTarget.value }); setFolderError(''); }} onKeyDown={e => { if (e.key === 'Enter') addFolder(); }} />
+            <datalist id="media-folder-suggestions"><For each={suggestions()}>{path => <option value={path} />}</For></datalist>
+            <select aria-label="What to look for" value={folder().kind} onChange={e => setFolder({ ...folder(), kind: e.currentTarget.value as MediaKind })}>
+              <For each={Object.entries(kindLabels)}>{([value, label]) => <option value={value}>{label}</option>}</For>
+            </select>
+            <button class="button" onClick={addFolder}><Plus size={13} />Add folder</button>
+          </div>
+          <Show when={folderError()}><p class="connection-error" role="alert">{folderError()}</p></Show>
+        </div>
+        <div class="table-footer">
+          <span>The folder of a file share works well: copy files in over the network and they appear on players a moment later. Folders must be on the router’s disk, and readable by the account the media server runs as, minidlna. Shares kept in S3 cannot be served.</span>
+          <button class="button" disabled={rescanning() || !mediaLive.data()?.active} title="Go through every folder again, for files that did not show up by themselves" onClick={rescan}><RefreshCw size={13} />{rescanning() ? 'Restarting…' : 'Rescan folders'}</button>
+        </div>
       </section>
       <Show when={editing()}>
         {state => (

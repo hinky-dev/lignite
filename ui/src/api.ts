@@ -79,6 +79,10 @@ export type Config = {
   vpn: { wireguard: WgTunnel[] };
   ids: { enabled: boolean; mode: 'ids' | 'ips'; networks: string[]; drop: string[] };
   samba: { enabled: boolean; workgroup: string; networks: string[]; shares: Share[]; discovery: boolean };
+  /** Names kept pointed at this router. Passwords and tokens are stored on the router, never here. */
+  ddns: { enabled: boolean; entries: Array<{ id: string; provider: 'cloudflare' | 'duckdns' | 'noip' | 'dyndns2'; hostnames: string[]; zone?: string; login?: string; server?: string; ipv6: boolean }> };
+  /** A DLNA media server: players on `networks` find it and play what is in `folders`. */
+  media: { enabled: boolean; name: string; networks: string[]; folders: Array<{ path: string; kind: 'all' | 'audio' | 'video' | 'pictures' }> };
   portal: { enabled: boolean; networks: string[]; title: string; message: string; sessionMinutes: number; passphrase?: string };
   /** `scope: 'all'` with `routerTraffic: 'tor'` is paranoid mode. */
   tor: { scope: 'off' | 'networks' | 'all'; networks: string[]; routerTraffic: 'direct' | 'tor'; directNtp: boolean };
@@ -117,6 +121,11 @@ export type Device = {
   addressing: 'reserved' | 'dhcp' | 'static'; leaseExpires: number | null;
   /** The router remembers it by itself, so it can be forgotten. */
   remembered: boolean;
+  /** Who made its network card, or "Private address" for an address the device invented. */
+  vendor: string | null;
+  /** Common web ports found open on it; null until the router has looked. */
+  ports: number[] | null;
+  portsChecked: number | null;
 };
 export type Lease = { mac: string; address: string; hostname: string | null; expires: number; zone: string | null };
 
@@ -153,6 +162,8 @@ export type Alert = {
   destination: string;
   protocol: string;
   action: string;
+  /** The local network the alert concerns, when one can be named; `A → B` between two of them. */
+  network: string | null;
 };
 
 /** `enabled` is false for a port no network uses: it is switched off, so its link state is unknown. */
@@ -257,14 +268,21 @@ export const api = {
   updateRollback: () => post<UpdateResult>('/api/update/rollback'),
   /** The step a running update is on and how long it has been on it; `step` is null when none is running. */
   updateProgress: () => get<{ step: string | null; seconds: number }>('/api/update/progress'),
+  ddnsStatus: () => get<{ installed: boolean; active: boolean; interface: string | null; stored: string[]; hosts: Array<{ host: string; entry: string; ipv4: string | null; ipv6: string | null; result: string | null; updated: number | null }> }>('/api/ddns/status'),
+  ddnsSetSecret: (id: string, secret: string) => post<{ ok: boolean; restarted: boolean }>('/api/ddns/secret', { id, secret }),
+  ddnsDeleteSecret: (id: string) => post<{ ok: boolean; removed: boolean }>('/api/ddns/secret/delete', { id }),
+  ddnsRefresh: () => post<{ ok: boolean }>('/api/ddns/refresh', {}),
+  mediaStatus: () => get<{ installed: boolean; active: boolean; folders: Array<{ path: string; state: 'ok' | 'missing' | 'unreadable' | 'unknown' }> }>('/api/media/status'),
+  mediaRescan: () => post<{ ok: boolean }>('/api/media/rescan', {}),
   s3Status: () => get<{ shares: S3ShareStatus[] }>('/api/s3/status'),
   s3SetCredentials: (share: string, accessKeyId: string, secretAccessKey: string) => post<{ ok: boolean; mounted: boolean }>('/api/s3/credentials', { share, accessKeyId, secretAccessKey }),
   s3DeleteCredentials: (share: string) => post<{ ok: boolean; removed: boolean }>('/api/s3/credentials/delete', { share }),
   s3Test: (share: Share) => post<{ ok: boolean; message: string }>('/api/s3/test', { share }),
-  devices: () => get<{ devices: Device[]; settled: boolean }>('/api/devices'),
+  devices: () => get<{ devices: Device[]; settled: boolean; vendorList: boolean; webPorts: number[] }>('/api/devices'),
   wakeDevice: (mac: string, network?: string) => post<{ ok: boolean; mac: string; networks: string[]; sent: boolean }>('/api/devices/wake', { mac, network }),
   /** Scans one network, or every local network small enough when none is named. */
   scanDevices: (network?: string) => post<{ ok: boolean; networks: string[]; skipped: string[]; asked: number; online: number }>('/api/devices/scan', network ? { network } : {}),
+  checkPorts: (mac?: string) => post<{ ok: boolean; checked: number; ports: number[] }>('/api/devices/ports', mac ? { mac } : {}),
   forgetDevice: (mac: string) => post<{ ok: boolean; forgotten: boolean }>('/api/devices/forget', { mac }),
   torStatus: () => get<TorStatus>('/api/tor/status'),
   torNewnym: () => post<{ ok: boolean }>('/api/tor/newnym'),

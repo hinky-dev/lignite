@@ -6,8 +6,9 @@ Two virtual Ethernet ports are created with their other ends held by this
 script: `lan0`, a local network with two pretend machines on it, and `wan0`,
 the upstream side. Every frame the kernel sends out of either port is read
 here, so the test sees exactly what would be on the wire: the wake signal, the
-ARP questions Lignite's discovery causes, and that nothing of either leaves
-on the upstream side.
+ARP questions Lignite's discovery causes, the connection attempts made when
+looking for web pages, and that nothing of any of them leaves on the upstream
+side.
 
     devices.py <lignite binary> <scratch dir>
 """
@@ -27,7 +28,10 @@ import urllib.request
 LIGNITE, WORK = sys.argv[1], sys.argv[2]
 ROOT = os.path.join(WORK, "root")
 ROUTER = "192.168.50.1"
-DESK = ("192.168.50.20", "52:54:00:00:00:20")
+# The desk machine has a manufacturer's address (the others have invented
+# ones) and answers on two web ports.
+DESK = ("192.168.50.20", "00:16:3e:00:00:20")
+DESK_WEB = [80, 8080]
 SLEEPER = ("192.168.50.30", "52:54:00:00:00:30")
 LEASED = ("192.168.50.140", "52:54:00:00:00:40")
 PORT = 18490
@@ -73,6 +77,8 @@ class Port:
         # Pretend machines: address -> hardware address. Silent ones are asleep.
         self.machines = {}
         self.asleep = set()
+        # address -> ports that accept a connection; every other port refuses.
+        self.web = {}
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -88,6 +94,14 @@ class Port:
                     me = mac_bytes(mac)
                     reply = frame[6:12] + me + b"\x08\x06" + b"\x00\x01\x08\x00\x06\x04\x00\x02" + me + frame[38:42] + frame[22:28] + frame[28:32]
                     os.write(self.fd, reply)
+            # A connection attempt to a pretend machine is accepted or refused.
+            segment = tcp(frame)
+            if segment and segment["to"] in self.machines and segment["to"] not in self.asleep:
+                if segment["flags"] == 0x02:
+                    accepted = segment["port"] in self.web.get(segment["to"], ())
+                    os.write(self.fd, tcp_reply(frame, self.machines[segment["to"]], 0x12 if accepted else 0x14, 1000, segment["seq"] + 1))
+                elif segment["flags"] & 0x01:  # the router hangs up: so does the machine
+                    os.write(self.fd, tcp_reply(frame, self.machines[segment["to"]], 0x14, segment["ack"], segment["seq"] + 1))
 
     def take(self):
         with self.lock:
@@ -108,6 +122,40 @@ def udp(frame):
     return (".".join(str(b) for b in frame[30:34]), struct.unpack("!H", frame[header + 2:header + 4])[0], frame[header + 8:header + length], frame[0:6], ".".join(str(b) for b in frame[26:30]))
 
 
+def tcp(frame):
+    """The parts of an IPv4 TCP frame the test looks at."""
+    if frame[12:14] != b"\x08\x00" or frame[23] != 6:
+        return None
+    header = 14 + (frame[14] & 0x0F) * 4
+    source, port, seq, ack = struct.unpack("!HHII", frame[header:header + 12])
+    return {"to": ".".join(str(b) for b in frame[30:34]), "port": port, "from_port": source, "seq": seq, "ack": ack, "flags": frame[header + 13] & 0x3F}
+
+
+def checksum(data):
+    if len(data) % 2:
+        data += b"\x00"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+def tcp_reply(frame, mac, flags, seq, ack):
+    """An answer to a TCP segment, from the machine it was sent to."""
+    segment = tcp(frame)
+    machine, router = frame[30:34], frame[26:30]
+    body = struct.pack("!HHIIBBHHH", segment["port"], segment["from_port"], seq & 0xFFFFFFFF, ack & 0xFFFFFFFF, 5 << 4, flags, 65535, 0, 0)
+    body = body[:16] + struct.pack("!H", checksum(machine + router + struct.pack("!BBH", 0, 6, len(body)) + body)) + body[18:]
+    ip = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(body), 0, 0x4000, 64, 6, 0) + machine + router
+    ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
+    return frame[6:12] + mac_bytes(mac) + b"\x08\x00" + ip + body
+
+
+def connection_attempts(frames):
+    """(address, port) of every new connection in the frames."""
+    return [(t["to"], t["port"]) for t in map(tcp, frames) if t and t["flags"] == 0x02]
+
+
 def wake_signals(frames, mac):
     magic = b"\xff" * 6 + mac_bytes(mac) * 16
     return [u for u in map(udp, frames) if u and u[1] == 9 and u[2] == magic]
@@ -120,7 +168,7 @@ def arp_targets(frames):
 def leaked(frames):
     """Frames on the upstream side that this feature must never cause."""
     probes = [u for u in map(udp, frames) if u and u[1] in (9, 33434)]
-    return probes or [t for t in arp_targets(frames) if t.startswith("192.168.50.")]
+    return probes or [t for t in arp_targets(frames) if t.startswith("192.168.50.")] or [c for c in connection_attempts(frames) if c[0].startswith("192.168.50.")]
 
 
 class Console:
@@ -164,6 +212,11 @@ def main():
     sh("ip", "link", "set", "lo", "up")
     lan, wan = Port("lan0"), Port("wan0")
     lan.machines = {DESK[0]: DESK[1], SLEEPER[0]: SLEEPER[1]}
+    lan.web = {DESK[0]: set(DESK_WEB)}
+    # The list of who makes which network cards, as the OS package provides it.
+    os.makedirs(os.path.join(ROOT, "usr/share/hwdata"), exist_ok=True)
+    with open(os.path.join(ROOT, "usr/share/hwdata/oui.txt"), "w") as f:
+        f.write("OUI/MA-L\t\t\tOrganization\n\n00-16-3E   (hex)\t\tXensource, Inc.\n00163E     (base 16)\t\tXensource, Inc.\n")
     sh("ip", "addr", "add", f"{ROUTER}/24", "dev", "lan0")
     sh("ip", "addr", "add", "203.0.113.2/24", "dev", "wan0")
     for name in ("lan0", "wan0"):
@@ -212,6 +265,11 @@ def main():
     check("the leased machine is listed by name, never seen", "laptop" in listing.get(LEASED[1], "") and "never seen" in listing.get(LEASED[1], "") and "dhcp" in listing.get(LEASED[1], ""), listing.get(LEASED[1], "(missing)"))
     check("nothing else is invented", len(listing) == 3, done.stdout)
     check("a network that is not local cannot be scanned", lignite("devices", "--scan", "WAN").returncode != 0)
+    lan.take()
+    done = lignite("devices", "--web")
+    lines = {line.split()[2]: line for line in done.stdout.splitlines() if len(line.split()) > 4}
+    check("devices --web shows the web pages it finds, and the maker", "web: 80,8080" in lines.get(DESK[1], "") and "Xensource" in lines.get(DESK[1], "") and "web: none" in lines.get(SLEEPER[1], "") and "Private address" in lines.get(SLEEPER[1], ""), done.stdout + done.stderr)
+    check("and leaves a machine that is off alone", "web:" not in lines.get(LEASED[1], "web:") and not [c for c in connection_attempts(lan.take()) if c[0] == LEASED[0]], lines.get(LEASED[1], "(missing)"))
 
     print("== the console's view, through the running service")
     password = secrets.token_urlsafe(12)
@@ -240,6 +298,27 @@ def main():
         store = os.path.join(ROOT, "var/lib/lignite/devices.json")
         check("the router writes down who it saw", wait_for(15, lambda: os.path.exists(store)) and SLEEPER[1] in open(store).read() and DESK[1] in open(store).read())
         check("in a file only root can read", os.path.exists(store) and oct(os.stat(store).st_mode & 0o777) == "0o600")
+
+        print("== looking for web pages on machines")
+        check("who made a network card is named from the OS list", (desk.get("vendor"), devices.get(SLEEPER[1], {}).get("vendor")) == ("Xensource", "Private address"), f"{desk.get('vendor')} / {devices.get(SLEEPER[1], {}).get('vendor')}")
+        check("nothing is said about web pages before the router has looked", desk.get("ports") is None and "ports" in desk, json.dumps(desk))
+        lan.take()
+        status, body = console.call("/api/devices/ports", {})
+        attempts = connection_attempts(lan.take())
+        usual = body.get("ports", [])
+        check("the router looks at every machine that is online", status == 200 and body.get("checked") == 2, f"{status} {body}")
+        check("trying the usual web ports on each, and nothing else", len(usual) == 10 and all(sorted({p for a, p in attempts if a == m}) == sorted(usual) for m in (DESK[0], SLEEPER[0])) and {a for a, p in attempts} == {DESK[0], SLEEPER[0]}, f"{sorted(set(attempts))}")
+        devices = console.devices()
+        check("the ports that answered are listed", devices.get(DESK[1], {}).get("ports") == DESK_WEB and bool(devices[DESK[1]].get("portsChecked")), json.dumps(devices.get(DESK[1])))
+        check("a machine with no web page is listed with none", devices.get(SLEEPER[1], {}).get("ports") == [], json.dumps(devices.get(SLEEPER[1])))
+        check("a machine that is off is not looked at", devices.get(LEASED[1], {}).get("ports") is None)
+        check("looking again straight away is turned down", console.call("/api/devices/ports", {})[0] == 429)
+        lan.web[DESK[0]] = {443}
+        status, body = console.call("/api/devices/ports", {"mac": DESK[1].upper()})
+        check("one machine can be looked at again by itself", status == 200 and body.get("checked") == 1 and console.devices().get(DESK[1], {}).get("ports") == [443], f"{status} {body} {console.devices().get(DESK[1], {}).get('ports')}")
+        check("a bad address is refused", console.call("/api/devices/ports", {"mac": "not-a-mac"})[0] == 400)
+        check("looking needs the console's request header", console.call("/api/devices/ports", {"mac": DESK[1]}, header=False)[0] == 403)
+        check("looking needs a signed-in session", console.call("/api/devices/ports", {"mac": DESK[1]}, cookie=False)[0] == 401)
 
         print("== a machine goes to sleep and is woken")
         lan.asleep.add(SLEEPER[0])

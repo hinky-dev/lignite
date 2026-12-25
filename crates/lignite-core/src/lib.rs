@@ -5,6 +5,7 @@
 //! This crate does no I/O, so everything in it can be tested anywhere.
 
 pub mod config;
+pub mod ddns;
 pub mod net;
 pub mod nft;
 pub mod render;

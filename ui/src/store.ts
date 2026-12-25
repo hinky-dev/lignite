@@ -138,6 +138,7 @@ export function renameZone(config: Config, from: string, to: string) {
   config.rules.forEach(r => { r.source = swap(r.source); r.destination = swap(r.destination); });
   config.ids.networks = config.ids.networks.map(swap);
   config.samba.networks = config.samba.networks.map(swap);
+  config.media.networks = config.media.networks.map(swap);
   config.portal.networks = config.portal.networks.map(swap);
   config.tor.networks = config.tor.networks.map(swap);
   if (config.ipv6.order) config.ipv6.order = config.ipv6.order.map(swap);
@@ -157,6 +158,7 @@ export function dropZone(config: Config, zone: string) {
   const keep = (name: string) => name !== zone;
   config.ids.networks = config.ids.networks.filter(keep);
   config.samba.networks = config.samba.networks.filter(keep);
+  config.media.networks = config.media.networks.filter(keep);
   config.portal.networks = config.portal.networks.filter(keep);
   config.tor.networks = config.tor.networks.filter(keep);
   if (config.ipv6.order) config.ipv6.order = config.ipv6.order.filter(keep);

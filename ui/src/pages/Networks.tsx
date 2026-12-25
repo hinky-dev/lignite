@@ -1,12 +1,13 @@
 import { createSignal, For, Show } from 'solid-js';
-import { ArrowDown, ArrowUp, Plus, Radar } from 'lucide-solid';
+import { ArrowDown, ArrowUp, Globe, Plus, Radar } from 'lucide-solid';
 import { api, type Device, type Network } from '../api';
 import { cfg, dropZone, layout, message, renameZone, status, toast, update, zoneReferences } from '../store';
 import { cidrContains, parseCidr, speed } from '../format';
-import { addressFrom, deviceStatus, nextSort, sortDevices, type Sort, type SortKey } from '../devices';
+import { addressFrom, deviceStatus, nextSort, portsNote, sortDevices, webLink, type Sort, type SortKey } from '../devices';
 import { positionInRegion, validCidr, validIPv4 } from '../topology';
 import { Field, Modal, Toggle, toNumber, usePoll } from '../ui';
 import { ipv6Order, ipv6Part, makeFirst, ordinal } from '../ipv6';
+import { internetOffer, internetRule } from '../newnet';
 
 type Editing = { original: string | null; network: Network; vlan: string; mtu: string; lease: string };
 
@@ -21,6 +22,9 @@ export default function Networks() {
   const [wakeSent, setWakeSent] = createSignal<Record<string, number>>({});
   const [scanning, setScanning] = createSignal(false);
   const [sort, setSort] = createSignal<Sort>(null);
+  const [looking, setLooking] = createSignal(false);
+  /** A local network just added, and the upstream network a rule could let it reach. */
+  const [offer, setOffer] = createSignal<{ network: string; wan: string } | null>(null);
   /** Draft networks carried by a hardware port, tagged ones marked with their VLAN id. */
   const usedBy = (port: string) => cfg().networks.filter(n => n.interface === port);
   const openOn = (port: string) => {
@@ -82,6 +86,18 @@ export default function Networks() {
       if (index >= 0) { c.networks[index] = n; renameZone(c, state.original!, n.name); } else c.networks.push(n);
     });
     setEditing(null);
+    // A new network can reach nothing until a rule allows it. Say so now, and offer the usual one.
+    if (!state.original) {
+      const wan = internetOffer(cfg(), n.name);
+      if (wan) setOffer({ network: n.name, wan });
+    }
+  }
+
+  function addInternetRule() {
+    const o = offer()!;
+    update(c => { c.rules.push(internetRule(o.network, o.wan, crypto.randomUUID())); });
+    setOffer(null);
+    toast(`${o.network} can reach the internet once you apply. The rule is on the Firewall page.`);
   }
 
   function remove() {
@@ -134,6 +150,21 @@ export default function Networks() {
       toast(`Scan failed: ${message(e)}`);
     } finally {
       setScanning(false);
+    }
+  }
+
+  async function findPages() {
+    if (looking()) return;
+    setLooking(true);
+    try {
+      const r = await api.checkPorts();
+      await devices.refresh();
+      const found = (devices.data()?.devices || []).filter(d => d.ports?.length).length;
+      toast(r.checked ? `Looked at ${r.checked} ${r.checked === 1 ? 'machine' : 'machines'} that ${r.checked === 1 ? 'is' : 'are'} online: ${found} ${found === 1 ? 'has' : 'have'} a web page.` : 'No machine is online to look at.');
+    } catch (e) {
+      toast(`Could not look for web pages: ${message(e)}`);
+    } finally {
+      setLooking(false);
     }
   }
 
@@ -257,21 +288,34 @@ export default function Networks() {
       <section class="surface rule-surface">
         <div class="section-title">
           <div class="rule-title"><h2>Devices</h2><span class="count-badge">{devices.data()?.devices.length ?? 0}</span></div>
-          <button class="button" disabled={scanning() || !locals().length} onClick={scan}><Radar size={14} />{scanning() ? 'Scanning…' : locals().length > 1 ? 'Scan networks' : 'Scan network'}</button>
+          <div class="title-actions">
+            <button class="button" disabled={looking() || !devices.data()?.devices.some(d => d.online)} title={`Try the usual web ports (${(devices.data()?.webPorts || []).join(', ')}) on every machine that is online`} onClick={findPages}><Globe size={14} />{looking() ? 'Looking…' : 'Find web pages'}</button>
+            <button class="button" disabled={scanning() || !locals().length} onClick={scan}><Radar size={14} />{scanning() ? 'Scanning…' : locals().length > 1 ? 'Scan networks' : 'Scan network'}</button>
+          </div>
         </div>
         <div class="table-scroll">
           <table>
-            <thead><tr>{header('name', 'DEVICE')}{header('address', 'ADDRESS · MAC')}{header('network', 'NETWORK')}{header('status', 'STATUS')}<th>ADDRESS FROM</th><th /></tr></thead>
+            <thead><tr>{header('name', 'DEVICE')}{header('address', 'ADDRESS · MAC')}{header('network', 'NETWORK')}{header('status', 'STATUS')}<th>WEB PAGES</th><th>ADDRESS FROM</th><th /></tr></thead>
             <tbody>
               <For each={sortDevices(devices.data()?.devices || [], sort())}>
                 {d => {
                   const state = () => deviceStatus(d, Date.now() / 1000, devices.data()?.settled ?? false, wakeSent()[d.mac]);
                   return (
                     <tr>
-                      <td><span class="rule-name">{d.name || 'Unnamed device'}</span></td>
+                      <td><span class="rule-name">{d.name || 'Unnamed device'}</span><Show when={d.vendor}><small class="host-address">{d.vendor}</small></Show></td>
                       <td><code>{d.address || '—'}</code><small class="host-address">{d.mac}</small></td>
                       <td>{d.zone ? <span class="zone-chip">{d.zone}</span> : <span class="muted-note">—</span>}</td>
                       <td><span class="up-badge" classList={{ down: state().tone === 'down', pending: state().tone === 'pending' }}>{state().text}</span></td>
+                      <td>
+                        <Show when={d.ports?.length} fallback={<span class="muted-note">{portsNote(d)}</span>}>
+                          <span class="port-links">
+                            <For each={d.ports!}>{port => {
+                              const link = webLink(d.address, port);
+                              return link ? <a class="port-link" href={link.href} target="_blank" rel="noopener noreferrer" title={`Open ${link.href} in a new tab`}>{link.label}</a> : null;
+                            }}</For>
+                          </span>
+                        </Show>
+                      </td>
                       <td>{addressFrom(d)}<Show when={d.addressing === 'dhcp' && d.leaseExpires}><small class="host-address">until {shortTime(d.leaseExpires!)}</small></Show></td>
                       <td class="row-actions">
                         <button class="text-button" title={`Send a wake signal to ${label(d)}`} onClick={() => wake(d.mac, label(d), d.zone || undefined)}>Wake-on-LAN</button>
@@ -287,8 +331,18 @@ export default function Networks() {
           <Show when={devices.error()}><div class="empty">The device list is unavailable: {devices.error()}</div></Show>
           <Show when={!devices.error() && !devices.data()?.devices.length}><div class="empty">{devices.data() ? 'The router has not seen any machines on its local networks yet. Scan a network to look for them.' : 'Loading…'}</div></Show>
         </div>
-        <div class="table-footer"><span>Every machine the router has seen on its local networks, however it got its address. Machines that are off stay listed so they can be woken; click a column heading to sort. Scan looks on every local network for machines that are on but have not talked to the router. Wake-on-LAN only works for a machine that has it switched on in its own settings and is connected by cable to the same network. To list a machine the router has never seen, add it as a host with its MAC address on the Firewall page.</span></div>
+        <div class="table-footer"><span>Every machine the router has seen on its local networks, however it got its address. Machines that are off stay listed so they can be woken; click a column heading to sort. Scan looks on every local network for machines that are on but have not talked to the router. Find web pages has the router try the usual web ports on each machine that is online and links to the ones that answer; the links open in a new tab and only work from a network your firewall rules let reach that machine. Wake-on-LAN only works for a machine that has it switched on in its own settings and is connected by cable to the same network. To list a machine the router has never seen, add it as a host with its MAC address on the Firewall page.</span></div>
       </section>
+
+      <Show when={offer()}>
+        {o => (
+          <Modal title={`Let ${o().network} reach the internet?`} onClose={() => setOffer(null)} intro={`${o().network} is in your draft. A new network cannot reach anything until a firewall rule allows it.`}>
+            <p>This adds a rule to your draft that lets devices on <b>{o().network}</b> open connections to <b>{o().wan}</b>. Answers come back by themselves; nothing on the internet can connect inward.</p>
+            <p class="muted-note">Say no to keep {o().network} cut off for now, or to write narrower rules yourself on the Firewall page. Reaching your other local networks is a separate rule either way.</p>
+            <div class="modal-actions"><button class="button" onClick={() => setOffer(null)}>Not now</button><button class="button primary" onClick={addInternetRule}>Add the rule</button></div>
+          </Modal>
+        )}
+      </Show>
 
       <Show when={editing()}>
         {state => (

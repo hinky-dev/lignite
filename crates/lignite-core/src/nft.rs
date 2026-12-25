@@ -229,6 +229,11 @@ pub fn render(cfg: &Config, rt: &Runtime) -> String {
                     tcp.push(3702);
                 }
             }
+            if cfg.media.enabled && cfg.media.networks.contains(&z.name) {
+                // Players ask who is there on 1900 (SSDP) and fetch from the media port.
+                tcp.push(MEDIA_PORT);
+                udp.push(1900);
+            }
             if portal.contains(&ifn.as_str()) {
                 tcp.push(PORTAL_PORT);
             }

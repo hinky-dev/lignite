@@ -165,6 +165,13 @@ pub struct Device {
     pub lease_expires: Option<u64>,
     /// The router remembers it by itself, so it can be forgotten.
     pub remembered: bool,
+    /// Who made its network card, when the address says. Filled in by the
+    /// caller, which holds the list.
+    pub vendor: Option<String>,
+    /// Common web ports found open on it. `None`: not looked at yet.
+    pub ports: Option<Vec<u16>>,
+    /// When it was last looked at for open ports.
+    pub ports_checked: Option<u64>,
 }
 
 #[derive(Default)]
@@ -173,6 +180,9 @@ pub struct Tracker {
     /// From the newest look at the neighbour table.
     live: HashMap<String, Nud>,
     unanswered: HashSet<Ipv4Addr>,
+    /// Open web ports by machine, and when they were looked for. Not kept
+    /// across restarts: it is a picture of a moment.
+    ports: HashMap<String, (Vec<u16>, u64)>,
     dirty: bool,
     new_device: bool,
     saved_at: u64,
@@ -302,11 +312,14 @@ impl Tracker {
                     addressing: if s.leased { "dhcp" } else { "static" },
                     lease_expires: None,
                     remembered: true,
+                    vendor: None,
+                    ports: None,
+                    ports_checked: None,
                 };
                 (mac.clone(), device)
             })
             .collect();
-        let blank = |mac: &str| Device { mac: mac.to_string(), name: None, address: None, zone: None, online: false, last_seen: None, addressing: "static", lease_expires: None, remembered: false };
+        let blank = |mac: &str| Device { mac: mac.to_string(), name: None, address: None, zone: None, online: false, last_seen: None, addressing: "static", lease_expires: None, remembered: false, vendor: None, ports: None, ports_checked: None };
         for lease in leases {
             let Some(mac) = normalise_mac(&lease.mac) else { continue };
             let d = devices.entry(mac.clone()).or_insert_with(|| blank(&mac));
@@ -337,6 +350,10 @@ impl Tracker {
         let mut out: Vec<Device> = devices.into_values().collect();
         for d in &mut out {
             d.online = self.is_online(time, &d.mac, d.address.as_deref().and_then(parse_ipv4));
+            if let Some((ports, when)) = self.ports.get(&d.mac) {
+                d.ports = Some(ports.clone());
+                d.ports_checked = Some(*when);
+            }
         }
         out.sort_by_key(|d| {
             let zone = d.zone.as_deref().and_then(|z| order.get(z).copied()).unwrap_or(usize::MAX);
@@ -381,6 +398,7 @@ impl Tracker {
     pub fn forget(&mut self, mac: &str) -> bool {
         let known = self.seen.remove(mac).is_some();
         self.live.remove(mac);
+        self.ports.remove(mac);
         self.dirty |= known;
         known
     }
@@ -449,6 +467,74 @@ pub fn tick(sys: &Sys, cfg: &Config, leases: &[Lease], demo: bool, tracker: &std
 }
 
 // ---- sending ---------------------------------------------------------------------
+
+// ---- open web ports -----------------------------------------------------------------
+
+/// The ports a device's own web page usually lives on: access points,
+/// switches, printers, cameras, storage boxes.
+pub const WEB_PORTS: &[u16] = &[80, 443, 8080, 8443, 8081, 8000, 8888, 5000, 5001, 9090];
+/// How long one connection attempt may take. A machine on the same network
+/// answers in a millisecond or two, or not at all.
+const PORT_TIMEOUT: Duration = Duration::from_millis(400);
+/// The most machines looked at in one request.
+const MAX_PORT_CHECKS: usize = 64;
+
+/// Whether a port accepts a connection. The socket is tied to the device's
+/// own network, so the attempt can never leave on another one.
+fn port_open(ifname: &str, address: Ipv4Addr, port: u16) -> bool {
+    let attempt = || -> std::io::Result<()> {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        socket.bind_device(Some(ifname.as_bytes()))?;
+        socket.connect_timeout(&SocketAddrV4::new(address, port).into(), PORT_TIMEOUT)
+    };
+    attempt().is_ok()
+}
+
+/// Which of `WEB_PORTS` answer on one machine, asked all at once.
+pub fn open_ports(ifname: &str, address: Ipv4Addr) -> Vec<u16> {
+    std::thread::scope(|scope| {
+        let attempts: Vec<_> = WEB_PORTS.iter().map(|&port| (port, scope.spawn(move || port_open(ifname, address, port)))).collect();
+        attempts.into_iter().filter_map(|(port, handle)| handle.join().unwrap_or(false).then_some(port)).collect()
+    })
+}
+
+/// Looks for open web ports on one machine (`mac`), or on every machine that
+/// is online, and remembers what was found. Returns how many were looked at.
+pub fn check_ports(sys: &Sys, cfg: &Config, leases: &[Lease], demo: bool, tracker: &std::sync::Mutex<Tracker>, mac: Option<&str>) -> usize {
+    let time = now();
+    let zones = local_zones(cfg);
+    let targets: Vec<(String, String, Ipv4Addr, Option<String>)> = tracker
+        .lock()
+        .unwrap()
+        .list(time, cfg, leases)
+        .into_iter()
+        .filter(|d| mac.map_or(d.online, |m| d.mac == m))
+        .filter_map(|d| {
+            let address = parse_ipv4(d.address.as_deref()?)?;
+            let zone = zones.iter().find(|z| Some(&z.name) == d.zone.as_ref() && z.cidr.is_some_and(|c| c.contains(address) && c.addr != address))?;
+            Some((d.mac, zone.ifname.clone(), address, d.name))
+        })
+        .take(MAX_PORT_CHECKS)
+        .collect();
+    let found: Vec<(String, Vec<u16>)> = if demo {
+        // Invented, by the kind of thing the demo's names suggest.
+        targets.iter().map(|(mac, _, _, name)| (mac.clone(), match name.as_deref() { Some("Application server") => vec![80, 443, 8080], Some("printer") => vec![80, 443], Some("camera") => vec![80, 8443], Some("tv") => vec![8080], _ => vec![] })).collect()
+    } else if !sys.exec {
+        vec![]
+    } else {
+        // A handful of machines at a time: each asks ten ports at once.
+        targets.chunks(8).flat_map(|group| std::thread::scope(|scope| {
+            let jobs: Vec<_> = group.iter().map(|(mac, ifname, address, _)| (mac.clone(), scope.spawn(move || open_ports(ifname, *address)))).collect();
+            jobs.into_iter().map(|(mac, job)| (mac, job.join().unwrap_or_default())).collect::<Vec<_>>()
+        })).collect()
+    };
+    let looked_at = found.len();
+    let mut t = tracker.lock().unwrap();
+    for (mac, ports) in found {
+        t.ports.insert(mac, (ports, time));
+    }
+    looked_at
+}
 
 /// A UDP socket that can only ever send out of one interface.
 fn socket_on(ifname: &str) -> std::io::Result<UdpSocket> {
@@ -617,6 +703,23 @@ pub fn wake_zones(cfg: &Config, tracker: &Tracker, mac: &str, network: Option<&s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tells_an_open_port_from_a_closed_one() {
+        // On the loopback interface, where a listener can be had without privileges.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(port_open("lo", Ipv4Addr::LOCALHOST, port), "a listening port");
+        drop(listener);
+        assert!(!port_open("lo", Ipv4Addr::LOCALHOST, port), "nothing listening any more");
+        assert!(!port_open("no-such-port0", Ipv4Addr::LOCALHOST, port), "an interface that does not exist");
+        // Only ports a web page lives on are ever tried, and each once.
+        let mut unique = WEB_PORTS.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), WEB_PORTS.len());
+        assert!(WEB_PORTS.contains(&80) && WEB_PORTS.contains(&443) && WEB_PORTS.contains(&8080) && WEB_PORTS.contains(&8081) && WEB_PORTS.contains(&8443));
+    }
+
     use super::*;
 
     const TABLE: &str = r#"[

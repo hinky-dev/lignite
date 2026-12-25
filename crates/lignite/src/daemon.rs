@@ -43,6 +43,10 @@ pub struct App {
     pub devices: Mutex<devices::Tracker>,
     /// When a network was last scanned for machines.
     scanned: Mutex<u64>,
+    /// The makers of network cards, read from the OS's list when first needed.
+    vendors: Mutex<Option<Arc<crate::oui::Vendors>>>,
+    /// When every machine was last looked at for web pages.
+    ports_checked: Mutex<u64>,
     refreshing: Mutex<bool>,
     /// When releases were last checked, and the newest version found (or why not).
     update_check: Mutex<Option<(u64, Result<String, String>)>>,
@@ -105,6 +109,8 @@ pub async fn run(opts: Options) -> Result<()> {
         portal_lock: Mutex::new(()),
         devices: Mutex::new(tracker),
         scanned: Mutex::new(0),
+        vendors: Mutex::new(None),
+        ports_checked: Mutex::new(0),
         refreshing: Mutex::new(false),
         update_check: Mutex::new(None),
         update_step: Mutex::new(None),
@@ -140,6 +146,12 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/system/power", post(post_power))
         .route("/api/system/accounts", get(get_accounts))
         .route("/api/s3/status", get(s3_status))
+        .route("/api/ddns/status", get(ddns_status))
+        .route("/api/ddns/secret", post(ddns_set_secret))
+        .route("/api/ddns/secret/delete", post(ddns_delete_secret))
+        .route("/api/ddns/refresh", post(ddns_refresh))
+        .route("/api/media/status", get(media_status))
+        .route("/api/media/rescan", post(media_rescan))
         .route("/api/s3/credentials", post(s3_set_credentials))
         .route("/api/s3/credentials/delete", post(s3_delete_credentials))
         .route("/api/s3/test", post(s3_test))
@@ -147,6 +159,7 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/devices/wake", post(devices_wake))
         .route("/api/devices/scan", post(devices_scan))
         .route("/api/devices/forget", post(devices_forget))
+        .route("/api/devices/ports", post(devices_ports))
         .route("/api/tor/status", get(tor_status))
         .route("/api/tor/newnym", post(tor_newnym))
         .fallback(static_asset)
@@ -603,7 +616,16 @@ async fn dns_refresh(State(app): State<Arc<App>>) -> Api {
 }
 
 async fn ids_alerts(State(app): State<Arc<App>>) -> Api {
-    blocking(&app, |a| json!({ "alerts": telemetry::alerts(&a.sys, 100) })).await.map(Json)
+    blocking(&app, |a| {
+        let cfg = apply::load_config(&a.sys).ok();
+        let alerts = match (&cfg, a.demo) {
+            (Some(cfg), true) => telemetry::demo_alerts(cfg),
+            _ => telemetry::alerts(&a.sys, cfg.as_ref(), 100),
+        };
+        json!({ "alerts": alerts })
+    })
+    .await
+    .map(Json)
 }
 
 async fn vpn_status(State(app): State<Arc<App>>) -> Api {
@@ -819,8 +841,15 @@ async fn get_devices(State(app): State<Arc<App>>) -> Api {
         if first_look {
             devices::tick(&a.sys, &cfg, &leases, a.demo, &a.devices);
         }
-        let tracker = a.devices.lock().unwrap();
-        Ok(json!({ "devices": tracker.list(now(), &cfg, &leases), "settled": a.demo || tracker.settled(now()) }))
+        let (mut list, settled) = {
+            let tracker = a.devices.lock().unwrap();
+            (tracker.list(now(), &cfg, &leases), a.demo || tracker.settled(now()))
+        };
+        let vendors = vendors(a);
+        for (i, d) in list.iter_mut().enumerate() {
+            d.vendor = if a.demo { Some(["Synology", "Apple", "Samsung", "Dell", "Private address", "HP", "Google", "Amazon"][i % 8].to_string()) } else { vendors.lookup(&d.mac) };
+        }
+        Ok(json!({ "devices": list, "settled": settled, "vendorList": a.demo || vendors.len() > 0, "webPorts": devices::WEB_PORTS }))
     })
     .await?
     .map(Json)
@@ -890,6 +919,50 @@ async fn devices_scan(State(app): State<Arc<App>>, Json(body): Json<ScanBody>) -
     .map(Json)
 }
 
+/// The list of who makes which network cards. Read once it exists; looked
+/// for again on each request until then, since the package can arrive later.
+fn vendors(a: &App) -> Arc<crate::oui::Vendors> {
+    let mut slot = a.vendors.lock().unwrap();
+    if let Some(v) = slot.as_ref().filter(|v| v.len() > 0) {
+        return v.clone();
+    }
+    let loaded = Arc::new(crate::oui::Vendors::load(&a.sys));
+    *slot = Some(loaded.clone());
+    loaded
+}
+
+#[derive(Deserialize, Default)]
+struct PortsBody {
+    /// One machine; every machine that is online when absent.
+    #[serde(default)]
+    mac: Option<String>,
+}
+
+/// Looks for web pages on machines: which of the common web ports accept a
+/// connection from the router. The answer is in `/api/devices` afterwards.
+async fn devices_ports(State(app): State<Arc<App>>, body: Option<Json<PortsBody>>) -> Api {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        let mac = match body.mac.as_deref().filter(|m| !m.is_empty()) {
+            Some(m) => Some(devices::normalise_mac(m).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "That is not the hardware (MAC) address of a machine."))?),
+            None => None,
+        };
+        if mac.is_none() {
+            let mut last = a.ports_checked.lock().unwrap();
+            if now().saturating_sub(*last) < devices::SCAN_GAP_SECS {
+                return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "The router looked a moment ago. Try again in a few seconds."));
+            }
+            *last = now();
+        }
+        let leases = telemetry::leases(&a.sys, &cfg, a.demo);
+        let checked = devices::check_ports(&a.sys, &cfg, &leases, a.demo, &a.devices, mac.as_deref());
+        Ok(json!({ "ok": true, "checked": checked, "ports": devices::WEB_PORTS }))
+    })
+    .await?
+    .map(Json)
+}
+
 #[derive(Deserialize)]
 struct ForgetBody {
     mac: String,
@@ -941,6 +1014,101 @@ async fn tor_newnym(State(app): State<Arc<App>>) -> Api {
 }
 
 // ---- S3-backed shares ---------------------------------------------------------------
+
+async fn ddns_status(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        Ok(json!(crate::ddns::status(&a.sys, &cfg, a.demo)))
+    })
+    .await?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct DdnsSecret {
+    id: String,
+    #[serde(default)]
+    secret: String,
+}
+
+/// Dynamic DNS as the router is running it, if it is: only then does a
+/// change of stored secret need bringing into effect.
+fn ddns_applied(app: &App) -> Option<lignite_core::config::Config> {
+    let cfg = apply::load_config(&app.sys).ok()?;
+    (apply::load_state(&app.sys).applied && !app.demo).then_some(cfg)
+}
+
+/// Stores the password or token for one account. It is never sent back.
+async fn ddns_set_secret(State(app): State<Arc<App>>, Json(body): Json<DdnsSecret>) -> Api {
+    let restarted = blocking(&app, move |a| -> anyhow::Result<bool> {
+        if a.demo {
+            anyhow::ensure!(lignite_core::net::valid_id(&body.id) && lignite_core::ddns::valid_secret(&body.secret), "that cannot be stored as a password or token");
+            return Ok(false);
+        }
+        crate::ddns::set_secret(&a.sys, &body.id, &body.secret)?;
+        Ok(ddns_applied(a).filter(|c| c.ddns.entries.iter().any(|e| e.id == body.id)).is_some_and(|c| crate::ddns::refresh(&a.sys, &c)))
+    })
+    .await?
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "restarted": restarted })))
+}
+
+async fn ddns_delete_secret(State(app): State<Arc<App>>, Json(body): Json<DdnsSecret>) -> Api {
+    let removed = blocking(&app, move |a| -> anyhow::Result<bool> {
+        if a.demo {
+            return Ok(true);
+        }
+        let removed = crate::ddns::remove_secret(&a.sys, &body.id)?;
+        if let Some(cfg) = ddns_applied(a).filter(|c| c.ddns.entries.iter().any(|e| e.id == body.id)) {
+            crate::ddns::refresh(&a.sys, &cfg);
+        }
+        Ok(removed)
+    })
+    .await?
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+/// Has ddclient check every name now instead of at its next round.
+async fn ddns_refresh(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        if a.demo {
+            return Ok(json!({ "ok": true }));
+        }
+        let cfg = ddns_applied(a).filter(|c| c.ddns.enabled).ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "Dynamic DNS is switched off. Switch it on and apply first."))?;
+        if !crate::ddns::refresh(&a.sys, &cfg) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "The updater did not start. It needs a password or token for at least one account; the system log has more."));
+        }
+        Ok(json!({ "ok": true }))
+    })
+    .await?
+    .map(Json)
+}
+
+async fn media_status(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        Ok(json!(crate::media::status(&a.sys, &cfg, a.demo)))
+    })
+    .await?
+    .map(Json)
+}
+
+/// Has the media server go through its folders again.
+async fn media_rescan(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        if a.demo {
+            return Ok(json!({ "ok": true }));
+        }
+        if !apply::load_config(&a.sys)?.media.enabled {
+            return Err(ApiError::new(StatusCode::CONFLICT, "The media server is switched off. Switch it on and apply first."));
+        }
+        crate::media::rescan(&a.sys).map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        Ok(json!({ "ok": true }))
+    })
+    .await?
+    .map(Json)
+}
 
 async fn s3_status(State(app): State<Arc<App>>) -> Api {
     blocking(&app, |a| -> Result<Value, ApiError> {

@@ -19,7 +19,9 @@ configuration for the ones in Debian and tells them to reload.
 | File sharing | `samba` | generates `smb.conf` |
 | File shares stored in S3 | `rclone` mount (FUSE) under Samba | generates one mount unit per share, keeps the access keys apart from the configuration |
 | IPv6 (optional) | `systemd-networkd`: router advertisements, DHCPv6 prefix delegation | generates the upstream and local network settings and the firewall rules |
-| Device list, Wake-on-LAN | the kernel's neighbour table (`iproute2`), `dnsmasq` leases | merges and remembers the machines it sees, sends the wake signal |
+| Device list, Wake-on-LAN | the kernel's neighbour table (`iproute2`), `dnsmasq` leases, the IEEE vendor list (`ieee-data`) | merges and remembers the machines it sees, names their makers, finds their web pages, sends the wake signal |
+| Media server (DLNA) | `minidlna` | generates `minidlna.conf`, opens it on the chosen networks only |
+| Dynamic DNS | `ddclient` | generates `ddclient.conf`, keeps the passwords apart from the configuration |
 | Captive portal | `nftables` set + redirect | serves the splash page, adds clients to the set |
 | Routing through Tor | `tor` (transparent proxy) + `nftables` redirects | generates `torrc` and the redirect and no-leak rules |
 
@@ -253,11 +255,88 @@ by cable to the same network as the router: not Wi-Fi clients, and not
 machines behind another router. Nothing confirms that a wake signal arrived;
 the machine showing up as online is the confirmation.
 
+**Who made it.** Under each name the list shows the maker of the machine's
+network card, looked up from the first half of its hardware address in the
+IEEE's list as Debian packages it (`ieee-data`; installed with Lignite, or
+fetched quietly at the next apply on a router installed before this). Phones
+and laptops that invent an address for each network have no maker to show and
+are listed as "Private address".
+
+**Find web pages** has the router try the ports a device's own web page
+usually lives on (80, 443, 8080, 8443, 8081, 8000, 8888, 5000, 5001, 9090) on
+every machine that is online, and links to the ones that answer; `lignite
+devices --web` does the same in a shell. A link opens in a new tab and goes
+from your browser straight to the device, so it works from a network your
+firewall rules allow to reach that device. The router only looks when asked,
+only on the machine's own network, and only at those ports.
+
 `tests/sandbox/devices.sh` builds a small network inside a namespace, with the
 far end of each port held by the test, and checks on the wire that the magic
 packet is correct, that a scan finds machines with fixed addresses, that a
-machine which stops answering stays listed, and that nothing leaves on the
-upstream port; it runs on every push and before every release.
+machine which stops answering stays listed, that exactly the usual web ports
+are tried and the open ones reported, and that nothing leaves on the upstream
+port; it runs on every push and before every release.
+
+## Media server
+
+**File sharing → Media server** runs MiniDLNA (Debian's `minidlna` package,
+installed the first time it is switched on). Televisions, consoles and players
+on the networks you choose find it by themselves and play the films, music and
+pictures in its folders.
+
+* It listens on, announces itself on, and is allowed by the firewall from the
+  chosen networks only (TCP 8200, and UDP 1900 for discovery). Never upstream.
+* There are no accounts. Anyone on those networks can play everything in the
+  folders; nobody can change anything through it.
+* Each folder is looked in for everything, or only for music, video or
+  pictures. The folder of a file share works well: copy files in over the
+  network and they appear on players shortly after. **Rescan folders** goes
+  through everything again.
+* Folders have to be on the router's disk and readable by the account
+  `minidlna`; the console says when one is missing or unreadable. A share
+  kept in S3 cannot be served: the server would download every file to read
+  what it is.
+
+`tests/sandbox/media.sh` runs the real MiniDLNA with the generated settings
+behind the generated firewall, plays a television asking who is there, and
+checks that it is answered on the local network and that neither the server
+nor its announcements can be reached or heard upstream.
+
+## Dynamic DNS
+
+**DNS & blocking → Dynamic DNS** keeps a name pointed at the router as your
+provider changes its address, so the router can be found from outside: for a
+WireGuard tunnel home, say. Debian's `ddclient` does the updating (installed
+the first time this is switched on); Lignite writes its settings.
+
+* Services: Cloudflare (an API token for one domain), DuckDNS, No-IP, and any
+  service that takes "dyndns2" updates.
+* The address published is the one on the upstream port, read from the port
+  itself. No outside service is asked what it is. If the router sits behind
+  another router, that address is a private one and publishing it is no use.
+* The password or token is sent to the router once and stored there, readable
+  by root only (`/etc/lignite/secrets/ddns`). It is never shown again and is
+  not part of the configuration, its previews or its exports. `ddclient`'s
+  own settings file, which has to contain it, is readable by root only too.
+  It may not contain a space, a quote (`'`) or a backslash; use the token or
+  update key the service offers instead of an account password.
+* The updater looks at the address every five minutes and contacts the
+  service only when it has changed. The page shows what was last published
+  for each name, and why if the service refused.
+* A name says where the router is and nothing more. What can be reached there
+  is still decided by the firewall rules.
+
+```bash
+lignite ddns status
+```
+
+```bash
+sudo lignite ddns secret NAME
+```
+
+`tests/sandbox/ddns.sh` runs the real `ddclient` with the generated settings
+against a stand-in service over TLS and checks what it sends, that an
+unchanged address is not sent again, and that a changed one is.
 
 ## SSH keys
 
@@ -308,6 +387,13 @@ It runs on every push and before every release.
 
 ## Console extras
 
+* **Adding a network offers its internet rule.** A new local network can reach
+  nothing until a firewall rule allows it. When one is added, the console asks
+  whether to put a rule letting it reach the internet into the draft.
+* **Intrusion detection → Alerts** has a Network column: the local network
+  either end of the alert belongs to (by IPv4 range, or by the IPv6 block the
+  network holds at that moment), "A → B" between two of them, and otherwise
+  the network Suricata saw the packet on.
 * **Networks → Hardware interfaces** lists every network port the machine
   has, including ones no network uses yet (a newly installed card shows up
   here), with driver, MAC, link state and which networks use it.
@@ -424,7 +510,9 @@ the router runs no Node.js.
 ```
 lignite status                 what is applied, what is pending
 lignite interfaces             physical network cards
-lignite devices [--scan NET]   machines on the local networks: reserved, leased, seen
+lignite devices [--scan NET] [--web]
+                               machines on the local networks: reserved, leased, seen;
+                               --web also looks for their web pages
 lignite wake DEVICE            send a Wake-on-LAN signal (name, address or MAC)
 lignite check [FILE]           validate a configuration
 lignite render [--out DIR]     show the files a configuration generates
@@ -435,6 +523,8 @@ lignite passwd                 set the console password
 lignite blocklists             download the DNS blocklists now
 lignite smb-user add NAME      create a file-sharing account
 lignite s3-key set SHARE       store the access key of an S3-backed share
+lignite ddns status            what dynamic DNS last published for each name
+lignite ddns secret NAME       store (or --remove) the password or token of NAME's account
 ```
 
 `--root DIR` makes any command work on a scratch directory, and `--dry-run`
@@ -513,6 +603,18 @@ adjust details on first boot. Known gaps:
 * **Devices and Wake-on-LAN** are tested on a virtual network, not yet on a
   router with real machines. Machines are found by IPv4 only; a scan is
   limited to networks of 254 addresses or fewer.
+* **The media server** has run only in its test (real MiniDLNA, on a virtual
+  network), not on a router and not with a real television. Installing it
+  holds its service back until Lignite's settings are in place; that step has
+  not run on Debian yet.
+* **Dynamic DNS** has run only in its test (real `ddclient` against a
+  stand-in over TLS, with the "dyndns2" protocol). Cloudflare, DuckDNS and
+  No-IP are generated from `ddclient` 3.11's documentation and have not been
+  tried against the services. The address always comes from the upstream
+  port: a router behind another router cannot publish its public address.
+* **Web pages on devices** are looked for over IPv4 and on ten usual ports
+  only; a device with its page elsewhere is not found. Vendor names need
+  Debian's `ieee-data` package.
 * **Captive portal** identifies clients by IPv4 address and redirects plain
   HTTP; it does not implement the RFC 8908 API.
 * **Console TLS** is a self-signed certificate generated on first start.

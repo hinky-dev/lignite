@@ -56,7 +56,7 @@ the API at all proves the change did not lock them out.
 | GET | `/api/firewall/ruleset` | `{text}` — the live `nft list table inet lignite` |
 | GET | `/api/dns/stats` | see `DnsStats` |
 | POST | `/api/dns/refresh` | `{ok, entries, lists:[{url, entries, error}]}` — re-download blocklists |
-| GET | `/api/ids/alerts` | `{alerts:[{time, signature, category, severity, source, destination, protocol, action}]}` |
+| GET | `/api/ids/alerts` | `{alerts:[{time, signature, category, severity, source, destination, protocol, action, network}]}` — `network` names the local network either address belongs to (by IPv4 range, or by the IPv6 block the network holds now), `A → B` between two of them, else the network Suricata captured it on; null when none applies |
 | GET | `/api/vpn/status` | `{tunnels:[{name, interface, publicKey, listenPort, peers:[{publicKey, endpoint, latestHandshake, rxBytes, txBytes}]}]}` |
 | POST | `/api/vpn/keypair` | `{privateKey, publicKey}` — for a new client; the private key is not stored |
 | GET | `/api/portal/sessions` | `{sessions:[{address, secondsLeft}]}` |
@@ -112,6 +112,30 @@ files saved to the share that have not reached the bucket yet; until then they
 exist only on the router. `mounted` in `/api/s3/credentials` is true when the
 share is already applied and its bucket was (re)connected with the new key.
 
+## Dynamic DNS
+
+Names kept pointed at the router's upstream address by `ddclient`. The
+configuration (`ddns`) names accounts and hostnames; the password or token of
+each account is stored apart from it on the router
+(`/etc/lignite/secrets/ddns`, root only) and is never returned.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/ddns/status` | | `{installed, active, interface, stored: string[], hosts: [{host, entry, ipv4, ipv6, result, updated}]}` — `stored`: ids of accounts with a password or token; `result`: ddclient's word for the last attempt (`good`, `badauth`, `nohost`, …); `updated`: Unix seconds of the last accepted update |
+| POST | `/api/ddns/secret` | `{id, secret}` | `{ok, restarted}` — stored at once, independent of any draft; `400` if it is empty, over 256 characters, or contains a space, `'` or `\` |
+| POST | `/api/ddns/secret/delete` | `{id}` | `{ok, removed}` |
+| POST | `/api/ddns/refresh` | | `{ok}` or `409 {error}` — restarts the updater, which checks every name at once |
+
+A stored secret that no account names is removed at the first apply more than
+a day after it was stored.
+
+## Media server
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/media/status` | | `{installed, active, folders: [{path, state}]}` — `state`: `ok`, `missing`, `unreadable` (by the account `minidlna`) or `unknown` (not installed yet, or under `/home`, which the service cannot see) |
+| POST | `/api/media/rescan` | | `{ok}` or `409 {error}` — restarts MiniDLNA, which goes through every folder again |
+
 ## Devices
 
 Machines on the local networks, merged by hardware (MAC) address from three
@@ -121,10 +145,11 @@ that is switched off stays listed.
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/devices` | | `{devices: Device[], settled}` |
+| GET | `/api/devices` | | `{devices: Device[], settled, vendorList, webPorts}` — `vendorList`: the IEEE list of network-card makers is installed; `webPorts`: the ports looked at for web pages |
 | POST | `/api/devices/wake` | `{mac, network?}` | `{ok, mac, networks, sent}` — broadcasts a Wake-on-LAN magic packet |
 | POST | `/api/devices/scan` | `{network?}` | `{ok, networks, skipped, asked, online}` — asks every address of one network, or of every local network of up to 254 addresses (`skipped` names the larger ones); `429` within 10 s of the last scan |
 | POST | `/api/devices/forget` | `{mac}` | `{ok, forgotten}` — a machine still on the network comes back when next seen |
+| POST | `/api/devices/ports` | `{mac?}` | `{ok, checked, ports}` — tries the usual web ports on one machine, or on every machine that is online (at most 64), from the router and on the machine's own network; results appear in `/api/devices`; `429` within 10 s of the last look at every machine |
 
 ```ts
 type Device = {
@@ -137,6 +162,10 @@ type Device = {
   addressing: 'reserved' | 'dhcp' | 'static';  // static: it set the address itself
   leaseExpires: number | null; // null with 'dhcp': the lease has ended
   remembered: boolean;         // can be forgotten
+  vendor: string | null;       // maker of its network card, from the IEEE list Debian packages;
+                               // "Private address" for an address the device invented
+  ports: number[] | null;      // web ports found open; null: not looked at since the service started
+  portsChecked: number | null; // Unix seconds
 };
 ```
 
@@ -251,6 +280,11 @@ type Config = {
                                endpoint?: string;      // non-AWS services only
                                cacheGb: number; uploadDelaySecs: number}}>};
           // with `s3`, files live in the bucket and `path` is unused
+  media: {enabled: boolean;                  // DLNA media server (MiniDLNA), TCP 8200 + SSDP
+          name: string;                      // what players show, up to 64 characters
+          networks: string[];                // local networks it is offered on, at most 8
+          folders: Array<{path: string;      // on the router's disk; not an S3 share
+                          kind: 'all'|'audio'|'video'|'pictures'}>};
   portal: {enabled: boolean; networks: string[]; title: string; message: string;
            sessionMinutes: number; passphrase?: string};
   tor: {scope: 'off'|'networks'|'all';       // which networks go through Tor
@@ -260,6 +294,14 @@ type Config = {
   ipv6: {enabled: boolean;                   // off by default; see "IPv6" in the README
          order?: string[]};                  // local networks first in line for a share of the
                                              // provider's block; the rest follow as listed
+  ddns: {enabled: boolean;                   // dynamic DNS through ddclient
+         entries: Array<{id: string;         // names the stored password or token
+                         provider: 'cloudflare'|'duckdns'|'noip'|'dyndns2';
+                         hostnames: string[];
+                         zone?: string;      // cloudflare: the domain the names are in
+                         login?: string;     // noip, dyndns2: the account name
+                         server?: string;    // dyndns2: host or host:port of the update server
+                         ipv6: boolean}>};   // publish the IPv6 address too (not noip)
 };
 
 type Network = {

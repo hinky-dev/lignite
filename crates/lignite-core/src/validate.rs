@@ -66,6 +66,8 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
     dns(cfg, &mut r);
     ids(cfg, &zone_names, &mut r);
     samba(cfg, &zones, &mut r);
+    media(cfg, &zones, &mut r);
+    ddns(cfg, &zones, &mut r);
     portal(cfg, &zones, &mut r);
     tor(cfg, &zones, &mut r);
     ipv6(cfg, &zones, &mut r);
@@ -91,6 +93,9 @@ fn system(cfg: &Config, r: &mut Report) {
     }
     if [53, PORTAL_PORT, UNBOUND_PORT, 445].contains(&s.admin_port) {
         r.error("system.adminPort", "This port is used by another router service.");
+    }
+    if cfg.media.enabled && [s.admin_port, s.ssh_port].contains(&MEDIA_PORT) {
+        r.error("media.enabled", format!("The media server uses port {MEDIA_PORT}, which the console or SSH is set to. Move that to another port first."));
     }
     let mut seen = HashSet::new();
     for (i, k) in s.ssh_keys.iter().enumerate() {
@@ -548,6 +553,125 @@ fn samba(cfg: &Config, zones: &[Zone], r: &mut Report) {
     }
 }
 
+fn ddns(cfg: &Config, zones: &[Zone], r: &mut Report) {
+    use crate::ddns::{host_for, valid_login, valid_server};
+    let d = &cfg.ddns;
+    if d.enabled && d.entries.is_empty() {
+        r.error("ddns.entries", "Add at least one name to keep up to date.");
+    }
+    if d.enabled && !zones.iter().any(|z| z.kind == ZoneKind::Wan) {
+        r.error("ddns.enabled", "There is no upstream (WAN) network whose address could be published.");
+    }
+    if d.entries.len() > 16 {
+        r.error("ddns.entries", "At most 16 accounts.");
+    }
+    if d.enabled && cfg.tor.router_traffic == RouterTraffic::Tor {
+        r.warn("ddns.enabled", "Dynamic DNS publishes this router's real address under a name, and its updates leave through Tor like the rest of the router's own traffic. That may not be what sending the router's traffic through Tor was for.");
+    }
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    for (i, e) in d.entries.iter().enumerate() {
+        let p = format!("ddns.entries[{i}]");
+        if !valid_id(&e.id) || !ids.insert(e.id.as_str()) {
+            r.error(format!("{p}.id"), "Each account needs its own id: letters, digits, - and _.");
+        }
+        if e.hostnames.is_empty() || e.hostnames.len() > 16 {
+            r.error(format!("{p}.hostnames"), "Give between 1 and 16 names.");
+        }
+        let zone = e.zone.to_ascii_lowercase();
+        if e.provider == DdnsProvider::Cloudflare {
+            if !valid_domain(&zone) || !zone.contains('.') || zone.contains('_') {
+                r.error(format!("{p}.zone"), "Give the domain the names are in, as Cloudflare lists it: example.com.");
+            }
+        } else if !e.zone.is_empty() {
+            r.error(format!("{p}.zone"), "Only Cloudflare takes a domain.");
+        }
+        let needs_login = matches!(e.provider, DdnsProvider::Noip | DdnsProvider::Dyndns2);
+        if needs_login && !valid_login(&e.login) {
+            r.error(format!("{p}.login"), "Give the account name or e-mail address you sign in to the service with.");
+        } else if !needs_login && !e.login.is_empty() {
+            r.error(format!("{p}.login"), "This service is signed in to with a token alone.");
+        }
+        if e.provider == DdnsProvider::Dyndns2 {
+            if !valid_server(&e.server) {
+                r.error(format!("{p}.server"), "Give the service's update server, such as members.dyndns.org, without https:// or a path.");
+            }
+        } else if !e.server.is_empty() {
+            r.error(format!("{p}.server"), "Only the generic service takes a server.");
+        }
+        if e.ipv6 && e.provider == DdnsProvider::Noip {
+            r.error(format!("{p}.ipv6"), "No-IP is only given the IPv4 address.");
+        } else if e.ipv6 && d.enabled && !cfg.ipv6_active() {
+            r.warn(format!("{p}.ipv6"), "IPv6 is not switched on, so there is no IPv6 address to publish for these names.");
+        }
+        for (j, h) in e.hostnames.iter().enumerate() {
+            let hp = format!("{p}.hostnames[{j}]");
+            let host = host_for(e.provider, h);
+            let ok = match e.provider {
+                DdnsProvider::Duckdns => valid_hostname(&host),
+                DdnsProvider::Cloudflare => valid_domain(&host) && !host.contains('_') && (host == zone || host.ends_with(&format!(".{zone}"))),
+                _ => valid_domain(&host) && host.contains('.') && !host.contains('_'),
+            };
+            if !ok {
+                r.error(&hp, match e.provider {
+                    DdnsProvider::Duckdns => "A DuckDNS name is one word, such as myhouse or myhouse.duckdns.org.",
+                    DdnsProvider::Cloudflare => "The name has to be in the domain given: home.example.com for example.com.",
+                    _ => "Give the full name, such as myhouse.ddns.net.",
+                });
+            } else if !names.insert((e.provider == DdnsProvider::Duckdns, host)) {
+                r.error(&hp, "This name is listed twice.");
+            }
+        }
+    }
+}
+
+/// Directories that are never offered to other machines.
+const SYSTEM_DIRS: &[&str] = &["/etc", "/boot", "/proc", "/sys", "/dev", "/run", "/root", "/var/lib/lignite"];
+
+fn media(cfg: &Config, zones: &[Zone], r: &mut Report) {
+    let m = &cfg.media;
+    let name = m.name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name != m.name || name.starts_with('#') || m.name.chars().any(char::is_control) {
+        r.error("media.name", "Give the media server a name of up to 64 characters, as players will show it.");
+    }
+    for (i, z) in m.networks.iter().enumerate() {
+        match zones.iter().find(|x| &x.name == z) {
+            None => r.error(format!("media.networks[{i}]"), format!("Unknown network {z}.")),
+            Some(x) if x.kind == ZoneKind::Wan => r.error(format!("media.networks[{i}]"), "A media server cannot be offered on a WAN network."),
+            _ => {}
+        }
+    }
+    if m.networks.len() > MEDIA_MAX_NETWORKS {
+        r.error("media.networks", format!("The media server can be offered on at most {MEDIA_MAX_NETWORKS} networks."));
+    }
+    if m.enabled && m.networks.is_empty() {
+        r.error("media.networks", "Choose at least one network to offer the media server on.");
+    }
+    if m.enabled && m.folders.is_empty() {
+        r.error("media.folders", "Add at least one folder for the media server to look in.");
+    }
+    if m.folders.len() > 16 {
+        r.error("media.folders", "At most 16 folders.");
+    }
+    let within = |path: &str, dir: &str| path == dir || path.starts_with(&format!("{dir}/"));
+    let mut seen: Vec<&str> = vec![];
+    for (i, f) in m.folders.iter().enumerate() {
+        let p = format!("media.folders[{i}].path");
+        let path = f.path.trim_end_matches('/');
+        if !valid_path(&f.path) || path.is_empty() || f.path.ends_with('/') || f.path.starts_with(' ') || f.path.ends_with(' ') {
+            r.error(p, "Path must be an absolute directory, such as /srv/media, without a trailing slash.");
+        } else if within(path, S3_MOUNT_ROOT) || within(path, S3_CACHE_ROOT) {
+            r.error(p, "Files kept in S3 cannot be served as media: the media server would download every one of them to read what it is.");
+        } else if SYSTEM_DIRS.iter().any(|d| within(path, d)) {
+            r.error(p, "This directory holds system files and cannot be served.");
+        } else if seen.iter().any(|other| within(path, other) || within(other, path)) {
+            r.error(p, "This folder is the same as, inside, or around another one in the list. Each file should be reachable through one folder only.");
+        } else {
+            seen.push(path);
+        }
+    }
+}
+
 fn s3_backing(cfg: &Config, s3: &S3Backing, p: &str, r: &mut Report) {
     // General purpose bucket names: 3–63 of lowercase letters, digits, dots
     // and hyphens, starting and ending with a letter or digit.
@@ -730,6 +854,114 @@ mod tests {
     fn starter_and_demo_are_valid() {
         assert_eq!(errors(&Config::starter("enp1s0f0", "enp1s0f1", "192.168.10.1/24")), Vec::<String>::new());
         assert_eq!(errors(&Config::demo()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn dynamic_dns_settings_are_checked() {
+        let entry = |id: &str, provider: DdnsProvider, hostnames: &[&str]| DdnsEntry { id: id.into(), provider, hostnames: hostnames.iter().map(|h| h.to_string()).collect(), zone: String::new(), login: String::new(), server: String::new(), ipv6: false };
+        let mut c = Config::demo();
+        assert_eq!(errors(&c), Vec::<String>::new());
+        c.ddns.enabled = true;
+        assert!(errors(&c).iter().any(|m| m.starts_with("ddns.entries:")));
+        c.ddns.entries = vec![
+            DdnsEntry { zone: "example.com".into(), ..entry("cf", DdnsProvider::Cloudflare, &["home.example.com", "example.com"]) },
+            entry("duck", DdnsProvider::Duckdns, &["myhouse.duckdns.org", "cabin"]),
+            DdnsEntry { login: "sam@example.org".into(), ..entry("noip", DdnsProvider::Noip, &["myhouse.ddns.net"]) },
+            DdnsEntry { login: "sam".into(), server: "members.dyndns.org".into(), ipv6: false, ..entry("other", DdnsProvider::Dyndns2, &["home.example.net"]) },
+        ];
+        assert_eq!(errors(&c), Vec::<String>::new());
+
+        let broken = |change: &dyn Fn(&mut Config), path: &str| {
+            let mut d = c.clone();
+            change(&mut d);
+            let e = errors(&d);
+            assert!(e.iter().any(|m| m.starts_with(path)), "{path}: {e:?}");
+        };
+        broken(&|d| d.ddns.entries[1].id = "cf".into(), "ddns.entries[1].id:");
+        broken(&|d| d.ddns.entries[0].id = "../x".into(), "ddns.entries[0].id:");
+        broken(&|d| d.ddns.entries[0].hostnames.clear(), "ddns.entries[0].hostnames:");
+        broken(&|d| d.ddns.entries[0].zone = "example".into(), "ddns.entries[0].zone:");
+        broken(&|d| d.ddns.entries[0].hostnames[0] = "home.example.org".into(), "ddns.entries[0].hostnames[0]:");
+        broken(&|d| d.ddns.entries[0].hostnames[0] = "notexample.com".into(), "ddns.entries[0].hostnames[0]:");
+        broken(&|d| d.ddns.entries[0].login = "sam".into(), "ddns.entries[0].login:");
+        broken(&|d| d.ddns.entries[1].hostnames[1] = "my house".into(), "ddns.entries[1].hostnames[1]:");
+        broken(&|d| d.ddns.entries[1].hostnames[1] = "a.b".into(), "ddns.entries[1].hostnames[1]:");
+        broken(&|d| d.ddns.entries[1].hostnames[1] = "MyHouse".into(), "ddns.entries[1].hostnames[1]:");
+        broken(&|d| d.ddns.entries[1].zone = "duckdns.org".into(), "ddns.entries[1].zone:");
+        broken(&|d| d.ddns.entries[2].login = "sam b".into(), "ddns.entries[2].login:");
+        broken(&|d| d.ddns.entries[2].hostnames[0] = "myhouse".into(), "ddns.entries[2].hostnames[0]:");
+        broken(&|d| d.ddns.entries[2].ipv6 = true, "ddns.entries[2].ipv6:");
+        broken(&|d| d.ddns.entries[2].server = "x.example".into(), "ddns.entries[2].server:");
+        broken(&|d| d.ddns.entries[3].server = "https://members.dyndns.org/nic".into(), "ddns.entries[3].server:");
+        broken(&|d| d.ddns.entries[3].hostnames[0] = "a b\nprotocol=x".into(), "ddns.entries[3].hostnames[0]:");
+        broken(&|d| d.networks.retain(|n| n.kind != NetworkKind::Wan), "ddns.enabled:");
+        // A configuration written before dynamic DNS existed still loads.
+        let mut old = serde_json::to_value(Config::demo()).unwrap();
+        old.as_object_mut().unwrap().remove("ddns");
+        assert_eq!(serde_json::from_value::<Config>(old).unwrap().ddns, Ddns::default());
+        // No password or token is ever part of the configuration.
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(!text.contains("password") && !text.contains("token") && !text.contains("secret"));
+    }
+
+    #[test]
+    fn media_server_settings_are_checked() {
+        let folder = |path: &str| MediaFolder { path: path.into(), kind: MediaKind::All };
+        let mut c = Config::demo();
+        assert_eq!(errors(&c), Vec::<String>::new(), "switched off and empty is fine");
+        c.media.enabled = true;
+        let e = errors(&c);
+        assert!(e.iter().any(|m| m.starts_with("media.networks:")) && e.iter().any(|m| m.starts_with("media.folders:")), "{e:?}");
+        c.media.networks = vec!["LAN".into(), "IoT".into()];
+        c.media.folders = vec![folder("/srv/media/films"), MediaFolder { path: "/srv/music".into(), kind: MediaKind::Audio }];
+        assert_eq!(errors(&c), Vec::<String>::new());
+
+        for (bad, why) in [
+            ("srv/media", "absolute"),
+            ("/", "absolute"),
+            ("/srv/media/", "trailing slash"),
+            ("/srv/../etc", "absolute"),
+            ("/srv/a,b", "absolute"),
+            ("/srv/a\nmedia_dir=/etc", "absolute"),
+            ("/etc/ssl", "system files"),
+            ("/root", "system files"),
+            ("/var/lib/lignite", "system files"),
+            ("/srv/lignite/s3/photos", "kept in S3"),
+            ("/var/cache/lignite/s3/photos", "kept in S3"),
+            ("/srv/media", "inside, or around"),
+            ("/srv/media/films/new", "inside, or around"),
+            ("/srv/music", "inside, or around"),
+        ] {
+            let mut d = c.clone();
+            d.media.folders.push(folder(bad));
+            let e = errors(&d);
+            assert!(e.iter().any(|m| m.starts_with("media.folders[2].path:") && m.contains(why)), "{bad:?}: {e:?}");
+        }
+        // A folder whose name only starts like another's is a different folder.
+        let mut d = c.clone();
+        d.media.folders.push(folder("/srv/media/films 2"));
+        d.media.folders.push(folder("/srv/musical"));
+        assert_eq!(errors(&d), Vec::<String>::new());
+
+        for (name, ok) in [("Living room", true), ("Films & música", true), ("", false), (" padded ", false), ("#1", false), ("two\nlines", false), (&"x".repeat(65), false)] {
+            let mut d = c.clone();
+            d.media.name = name.into();
+            assert_eq!(!errors(&d).iter().any(|m| m.starts_with("media.name:")), ok, "{name:?}");
+        }
+        let mut d = c.clone();
+        d.media.networks = vec!["WAN".into(), "Nowhere".into()];
+        let e = errors(&d);
+        assert!(e.iter().any(|m| m.contains("cannot be offered on a WAN")) && e.iter().any(|m| m.contains("Unknown network Nowhere")), "{e:?}");
+        // Nothing else on the router may already hold the media port.
+        let mut d = c.clone();
+        d.system.admin_port = MEDIA_PORT;
+        assert!(errors(&d).iter().any(|m| m.starts_with("media.enabled:")));
+        d.media.enabled = false;
+        assert!(!errors(&d).iter().any(|m| m.starts_with("media.enabled:")), "only while the media server is on");
+        // A configuration written before the media server existed still loads.
+        let mut old = serde_json::to_value(Config::demo()).unwrap();
+        old.as_object_mut().unwrap().remove("media");
+        assert_eq!(serde_json::from_value::<Config>(old).unwrap().media, Media::default());
     }
 
     #[test]

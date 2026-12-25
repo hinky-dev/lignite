@@ -1,10 +1,11 @@
 import { createSignal, For, Index, Show } from 'solid-js';
 import { Plus, RefreshCw, X } from 'lucide-solid';
 import { api, type Counted } from '../api';
-import { cfg, message, toast, update } from '../store';
+import { applied, cfg, message, toast, update } from '../store';
+import { entryProblem, hostResult, newId, providers, secretProblem, splitNames, type DdnsEntry, type DdnsProvider } from '../ddns';
 import { clock, count, dateTime, percent } from '../format';
 import { validIPv4 } from '../topology';
-import { Setting, StringList, Toggle, usePoll, validDomain } from '../ui';
+import { Modal, Setting, StringList, Toggle, usePoll, validDomain } from '../ui';
 
 const domainCheck = (value: string) => (validDomain(value) ? '' : 'Enter a domain name such as ads.example.com.');
 
@@ -22,6 +23,77 @@ function TopList(props: { title: string; items: Counted[]; empty: string }) {
 }
 
 export default function Dns() {
+  // ---- dynamic DNS ----
+  type Account = { index: number | null; entry: DdnsEntry; names: string; secret: string; busy: boolean; error: string };
+  const ddns = () => cfg().ddns;
+  const ddnsLive = usePoll(api.ddnsStatus, 10000);
+  const [account, setAccount] = createSignal<Account | null>(null);
+  const [checking, setChecking] = createSignal(false);
+  /** Ids whose password was stored from this page since it loaded, before the router's own list catches up. */
+  const [justStored, setJustStored] = createSignal<string[]>([]);
+  const isStored = (id: string) => justStored().includes(id) || !!ddnsLive.data()?.stored.includes(id);
+  const ddnsApplied = () => !!applied()?.ddns.enabled;
+  const ddnsState = () => {
+    if (!ddns().enabled) return { text: ddnsApplied() && ddnsLive.data()?.active ? 'Running until you apply' : 'Off', tone: ddnsApplied() ? 'pending' : 'down' };
+    if (!ddnsApplied()) return { text: ddnsLive.data()?.installed === false ? 'Installed from Debian when you apply' : 'Starts when you apply', tone: 'pending' };
+    if (!ddnsLive.data()) return { text: 'Checking…', tone: 'pending' };
+    return ddnsLive.data()!.active ? { text: 'Running', tone: 'up' } : { text: 'Not running', tone: 'down' };
+  };
+  const openAccount = (index: number | null) => {
+    const entry: DdnsEntry = index === null ? { id: newId(ddns().entries.map(e => e.id)), provider: 'duckdns', hostnames: [], ipv6: false } : structuredClone(ddns().entries[index]);
+    setAccount({ index, entry, names: entry.hostnames.join(', '), secret: '', busy: false, error: '' });
+  };
+  const patchAccount = (p: Partial<Account>) => setAccount({ ...account()!, ...p, error: p.error ?? '' });
+  const patchEntry = (p: Partial<DdnsEntry>) => patchAccount({ entry: { ...account()!.entry, ...p } });
+  async function saveAccount(e: SubmitEvent) {
+    e.preventDefault();
+    const state = account()!;
+    const spec = providers[state.entry.provider];
+    // Only what this service uses goes into the configuration.
+    const entry: DdnsEntry = { id: state.entry.id, provider: state.entry.provider, hostnames: splitNames(state.names), ipv6: spec.ipv6 && state.entry.ipv6 };
+    if (spec.zone) entry.zone = (state.entry.zone || '').trim().toLowerCase();
+    if (spec.login) entry.login = (state.entry.login || '').trim();
+    if (spec.server) entry.server = (state.entry.server || '').trim().toLowerCase();
+    const others = ddns().entries.filter((_, i) => i !== state.index).flatMap(x => x.hostnames);
+    let problem = entryProblem(entry, others);
+    if (!problem && (state.secret || !isStored(entry.id))) problem = secretProblem(state.secret) && `${spec.secret}: ${secretProblem(state.secret)}`;
+    if (problem) return patchAccount({ error: problem });
+    if (state.secret) {
+      // The password or token goes straight to the router's own store. It is never part of the draft.
+      patchAccount({ busy: true });
+      try {
+        await api.ddnsSetSecret(entry.id, state.secret);
+        setJustStored([...justStored(), entry.id]);
+      } catch (err) {
+        return patchAccount({ busy: false, secret: '', error: `The router did not store it: ${message(err)}` });
+      }
+    }
+    update(c => {
+      // The first account switches the feature on: adding names and leaving it off is never what was meant.
+      if (state.index === null && !c.ddns.entries.length) c.ddns.enabled = true;
+      if (state.index === null) c.ddns.entries.push(entry); else c.ddns.entries[state.index] = entry;
+    });
+    setAccount(null);
+    void ddnsLive.refresh();
+  }
+  function removeAccount() {
+    const state = account()!;
+    update(c => { c.ddns.entries.splice(state.index!, 1); });
+    setAccount(null);
+  }
+  async function checkNow() {
+    setChecking(true);
+    try {
+      await api.ddnsRefresh();
+      toast('The updater is checking every name now. Results appear here within a minute.');
+      await ddnsLive.refresh();
+    } catch (err) {
+      toast(message(err));
+    } finally {
+      setChecking(false);
+    }
+  }
+
   const stats = usePoll(api.dnsStats, 5000);
   const [refreshing, setRefreshing] = createSignal(false);
   const [list, setList] = createSignal({ name: '', url: '' }), [listError, setListError] = createSignal('');
@@ -184,6 +256,83 @@ export default function Dns() {
           <Show when={!stats.data()?.recent.length}><div class="empty">{stats.data()?.queryLog === false ? 'The query log is off on the running configuration.' : 'No queries recorded yet.'}</div></Show>
         </div>
       </section>
+
+      <section class="surface rule-surface">
+        <div class="section-title">
+          <div class="rule-title"><h2>Dynamic DNS</h2><span class="count-badge">{ddns().entries.reduce((n, e) => n + e.hostnames.length, 0)}</span><span class="up-badge" classList={{ down: ddnsState().tone === 'down', pending: ddnsState().tone === 'pending' }}>{ddnsState().text}</span></div>
+          <div class="title-actions">
+            <Toggle label="Dynamic DNS" checked={ddns().enabled} onChange={v => update(c => { c.ddns.enabled = v; })} />
+            <button class="button primary" onClick={() => openAccount(null)}><Plus size={14} />Add names</button>
+          </div>
+        </div>
+        <div class="media-settings">
+          <p class="section-note">Keeps a name pointed at this router as your provider changes its address, so you can find home from outside: for a VPN, say. The address published is the one on the upstream port{ddnsLive.data()?.interface ? <> (<code>{ddnsLive.data()!.interface}</code>)</> : ''}, read from the port itself; no outside service is asked what it is. A name only says where the router is. Nothing on it becomes reachable that your firewall rules do not allow.</p>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>NAME</th><th>SERVICE</th><th>LAST PUBLISHED</th><th>PASSWORD OR TOKEN</th><th /></tr></thead>
+            <tbody>
+              <Index each={ddns().entries}>
+                {(e, i) => (
+                  <For each={e().hostnames}>
+                    {(host, j) => {
+                      const live = () => (applied()?.ddns.entries.some(x => x.id === e().id && x.hostnames.includes(host)) && ddnsApplied() ? ddnsLive.data()?.hosts.find(h => h.entry === e().id && h.host === host) : undefined);
+                      const state = () => (!ddnsApplied() || !applied()?.ddns.entries.some(x => x.id === e().id && x.hostnames.includes(host)) ? { text: 'Not applied yet', tone: 'pending' } : hostResult(live(), isStored(e().id), !!ddnsLive.data()?.active, Date.now() / 1000));
+                      return (
+                        <tr>
+                          <td><button class="rule-name" onClick={() => openAccount(i)}>{host}{e().provider === 'duckdns' && !host.endsWith('.duckdns.org') ? '.duckdns.org' : ''}</button></td>
+                          <td>{j() === 0 ? <><span class="zone-chip">{providers[e().provider].label}</span><Show when={e().ipv6}><span class="zone-chip spaced">IPv6 too</span></Show></> : <span class="muted-note">same account</span>}</td>
+                          <td><span class="up-badge" classList={{ down: state().tone === 'down', pending: state().tone === 'pending' }}>{state().text}</span></td>
+                          <td>{isStored(e().id) ? 'Stored on the router' : <span class="connection-error">Missing</span>}</td>
+                          <td class="row-actions"><Show when={j() === 0}><button class="text-button" onClick={() => openAccount(i)}>Edit</button></Show></td>
+                        </tr>
+                      );
+                    }}
+                  </For>
+                )}
+              </Index>
+            </tbody>
+          </table>
+          <Show when={!ddns().entries.length}><div class="empty">No names yet. Add one from Cloudflare, DuckDNS, No-IP or another dynamic DNS service.</div></Show>
+        </div>
+        <div class="table-footer">
+          <span>Passwords and tokens are stored on the router, readable only by its administrator account. They are never shown again, and are not part of the configuration or its exports. The updater looks at the address every five minutes and tells the service only when it has changed. If this router sits behind another router, the address on its upstream port is a private one and publishing it is no use.</span>
+          <button class="button" disabled={checking() || !ddnsLive.data()?.active} title="Check every name now instead of at the next round" onClick={checkNow}><RefreshCw size={13} />{checking() ? 'Checking…' : 'Check now'}</button>
+        </div>
+      </section>
+
+      <Show when={account()}>
+        {state => {
+          const spec = () => providers[state().entry.provider];
+          return (
+            <Modal title={state().index === null ? 'Keep names up to date' : 'Edit names'} onClose={() => setAccount(null)} intro="One account with a dynamic DNS service, and the names it keeps pointed at this router.">
+              <form onSubmit={saveAccount}>
+                <div class="form-grid">
+                  <label>Service
+                    <select value={state().entry.provider} disabled={state().index !== null} onChange={e => patchEntry({ provider: e.currentTarget.value as DdnsProvider })}>
+                      <For each={Object.entries(providers)}>{([value, p]) => <option value={value}>{p.label}</option>}</For>
+                    </select>
+                  </label>
+                  <Show when={spec().zone}><label>Domain<input required placeholder="example.com" value={state().entry.zone || ''} onInput={e => patchEntry({ zone: e.currentTarget.value })} /></label></Show>
+                  <Show when={spec().server}><label>Update server<input required placeholder="members.dyndns.org" value={state().entry.server || ''} onInput={e => patchEntry({ server: e.currentTarget.value })} /></label></Show>
+                  <Show when={spec().login}><label>Account name<input required autocomplete="off" placeholder="you@example.org" value={state().entry.login || ''} onInput={e => patchEntry({ login: e.currentTarget.value })} /></label></Show>
+                </div>
+                <label>Names<input required placeholder={spec().placeholder} value={state().names} onInput={e => patchAccount({ names: e.currentTarget.value })} /></label>
+                <p class="section-note">{spec().namesHelp} Separate several with commas.</p>
+                <label>{spec().secret}<input type="password" autocomplete="new-password" placeholder={isStored(state().entry.id) ? 'Stored on the router. Leave empty to keep it.' : ''} value={state().secret} onInput={e => patchAccount({ secret: e.currentTarget.value })} /></label>
+                <p class="section-note">{spec().secretHelp} It is sent to the router once, stored there, and never shown again.</p>
+                <Show when={spec().ipv6}><label class="inspector-check"><input type="checkbox" checked={state().entry.ipv6} onChange={e => patchEntry({ ipv6: e.currentTarget.checked })} />Publish the router’s IPv6 address as well</label></Show>
+                <Show when={state().error}><p class="connection-error" role="alert">{state().error}</p></Show>
+                <div class="modal-actions">
+                  <Show when={state().index !== null}><button type="button" class="button danger" onClick={removeAccount}>Remove</button></Show>
+                  <button type="button" class="button" onClick={() => setAccount(null)}>Cancel</button>
+                  <button type="submit" class="button primary" disabled={state().busy}>{state().busy ? 'Storing…' : state().index === null ? 'Add to draft' : 'Update draft'}</button>
+                </div>
+              </form>
+            </Modal>
+          );
+        }}
+      </Show>
     </>
   );
 }

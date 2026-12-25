@@ -44,9 +44,11 @@ pub struct Config {
     pub vpn: Vpn,
     pub ids: Ids,
     pub samba: Samba,
+    pub media: Media,
     pub portal: Portal,
     pub tor: Tor,
     pub ipv6: Ipv6,
+    pub ddns: Ddns,
 }
 
 impl Default for Config {
@@ -62,9 +64,11 @@ impl Default for Config {
             vpn: Vpn::default(),
             ids: Ids::default(),
             samba: Samba::default(),
+            media: Media::default(),
             portal: Portal::default(),
             tor: Tor::default(),
             ipv6: Ipv6::default(),
+            ddns: Ddns::default(),
         }
     }
 }
@@ -479,6 +483,94 @@ impl Default for Samba {
             discovery: false,
         }
     }
+}
+
+/// Dynamic DNS: names kept pointed at this router's public address as the
+/// provider changes it, so the router can be found from outside (for a VPN
+/// home, say). Updated by `ddclient`. Passwords and tokens are not part of
+/// the configuration: they are stored separately on the router, readable by
+/// root only.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ddns {
+    pub enabled: bool,
+    pub entries: Vec<DdnsEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DdnsEntry {
+    /// Names the stored password or token. Never shown.
+    pub id: String,
+    pub provider: DdnsProvider,
+    /// The names to keep up to date, all with the same account.
+    pub hostnames: Vec<String>,
+    /// Cloudflare: the domain the names are in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub zone: String,
+    /// No-IP and other services: the account name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub login: String,
+    /// Other services: where updates are sent, `host` or `host:port`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server: String,
+    /// Publish the router's IPv6 address as well.
+    #[serde(default)]
+    pub ipv6: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DdnsProvider {
+    Cloudflare,
+    Duckdns,
+    Noip,
+    /// Any service that speaks the common "dyndns2" update protocol.
+    Dyndns2,
+}
+
+/// The port players fetch films, music and pictures from.
+pub const MEDIA_PORT: u16 = 8200;
+/// MiniDLNA listens on at most this many interfaces.
+pub const MEDIA_MAX_NETWORKS: usize = 8;
+
+/// A DLNA media server (MiniDLNA): televisions, consoles and players on the
+/// chosen networks find it by themselves and play what is in its folders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Media {
+    pub enabled: bool,
+    /// The name players show for it.
+    pub name: String,
+    /// Zones the media server is offered on.
+    pub networks: Vec<String>,
+    pub folders: Vec<MediaFolder>,
+}
+
+impl Default for Media {
+    fn default() -> Self {
+        Self { enabled: false, name: "Lignite".into(), networks: vec![], folders: vec![] }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFolder {
+    /// Directory on the router.
+    pub path: String,
+    /// What to look for in it.
+    #[serde(default)]
+    pub kind: MediaKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    #[default]
+    All,
+    Audio,
+    Video,
+    Pictures,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

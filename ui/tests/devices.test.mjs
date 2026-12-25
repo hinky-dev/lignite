@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { addressFrom, ago, deviceStatus, nextSort, sortDevices } from '../src/devices.ts';
+import { portsNote, webLink } from '../src/devices.ts';
 
 const device = (over = {}) => ({ online: false, lastSeen: null, addressing: 'static', leaseExpires: null, ...over });
 
@@ -62,4 +63,22 @@ test('a column header cycles ascending, descending, off', () => {
   assert.deepEqual(nextSort(up, 'network'), { key: 'network', descending: true });
   assert.equal(nextSort(nextSort(up, 'network'), 'network'), null);
   assert.deepEqual(nextSort(up, 'name'), { key: 'name', descending: false });
+});
+
+test('an open web port becomes a link to the device, and nothing else can', () => {
+  assert.deepEqual(webLink('192.168.11.20', 80), { href: 'http://192.168.11.20/', label: '80', secure: false });
+  assert.deepEqual(webLink('192.168.11.20', 443), { href: 'https://192.168.11.20/', label: '443', secure: true });
+  assert.equal(webLink('192.168.11.20', 8080).href, 'http://192.168.11.20:8080/');
+  assert.equal(webLink('192.168.11.20', 8443).href, 'https://192.168.11.20:8443/');
+  assert.equal(webLink('192.168.11.20', 5001).href, 'https://192.168.11.20:5001/');
+  for (const bad of [null, '', 'example.com', '192.168.11.20/path', '192.168.11.20@evil.example', '192.168.11', '192.168.11.256', 'javascript:alert(1)', '1.2.3.4:80'])
+    assert.equal(webLink(bad, 80), null, String(bad));
+  for (const port of [0, -1, 70000, 80.5, NaN]) assert.equal(webLink('192.168.11.20', port), null, String(port));
+});
+
+test('the web pages column says why it is empty', () => {
+  assert.equal(portsNote({ online: true, ports: null }), 'Not looked at');
+  assert.equal(portsNote({ online: false, ports: null }), '—');
+  assert.equal(portsNote({ online: true, ports: [] }), 'None found');
+  assert.equal(portsNote({ online: true, ports: [80] }), '');
 });

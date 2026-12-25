@@ -42,7 +42,7 @@ export default function Ids() {
         <div class="section-title"><div class="rule-title"><h2>Alerts</h2><span class="count-badge">{alerts.data()?.alerts.length ?? 0}</span></div><span class="tiny-tag">OBSERVED</span></div>
         <div class="table-scroll limited">
           <table>
-            <thead><tr><th>TIME</th><th>SEVERITY</th><th>SIGNATURE</th><th>SOURCE</th><th>DESTINATION</th><th>PROTOCOL</th><th>ACTION</th></tr></thead>
+            <thead><tr><th>TIME</th><th>SEVERITY</th><th>SIGNATURE</th><th>NETWORK</th><th>SOURCE</th><th>DESTINATION</th><th>PROTOCOL</th><th>ACTION</th></tr></thead>
             <tbody>
               <For each={alerts.data()?.alerts || []}>
                 {a => (
@@ -50,6 +50,7 @@ export default function Ids() {
                     <td><code>{clock(a.time)}</code></td>
                     <td><span class="zone-chip" classList={{ 'sev-high': a.severity <= 1 }}>{severity(a.severity)}</span></td>
                     <td><span class="rule-name plain">{a.signature}</span><small class="host-address">{a.category}</small></td>
+                    <td>{a.network ? <span class="zone-chip">{a.network}</span> : <span class="muted-note">—</span>}</td>
                     <td><code>{a.source}</code></td>
                     <td><code>{a.destination}</code></td>
                     <td>{a.protocol}</td>

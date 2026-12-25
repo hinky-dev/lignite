@@ -250,6 +250,10 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
             bail!("there is no account named {account} on this router, so the SSH key for it cannot be used. Choose an existing account for the key, or create the account first (`adduser {account}`)");
         }
     }
+    // The list of who makes which network cards, for the Devices page. It is
+    // only data, and nothing depends on it: a failure to fetch it is not a
+    // reason to refuse a configuration.
+    ensure_vendor_list(sys);
     // Optional features bring their packages with them the first time they
     // are used. The firewall names Tor's account, so that one has to be
     // installed before the ruleset is even checked.
@@ -258,6 +262,25 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
     }
     if cfg.samba.enabled && cfg.samba.shares.iter().any(|s| s.s3.is_some()) {
         ensure_packages(sys, "rclone", &["rclone", "fuse3"])?;
+    }
+    // Debian starts a service the moment its package is installed, with the
+    // package's stock settings: MiniDLNA's announce it on every interface,
+    // the upstream one included. These two are held back until Lignite's
+    // settings are in place: a unit cannot be started while it is masked.
+    let held = |program: &str, package: &str, unit: &str| -> Result<()> {
+        if sys.has(program) {
+            return Ok(());
+        }
+        let _ = sys.run("systemctl", &["mask", "--runtime", "--quiet", unit]);
+        let installed = ensure_packages(sys, program, &[package]);
+        let _ = sys.run("systemctl", &["unmask", "--runtime", "--quiet", unit]);
+        installed
+    };
+    if cfg.media.enabled {
+        held(crate::media::PROGRAM, crate::media::PACKAGE, render::MINIDLNA_UNIT)?;
+    }
+    if cfg.ddns.enabled {
+        held(crate::ddns::PROGRAM, crate::ddns::PACKAGE, lignite_core::ddns::DDCLIENT_UNIT)?;
     }
     if cfg.samba.enabled && cfg.samba.discovery {
         ensure_packages(sys, "avahi-daemon", &["avahi-daemon"])?;
@@ -319,6 +342,28 @@ fn ensure_packages(sys: &Sys, program: &str, packages: &[&str]) -> Result<()> {
         bail!("{names} is not installed and could not be installed automatically ({}). Run `apt-get install {names}` on the router, then apply again.", out.reason());
     }
     Ok(())
+}
+
+/// Fetches the IEEE's list of network-card makers from Debian if it is not
+/// there. One quiet attempt a day: a router that cannot reach Debian should
+/// not spend every apply finding that out again.
+fn ensure_vendor_list(sys: &Sys) {
+    const TRIED: &str = "/var/lib/lignite/vendor-list-tried";
+    if !sys.exec || crate::oui::Vendors::installed(sys) {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let last: u64 = sys.read(TRIED).and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+    if now.saturating_sub(last) < 86_400 {
+        return;
+    }
+    let _ = sys.mkdir("/var/lib/lignite", 0o755);
+    let _ = sys.write(TRIED, &format!("{now}\n"), 0o644);
+    err!("apply: installing {} from Debian, to name the makers of devices", crate::oui::PACKAGE);
+    let out = sys.run("env", &["DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-q", "--no-install-recommends", crate::oui::PACKAGE]);
+    if !out.ok {
+        err!("apply: {} could not be installed ({}); devices will be listed without their makers", crate::oui::PACKAGE, out.reason());
+    }
 }
 
 /// Files and directories services expect to exist before they start.
@@ -494,6 +539,31 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
             }
         }
     }
+    // Dynamic DNS: ddclient's settings hold the passwords and tokens, so they
+    // are written here rather than rendered with the other files.
+    let mut ddns_changed = false;
+    let mut ddns_ready = false;
+    if cfg.ddns.enabled {
+        match crate::ddns::write_conf(sys, cfg) {
+            Ok((file_changed, missing)) => {
+                ddns_changed = file_changed;
+                ddns_ready = missing.len() < cfg.ddns.entries.len();
+                if file_changed {
+                    run.note(format!("wrote {}", lignite_core::ddns::DDCLIENT_CONF));
+                }
+                for e in cfg.ddns.entries.iter().filter(|e| missing.contains(&e.id)) {
+                    run.note(format!("dynamic DNS: no password or token is stored for {}, so it is not being updated. Enter it on the DNS page", e.hostnames.join(", ")));
+                }
+            }
+            Err(e) => {
+                run.ok = false;
+                run.note(format!("could not write {}: {e}", lignite_core::ddns::DDCLIENT_CONF));
+            }
+        }
+    }
+    for id in crate::ddns::forget_orphans(sys, cfg) {
+        run.note(format!("dynamic DNS: removed the stored password of the deleted account {id}"));
+    }
     for tunnel in &cfg.vpn.wireguard {
         // systemd-networkd reads the netdev (and the key it names) as its own user.
         let netdev = format!("{}/{}{}.netdev", render::NETWORKD_DIR, render::NETWORKD_PREFIX, tunnel.interface);
@@ -602,6 +672,21 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
     }
     if announce || sys.has("wsdd2") {
         run.unit("wsdd2.service", announce, changed.contains(&Subsystem::Discovery));
+    }
+    // Dynamic DNS runs only while there is something it can sign in for.
+    if cfg.ddns.enabled || sys.has(crate::ddns::PROGRAM) {
+        run.unit(lignite_core::ddns::DDCLIENT_UNIT, cfg.ddns.enabled && ddns_ready, ddns_changed);
+    }
+    // The media server. Its unit only exists once its package does.
+    if cfg.media.enabled || sys.has(crate::media::PROGRAM) {
+        run.unit(render::MINIDLNA_UNIT, cfg.media.enabled, changed.contains(&Subsystem::Media));
+    }
+    if cfg.media.enabled {
+        for folder in &cfg.media.folders {
+            if let Some(note) = crate::media::folder_note(&folder.path, crate::media::folder_state(sys, &folder.path)) {
+                run.note(note);
+            }
+        }
     }
     if cfg.ids.enabled {
         let have_rules = sys.exists("/var/lib/suricata/rules/suricata.rules");
@@ -763,7 +848,7 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
             run.unit(&name, false, false);
         }
     }
-    for unit in ["suricata.service", "smbd.service", "dnsmasq.service", "unbound.service", render::TOR_UNIT] {
+    for unit in ["suricata.service", "smbd.service", render::MINIDLNA_UNIT, lignite_core::ddns::DDCLIENT_UNIT, "dnsmasq.service", "unbound.service", render::TOR_UNIT] {
         run.unit(unit, false, false);
     }
     let _ = sys.run("nft", &["delete", "table", "inet", "lignite"]);

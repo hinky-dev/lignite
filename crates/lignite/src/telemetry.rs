@@ -392,6 +392,56 @@ pub struct Alert {
     pub destination: String,
     pub protocol: String,
     pub action: String,
+    /// The local network the alert concerns, when one can be named: the
+    /// network either address belongs to, else the one Suricata captured it
+    /// on. `A → B` when the two ends are on different local networks.
+    pub network: Option<String>,
+    #[serde(skip)]
+    src_ip: String,
+    #[serde(skip)]
+    dest_ip: String,
+    /// The interface Suricata captured the packet on, and its VLAN tag.
+    #[serde(skip)]
+    in_iface: String,
+    #[serde(skip)]
+    vlan: Option<u64>,
+}
+
+/// Fills in each alert's `network`. `public6` is each interface's public
+/// IPv6 addresses with prefix length, which is how an IPv6 address is told
+/// apart: the block a network holds comes from the provider and changes.
+pub fn name_networks(alerts: &mut [Alert], cfg: &Config, public6: &HashMap<String, Vec<String>>) {
+    use std::net::IpAddr;
+    let zones = cfg.zones();
+    let local: Vec<&lignite_core::config::Zone> = zones.iter().filter(|z| z.kind != ZoneKind::Wan).collect();
+    // (network bits, prefix length) of every block held by a local network.
+    let blocks: Vec<(&str, u128, u32)> = local
+        .iter()
+        .flat_map(|z| public6.get(&z.ifname).into_iter().flatten().map(move |a| (z.name.as_str(), a)))
+        .filter_map(|(name, a)| {
+            let (addr, len) = a.split_once('/')?;
+            let len: u32 = len.parse().ok().filter(|l| (1..=128).contains(l))?;
+            let bits = u128::from(addr.parse::<std::net::Ipv6Addr>().ok()?);
+            Some((name, bits >> (128 - len), len))
+        })
+        .collect();
+    let home = |ip: &str| -> Option<&str> {
+        match ip.parse::<IpAddr>().ok()? {
+            IpAddr::V4(v4) => local.iter().find(|z| z.cidr.is_some_and(|c| c.contains(v4))).map(|z| z.name.as_str()),
+            IpAddr::V6(v6) => blocks.iter().find(|(_, bits, len)| u128::from(v6) >> (128 - len) == *bits).map(|(name, _, _)| *name),
+        }
+    };
+    for a in alerts {
+        // A tagged packet seen on a port belongs to that tag's network, not
+        // to the untagged network on the same port.
+        let tagged = cfg.networks.iter().find(|n| a.vlan.is_some() && n.interface == a.in_iface && n.vlan.map(u64::from) == a.vlan);
+        let captured_on = tagged.or_else(|| cfg.networks.iter().find(|n| n.ifname() == a.in_iface)).map(|n| n.name.as_str());
+        a.network = match (home(&a.src_ip), home(&a.dest_ip)) {
+            (Some(from), Some(to)) if from != to => Some(format!("{from} → {to}")),
+            (Some(one), _) | (None, Some(one)) => Some(one.to_string()),
+            (None, None) => captured_on.map(str::to_string),
+        };
+    }
 }
 
 /// The newest alerts from the tail of Suricata's EVE log.
@@ -417,6 +467,11 @@ pub fn parse_alerts(text: &str, limit: usize) -> Vec<Alert> {
                 destination: end("dest_ip", "dest_port"),
                 protocol: text(&v["proto"]),
                 action: text(&v["alert"]["action"]),
+                network: None,
+                src_ip: text(&v["src_ip"]),
+                dest_ip: text(&v["dest_ip"]),
+                in_iface: text(&v["in_iface"]),
+                vlan: v["vlan"].as_array().and_then(|tags| tags.first()).and_then(Value::as_u64),
             }
         })
         .collect();
@@ -424,7 +479,49 @@ pub fn parse_alerts(text: &str, limit: usize) -> Vec<Alert> {
     out
 }
 
-pub fn alerts(sys: &Sys, limit: usize) -> Vec<Alert> {
+pub fn alerts(sys: &Sys, cfg: Option<&Config>, limit: usize) -> Vec<Alert> {
+    let mut alerts = read_alerts(sys, limit);
+    if let Some(cfg) = cfg {
+        name_networks(&mut alerts, cfg, &addresses6(sys));
+    }
+    alerts
+}
+
+/// Seconds since 1970 as `2026-12-25T18:23:22+0000`, the shape Suricata writes.
+fn utc_timestamp(secs: u64) -> String {
+    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
+    // Days to a calendar date (Howard Hinnant's civil-from-days).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}+0000", rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// A few invented alerts, so the demo's table has something in it.
+pub fn demo_alerts(cfg: &Config) -> Vec<Alert> {
+    let line = |ago: u64, sig: &str, category: &str, severity: u8, src: &str, dst: &str, iface: &str| {
+        let t = utc_timestamp(now().saturating_sub(ago));
+        format!(r#"{{"timestamp":"{t}","event_type":"alert","src_ip":"{src}","src_port":51844,"dest_ip":"{dst}","dest_port":443,"proto":"TCP","in_iface":"{iface}","alert":{{"signature":"{sig}","category":"{category}","severity":{severity},"action":"allowed"}}}}"#)
+    };
+    let log = [
+        line(40, "SURICATA STREAM Packet with invalid ack", "Generic Protocol Command Decode", 3, "2001:db8:24:1:59bf:fee:fa8b:80f6", "2607:6bc0::10", "enp1s0f1"),
+        line(900, "ET INFO Observed DNS over HTTPS domain", "Potentially Bad Traffic", 2, "192.168.20.104", "104.16.248.249", "enp1s0f0"),
+        line(4200, "ET SCAN Suspicious inbound to mySQL port 3306", "Attempted Information Leak", 2, "192.168.30.101", "192.168.10.20", "enp1s0f1.30"),
+        line(9000, "ET DROP Dshield Block Listed Source group 1", "Misc Attack", 2, "198.51.100.77", "203.0.113.24", "enp1s0f0"),
+    ]
+    .join("\n");
+    let mut alerts = parse_alerts(&log, 50);
+    let blocks: HashMap<String, Vec<String>> = [("enp1s0f1".to_string(), vec!["2001:db8:24:1::1/64".to_string()])].into();
+    name_networks(&mut alerts, cfg, &blocks);
+    alerts
+}
+
+fn read_alerts(sys: &Sys, limit: usize) -> Vec<Alert> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(sys.path(EVE_PATH)) else { return vec![] };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -442,6 +539,41 @@ pub fn alerts(sys: &Sys, limit: usize) -> Vec<Alert> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_times_the_way_suricata_does() {
+        assert_eq!(utc_timestamp(0), "1970-01-01T00:00:00+0000");
+        assert_eq!(utc_timestamp(951_782_400), "2000-02-29T00:00:00+0000");
+        assert_eq!(utc_timestamp(1_798_223_002), "2026-12-25T18:23:22+0000");
+        let demo = demo_alerts(&Config::demo());
+        assert_eq!(demo.iter().map(|a| a.network.as_deref()).collect::<Vec<_>>(), [Some("LAN"), Some("Guest"), Some("IoT → LAN"), Some("WAN")]);
+    }
+
+    #[test]
+    fn names_the_network_an_alert_concerns() {
+        let eve = |src: &str, dst: &str, iface: &str, vlan: &str| format!(r#"{{"timestamp":"t","event_type":"alert","src_ip":"{src}","src_port":1,"dest_ip":"{dst}","dest_port":443,"proto":"TCP","in_iface":"{iface}"{vlan},"alert":{{"signature":"s","category":"c","severity":3,"action":"allowed"}}}}"#);
+        let log = [
+            eve("2600:1700:291:353f:59bf:fee:fa8b:80f6", "2607:6bc0::10", "enp1s0f1", ""), // a LAN device by its IPv6 block
+            eve("192.168.20.55", "93.184.216.34", "enp1s0f0", ""),                        // a Guest device by IPv4, though captured upstream
+            eve("192.168.10.20", "192.168.30.7", "enp1s0f1", ""),                         // between two local networks
+            eve("198.51.100.9", "203.0.113.24", "enp1s0f0", ""),                          // neither end local: where it was captured
+            eve("fe80::1", "ff02::1", "enp1s0f1", r#","vlan":[30]"#),                     // link-local on a tagged network
+            eve("198.51.100.9", "203.0.113.24", "", ""),                                  // inline mode records no interface
+            eve("2600:1700:291:3540::1", "2607:6bc0::10", "", ""),                        // an IPv6 address in nobody's block
+        ]
+        .join("\n");
+        let mut alerts = parse_alerts(&log, 50);
+        assert_eq!(alerts.len(), 7);
+        let cfg = Config::demo();
+        let blocks: HashMap<String, Vec<String>> = [("enp1s0f1".to_string(), vec!["2600:1700:291:353f::1/64".to_string()]), ("enp1s0f0".to_string(), vec!["2600:1700:291:3530::49/128".to_string()])].into();
+        name_networks(&mut alerts, &cfg, &blocks);
+        let named: Vec<Option<&str>> = alerts.iter().map(|a| a.network.as_deref()).collect();
+        assert_eq!(named, [Some("LAN"), Some("Guest"), Some("LAN → IoT"), Some("WAN"), Some("IoT"), None, None]);
+        // Nothing but the name is added to what the console receives.
+        let json = serde_json::to_value(&alerts[0]).unwrap();
+        assert_eq!(json["network"], "LAN");
+        assert!(json.get("in_iface").is_none() && json.get("src_ip").is_none());
+    }
 
     #[test]
     fn reads_all_three_load_averages() {

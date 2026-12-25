@@ -28,6 +28,29 @@ export function addressFrom(device: DeviceLike): string {
   return 'Set on the device';
 }
 
+/** Ports that speak TLS by habit; the rest are tried as plain http. */
+const SECURE_PORTS = new Set([443, 8443, 5001]);
+
+/**
+ * Where a device's own web page is, for a port found open on it. The address
+ * comes from the router and is only used if it is a plain IPv4 address, so
+ * nothing else can end up in a link.
+ */
+export function webLink(address: string | null, port: number): { href: string; label: string; secure: boolean } | null {
+  const parts = (address || '').split('.');
+  const plain = parts.length === 4 && parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+  if (!plain || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const secure = SECURE_PORTS.has(port);
+  const usual = port === (secure ? 443 : 80);
+  return { href: `${secure ? 'https' : 'http'}://${address}${usual ? '' : `:${port}`}/`, label: String(port), secure };
+}
+
+/** What the web pages column says when there are no links to show. */
+export function portsNote(device: { online: boolean; ports: number[] | null }): string {
+  if (device.ports === null) return device.online ? 'Not looked at' : '—';
+  return device.ports.length ? '' : 'None found';
+}
+
 export type SortKey = 'name' | 'address' | 'network' | 'status';
 export type Sort = { key: SortKey; descending: boolean } | null;
 type Sortable = DeviceLike & { mac: string; name: string | null; address: string | null; zone: string | null };
