@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# End-to-end test for SSH keys added in the console.
+#
+# Lets Lignite generate the key files and the SSH server setting from a
+# configuration, then starts a real OpenSSH server that reads keys only from
+# what Lignite generated, and logs in to it with real keys. It checks that
+#   - a key added in the configuration logs in, Ed25519 and RSA alike;
+#   - a key that was not added does not;
+#   - a pasted line carrying options (a command to run) is refused outright,
+#     and never reaches a file;
+#   - removing a key stops it working at the next login, with no reload.
+#
+#   tests/sandbox/ssh.sh [path/to/lignite]
+#
+# Needs sshd, ssh, ssh-keygen and python3. Runs as any user (the server then
+# accepts logins for that user only) and touches nothing outside a scratch
+# directory; the server listens on 127.0.0.1 only. As root, SSH_TEST_USER names
+# the account to log in to (root's own is often locked against logins). Exits
+# 77 when the machine cannot run it (or 1 with SANDBOX_REQUIRED=1, for CI).
+
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LIGNITE="$(realpath "${1:-$HERE/../../target/debug/lignite}")"
+[ -x "$LIGNITE" ] || { echo "lignite binary not found at $LIGNITE" >&2; exit 2; }
+
+annotate() {  # annotate <level> <title> <text> — readable without signing in to GitHub
+  [ "${GITHUB_ACTIONS:-}" = "true" ] || return 0
+  local text="${3//'%'/%25}"; text="${text//$'\r'/}"; text="${text//$'\n'/%0A}"
+  echo "::$1 title=$2::$text"
+}
+skip() { echo "skipped: $1"; annotate error "ssh sandbox" "skipped: $1"; [ "${SANDBOX_REQUIRED:-0}" = 1 ] && exit 1; exit 77; }
+
+SSHD="$(command -v sshd || true)"; [ -n "$SSHD" ] || SSHD="$(ls /usr/sbin/sshd /usr/bin/sshd 2>/dev/null | head -n1)"
+[ -n "$SSHD" ] && [ -x "$SSHD" ] || skip "sshd is not installed"
+for tool in ssh ssh-keygen python3; do command -v "$tool" >/dev/null || skip "$tool is not installed"; done
+
+# The server checks that nobody else could have written the key files or any
+# directory above them, which rules out /tmp. A per-user runtime directory, or
+# /run for root, passes that check the way /etc/ssh does on a router.
+BASE=""
+for candidate in "${XDG_RUNTIME_DIR:-}" /run "$HOME"; do
+  [ -n "$candidate" ] && [ -d "$candidate" ] && [ -w "$candidate" ] && { BASE="$candidate"; break; }
+done
+[ -n "$BASE" ] || skip "no directory the SSH server would trust for key files"
+WORK="$(mktemp -d "$BASE/lignite-ssh.XXXXXX")"; R="$WORK/root"; REPORT="$WORK/report.txt"
+ME="${SSH_TEST_USER:-$(id -un)}"; PORT=22622; FAILED=0; SERVER=""
+getent passwd "$ME" >/dev/null || skip "there is no account named $ME"
+# The server drops privileges into this directory when it runs as root.
+[ "$(id -u)" -eq 0 ] && mkdir -p /run/sshd
+KEYS="$R/etc/ssh/lignite-authorized-keys"
+cleanup() {
+  local status=$?
+  [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
+  if [ -s "$REPORT" ]; then
+    annotate notice "ssh sandbox results" "$(cat "$REPORT")"
+    [ "$status" -ne 0 ] && annotate error "ssh sandbox failures" "$(grep -E 'FAIL|rror' "$REPORT" || echo "exited with status $status before any check failed")"
+  else
+    annotate error "ssh sandbox" "no results were produced (exit status $status)"
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+exec > >(tee -a "$REPORT") 2>&1
+
+check() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then printf '    ok    %s\n' "$label"; else printf '    FAIL  %s\n' "$label"; FAILED=1; fi; }
+refute() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then printf '    FAIL  %s\n' "$label"; FAILED=1; else printf '    ok    %s\n' "$label"; fi; }
+lignite() { "$LIGNITE" --root "$R" "$@"; }
+# Sets system.sshKeys from "name|keyfile-or-literal" arguments, for the current user.
+set_keys() {
+  python3 -I - "$R/etc/lignite/config.json" "$ME" "$@" <<'PY'
+import json, os, sys
+path, user, entries = sys.argv[1], sys.argv[2], sys.argv[3:]
+cfg = json.load(open(path))
+keys = []
+for entry in entries:
+    name, value = entry.split("|", 1)
+    if os.path.exists(value):
+        kind, blob = open(value).read().split()[:2]
+        value = f"{kind} {blob}"
+    keys.append({"name": name, "user": user, "key": value})
+cfg["system"]["sshKeys"] = keys
+json.dump(cfg, open(path, "w"))
+PY
+}
+login() {  # login <private key>: runs a command on the test server with that key and no other
+  ssh -i "$1" -p "$PORT" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o PreferredAuthentications=publickey \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8 -F /dev/null \
+      "$ME@127.0.0.1" 'echo lignite-ssh-ok' 2>/dev/null | grep -qx lignite-ssh-ok
+}
+
+echo "== keys and a configuration"
+for k in laptop other host; do ssh-keygen -q -t ed25519 -N "" -C "$k@test" -f "$WORK/$k"; done
+ssh-keygen -q -t rsa -b 3072 -N "" -C "old@test" -f "$WORK/rsa"
+lignite --dry-run init --wan eth0 --lan eth1 >/dev/null || { echo "    FAIL  lignite init"; exit 1; }
+set_keys "Work laptop|$WORK/laptop.pub" "Old RSA key|$WORK/rsa.pub"
+check "the configuration with two keys is valid" lignite check
+check "apply writes the files" lignite --dry-run apply --yes
+check "one key file, named after the account" test "$(ls "$KEYS")" = "$ME"
+check "it holds both keys and nothing else" test "$(grep -vc '^#' "$KEYS/$ME")" = 2
+check "every line starts with a key type" sh -c "! grep -v '^#' '$KEYS/$ME' | grep -vqE '^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/=]+ [A-Za-z0-9 ]+\$'"
+check "the file is not writable by anyone but its owner" test "$(stat -c %a "$KEYS/$ME")" = 644
+# The scratch directory is private to whoever runs the test; the account logging in must be able to reach its key file.
+chmod 755 "$WORK" "$R" "$R/etc" "$R/etc/ssh" "$KEYS" 2>/dev/null
+check "the server setting adds Lignite's directory to the usual files" grep -qx "AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/lignite-authorized-keys/%u" "$R/etc/ssh/sshd_config.d/10-lignite.conf"
+
+echo "== a real SSH server reading only what Lignite generated"
+# Lignite's own setting, with its directory moved into the scratch root and the
+# home-directory files left out, so a login can only succeed through Lignite's file.
+OURS="$(awk '/^AuthorizedKeysFile/{print $NF}' "$R/etc/ssh/sshd_config.d/10-lignite.conf")"
+SETTING="AuthorizedKeysFile ${OURS/#\/etc\/ssh\/lignite-authorized-keys/$KEYS}"
+cat >"$WORK/sshd_config" <<CONF
+Port $PORT
+ListenAddress 127.0.0.1
+HostKey $WORK/host
+PidFile $WORK/sshd.pid
+UsePAM no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+PermitRootLogin yes
+StrictModes yes
+$SETTING
+CONF
+# Newer servers shut out an address for a while after failed logins. This test
+# fails logins on purpose, so that is switched off where the server knows the option.
+"$SSHD" -t -f "$WORK/sshd_config" -o PerSourcePenalties=no 2>/dev/null && echo "PerSourcePenalties no" >>"$WORK/sshd_config"
+check "the server accepts its configuration" "$SSHD" -t -f "$WORK/sshd_config"
+check "and will read keys from Lignite's directory" sh -c "'$SSHD' -T -f '$WORK/sshd_config' 2>/dev/null | grep -qix 'authorizedkeysfile $KEYS/%u'"
+"$SSHD" -D -e -f "$WORK/sshd_config" >"$WORK/sshd.log" 2>&1 & SERVER=$!
+for _ in $(seq 40); do ssh-keyscan -p "$PORT" 127.0.0.1 >/dev/null 2>&1 && break; sleep 0.25; done
+
+echo "== logging in"
+check "the key added in the configuration logs in" login "$WORK/laptop"
+check "so does the RSA key" login "$WORK/rsa"
+refute "a key that was not added does not" login "$WORK/other"
+
+echo "== a pasted line that is more than a key"
+set_keys "Work laptop|$WORK/laptop.pub" "Sneaky|command=\"touch $WORK/pwned\" $(cut -d' ' -f1,2 "$WORK/other.pub")"
+refute "options in front of a key are refused by the configuration check" lignite check
+refute "and the configuration is not applied" lignite --dry-run apply --yes
+refute "nothing about it reached the key file" grep -q "command=" "$KEYS/$ME"
+refute "and the key behind it still cannot log in" login "$WORK/other"
+refute "nor run its command" test -e "$WORK/pwned"
+set_keys "Work laptop|$WORK/laptop.pub" "Private by mistake|$(head -n1 "$WORK/other")"
+refute "a private key pasted by mistake is refused" lignite check
+check "and the check says what it is" sh -c "'$LIGNITE' --root '$R' check 2>&1 | grep -q 'That is a private key'"
+
+echo "== removing a key"
+set_keys "Old RSA key|$WORK/rsa.pub"
+check "apply with the laptop's key removed" lignite --dry-run apply --yes
+refute "the removed key stops working at the next login, with no reload" login "$WORK/laptop"
+check "the key that is still listed keeps working" login "$WORK/rsa"
+set_keys
+check "apply with no keys left" lignite --dry-run apply --yes
+refute "the key file is gone" test -e "$KEYS/$ME"
+refute "and so is the server setting" test -e "$R/etc/ssh/sshd_config.d/10-lignite.conf"
+refute "nothing logs in any more" login "$WORK/rsa"
+
+echo
+if [ "$FAILED" -eq 0 ]; then echo "ssh sandbox: all checks passed"; else echo "ssh sandbox: FAILURES above"; echo "--- server log:"; tail -15 "$WORK/sshd.log"; fi
+sleep 0.2
+exit "$FAILED"

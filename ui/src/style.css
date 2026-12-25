@@ -53,6 +53,10 @@
 @media (prefers-reduced-motion:reduce){.meter-fill{transition:none}}
 .ipv6-note{margin:0 22px 14px}
 .make-first{margin-left:14px}
+.fingerprint{font-size:9px;word-break:break-all}
+.footer-note{padding:0 22px 6px;font-size:10px}
+.key-paste{font-family:monospace;font-size:11px!important;word-break:break-all}
+.empty svg{vertical-align:-3px;margin-right:6px}
 .update-now{font-size:11px;color:#55634c;font-variant-numeric:tabular-nums;margin:10px 0}
 .sort-header{display:inline-flex;align-items:center;gap:4px;font:inherit;letter-spacing:inherit;color:inherit;padding:0;cursor:pointer}
 .sort-header:hover,.sort-header.active{color:#263e30}

@@ -7,6 +7,7 @@ import { bytes, duration } from '../format';
 import { download } from '../ui';
 import Power from './Power';
 import Software from './Software';
+import SshKeys from './SshKeys';
 
 export function exportConfig() {
   download(`lignite-${cfg().system.hostname || 'router'}.json`, JSON.stringify(cfg(), null, 2));
@@ -55,7 +56,7 @@ export default function System() {
           <label class="field">SSH port<input inputmode="numeric" value={String(sys().sshPort)} onInput={port('sshPort')} /></label>
         </div>
         <Show when={sys().adminPort !== applied()?.system.adminPort}><div class="connection-warning">After applying, this console moves to port {sys().adminPort}. Open the new address and confirm there before the rollback countdown ends.</div></Show>
-        <p class="section-note">Which networks may reach the console and SSH is set per network on the Networks page. The SSH port here only opens the firewall; the SSH server’s own port is configured on the router.</p>
+        <p class="section-note">Which networks may reach the console and SSH is set per network on the Networks page. The SSH port here only opens the firewall; the SSH server’s own port is configured on the router. Keys that may log in are listed under SSH keys below.</p>
       </section>
       <section class="surface">
         <div class="section-title"><h2>Configuration</h2><span class="tiny-tag">{pending() ? 'DRAFT DIFFERS' : 'IN SYNC'}</span></div>
@@ -79,6 +80,7 @@ export default function System() {
         <div class="health-line"><span>Memory in use</span><b>{status() ? `${bytes((status()!.system.memTotalKb - status()!.system.memAvailableKb) * 1024)} of ${bytes(status()!.system.memTotalKb * 1024)}` : '—'}</b></div>
         <Show when={!session()?.demo}><div class="button-row"><button class="button" onClick={logout}><LogOut size={14} />Log out</button></div></Show>
       </section>
+      <SshKeys />
       <Software />
       <Power />
     </div>

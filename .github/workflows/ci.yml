@@ -1,7 +1,8 @@
 # Runs on every push to main. The release workflow runs the unit tests itself;
 # these are the tests that need root and a real kernel: network namespaces for
 # the Tor leak test, FUSE for the S3 share test, virtual network ports for the
-# device list and Wake-on-LAN test and the IPv6 firewall test.
+# device list and Wake-on-LAN test and the IPv6 firewall test. The SSH key
+# test needs a real SSH server.
 name: ci
 
 on:
@@ -57,3 +58,19 @@ jobs:
         run: cargo build --locked -p lignite
       - name: IPv6 firewall test
         run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/ipv6.sh target/debug/lignite
+
+  ssh-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssh-server openssh-client python3
+          # An account to log in to: unlocked, with no usable password.
+          sudo useradd --create-home --shell /bin/sh lignitetest
+          sudo usermod --password '*' lignitetest
+      - name: Build lignite
+        run: cargo build --locked -p lignite
+      - name: SSH key test
+        run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true SSH_TEST_USER=lignitetest tests/sandbox/ssh.sh target/debug/lignite

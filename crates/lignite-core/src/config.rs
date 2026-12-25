@@ -78,6 +78,22 @@ pub struct System {
     /// HTTPS port of the management console.
     pub admin_port: u16,
     pub ssh_port: u16,
+    /// SSH public keys that may log in to the router, each to one account.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ssh_keys: Vec<SshKey>,
+}
+
+/// One SSH public key and the account it logs in to. Public keys are not
+/// secret, so they live in the configuration like everything else.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKey {
+    /// What the key is called in the console, e.g. `Work laptop`.
+    pub name: String,
+    /// The account on the router this key logs in to.
+    pub user: String,
+    /// `<type> <key>`, as in a `.pub` file without its comment.
+    pub key: String,
 }
 
 impl Default for System {
@@ -87,6 +103,7 @@ impl Default for System {
             domain: "lan".into(),
             admin_port: 8443,
             ssh_port: 22,
+            ssh_keys: vec![],
         }
     }
 }

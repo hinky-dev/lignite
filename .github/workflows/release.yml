@@ -59,8 +59,24 @@ jobs:
       - name: IPv6 firewall test
         run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/ipv6.sh target/debug/lignite
 
+  ssh-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssh-server openssh-client python3
+          # An account to log in to: unlocked, with no usable password.
+          sudo useradd --create-home --shell /bin/sh lignitetest
+          sudo usermod --password '*' lignitetest
+      - name: Build lignite
+        run: cargo build --locked -p lignite
+      - name: SSH key test
+        run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true SSH_TEST_USER=lignitetest tests/sandbox/ssh.sh target/debug/lignite
+
   build:
-    needs: [tor-sandbox, s3-sandbox, devices-sandbox, ipv6-sandbox]
+    needs: [tor-sandbox, s3-sandbox, devices-sandbox, ipv6-sandbox, ssh-sandbox]
     runs-on: ubuntu-latest
     container: debian:13
     steps:

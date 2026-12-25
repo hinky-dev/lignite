@@ -92,6 +92,31 @@ fn system(cfg: &Config, r: &mut Report) {
     if [53, PORTAL_PORT, UNBOUND_PORT, 445].contains(&s.admin_port) {
         r.error("system.adminPort", "This port is used by another router service.");
     }
+    let mut seen = HashSet::new();
+    for (i, k) in s.ssh_keys.iter().enumerate() {
+        let p = format!("system.sshKeys[{i}]");
+        if k.name.trim().is_empty() || k.name.len() > 60 || safe_text(&k.name, 60) != k.name.trim() {
+            r.error(format!("{p}.name"), "Give the key a name of up to 60 letters, digits, spaces and simple punctuation.");
+        }
+        if !crate::sshkey::valid_account(&k.user) {
+            r.error(format!("{p}.user"), "Choose the account this key logs in to (lowercase letters, digits, - and _).");
+        } else if k.user == "root" {
+            r.warn(format!("{p}.user"), format!("The key \"{}\" logs in as root, with full control of the router and nothing to confirm. An ordinary account that uses sudo is safer.", k.name.trim()));
+        }
+        match crate::sshkey::parse(&k.key) {
+            Err(message) => r.error(format!("{p}.key"), message),
+            // Stored exactly as it will be written: type and key, nothing else.
+            Ok(parsed) if parsed.canonical() != k.key => r.error(format!("{p}.key"), "Store the key as its type and the key only, without a comment."),
+            Ok(parsed) => {
+                if !seen.insert((k.user.clone(), parsed.blob)) {
+                    r.error(format!("{p}.key"), format!("This key is already listed for {}.", k.user));
+                }
+            }
+        }
+    }
+    if s.ssh_keys.len() > 64 {
+        r.error("system.sshKeys", "At most 64 SSH keys.");
+    }
 }
 
 fn networks(cfg: &Config, r: &mut Report) {
@@ -842,6 +867,44 @@ mod tests {
         c.ipv6.enabled = true;
         c.tor.scope = TorScope::All;
         assert!(warned(&c, "IPv6 stays off while everything") && !warned(&c, "blocks by IPv4 address"));
+    }
+
+    #[test]
+    fn ssh_keys_are_checked_before_they_reach_a_file() {
+        const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILPrIfLL0MPyXc3Ly8WiE3Ny+7kQgur0l1VbQ0RYWRr3";
+        let key = |name: &str, user: &str, key: &str| SshKey { name: name.into(), user: user.into(), key: key.into() };
+        let mut c = Config::demo();
+        c.system.ssh_keys = vec![key("Work laptop", "admin", KEY)];
+        assert_eq!(validate(&c).len(), validate(&Config::demo()).len(), "a good key raises nothing");
+
+        // The same key for another account is fine; twice for one account is not.
+        c.system.ssh_keys.push(key("Same key, other account", "backup", KEY));
+        assert_eq!(errors(&c), Vec::<String>::new());
+        c.system.ssh_keys.push(key("Again", "admin", KEY));
+        assert!(errors(&c).iter().any(|e| e.starts_with("system.sshKeys[2].key") && e.contains("already listed for admin")));
+        c.system.ssh_keys.pop();
+
+        for (bad, path, needle) in [
+            (key("x", "admin", &format!("command=\"/bin/sh\" {KEY}")), "system.sshKeys[2].key", "Nothing may come before the key type"),
+            (key("x", "admin", &format!("{KEY} me@laptop")), "system.sshKeys[2].key", "without a comment"),
+            (key("x", "admin", &format!("{KEY}\n{KEY}")), "system.sshKeys[2].key", "single key on one line"),
+            (key("x", "admin", "-----BEGIN OPENSSH PRIVATE KEY-----"), "system.sshKeys[2].key", "private key"),
+            (key("x", "../../root", KEY), "system.sshKeys[2].user", "Choose the account"),
+            (key("x", "@wheel", KEY), "system.sshKeys[2].user", "Choose the account"),
+            (key("", "admin", KEY), "system.sshKeys[2].name", "Give the key a name"),
+            (key("evil\nssh-rsa AAAA", "admin", KEY), "system.sshKeys[2].name", "Give the key a name"),
+            (key("quote\"s", "admin", KEY), "system.sshKeys[2].name", "Give the key a name"),
+        ] {
+            c.system.ssh_keys.push(bad);
+            let e = errors(&c);
+            assert!(e.iter().any(|m| m.starts_with(path) && m.contains(needle)), "wanted {path}: {needle} in {e:?}");
+            c.system.ssh_keys.pop();
+        }
+
+        // Logging in as root is allowed, and called out.
+        c.system.ssh_keys.push(key("Emergency", "root", KEY));
+        assert_eq!(errors(&c), Vec::<String>::new());
+        assert!(validate(&c).iter().any(|i| i.severity == Severity::Warning && i.path == "system.sshKeys[2].user" && i.message.contains("logs in as root")));
     }
 
     #[test]

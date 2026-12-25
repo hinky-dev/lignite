@@ -43,6 +43,8 @@ export type Rule = {
   log?: boolean;
 };
 
+/** An SSH public key and the account on the router it logs in to. `key` is the key type and the key, nothing else. */
+export type SshKey = { name: string; user: string; key: string };
 export type Forwarder = { address: string; tlsName?: string };
 export type Blocklist = { name: string; url: string; enabled: boolean };
 export type DnsRecord = { name: string; address: string };
@@ -59,7 +61,7 @@ export type S3ShareStatus = {
 
 export type Config = {
   version: number;
-  system: { hostname: string; domain: string; adminPort: number; sshPort: number };
+  system: { hostname: string; domain: string; adminPort: number; sshPort: number; sshKeys?: SshKey[] };
   networks: Network[];
   hosts: Host[];
   rules: Rule[];
@@ -264,5 +266,7 @@ export const api = {
   forgetDevice: (mac: string) => post<{ ok: boolean; forgotten: boolean }>('/api/devices/forget', { mac }),
   torStatus: () => get<TorStatus>('/api/tor/status'),
   torNewnym: () => post<{ ok: boolean }>('/api/tor/newnym'),
+  /** Accounts on the router a person can log in to: ordinary ones first, root last. */
+  accounts: () => get<{ accounts: Array<{ name: string; uid: number }> }>('/api/system/accounts'),
   power: (action: 'reboot' | 'poweroff') => post<{ ok: boolean; action: string; scheduled: boolean }>('/api/system/power', { action }),
 };

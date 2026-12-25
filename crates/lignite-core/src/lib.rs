@@ -8,6 +8,7 @@ pub mod config;
 pub mod net;
 pub mod nft;
 pub mod render;
+pub mod sshkey;
 pub mod validate;
 
 pub use config::Config;

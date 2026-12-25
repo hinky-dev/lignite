@@ -49,6 +49,9 @@ pub enum Subsystem {
     Discovery,
     /// Hardware settings of the network ports, applied by udev at boot.
     Link,
+    /// SSH keys added in the console, and the setting that makes the SSH
+    /// server read them.
+    Ssh,
     System,
 }
 
@@ -94,6 +97,11 @@ pub const WG_KEY_DIR: &str = "/etc/lignite/keys";
 
 /// Files Lignite owns only while a feature is on. When a render does not
 /// produce one of these, the daemon removes it.
+/// Keys added in the console: one file per account, named after it. Kept
+/// outside home directories, where only root can change them.
+pub const SSH_KEYS_DIR: &str = "/etc/ssh/lignite-authorized-keys";
+/// Tells the SSH server to read `SSH_KEYS_DIR` as well as the usual files.
+pub const SSHD_DROPIN: &str = "/etc/ssh/sshd_config.d/10-lignite.conf";
 pub const OPTIONAL_FILES: &[&str] = &[SURICATA_DROPIN, SURICATA_DROP_CONF, WSDD_DROPIN];
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 /// Mount units are named `lignite-s3-<share>.service`; any other file with
@@ -122,6 +130,7 @@ pub fn render(cfg: &Config, rt: &Runtime) -> Vec<RenderedFile> {
         file(LINK_DROPIN, format!("{HEADER}# A receive ring large enough for a burst that arrives while the processor\n# is in a deep idle state. Applied by udev when a port appears; ports that\n# cannot do it keep what they have.\n[Link]\nRxBufferSize={RX_RING}\n"), Subsystem::Link),
     ];
     files.extend(networkd(cfg));
+    files.extend(ssh_keys(cfg));
     if cfg.tor.active() {
         files.push(file(TORRC, torrc(cfg), Subsystem::Tor));
     }
@@ -194,6 +203,40 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 "
     )
+}
+
+// ---- SSH keys ---------------------------------------------------------------
+
+/// One `authorized_keys` file per account that has keys, and, only when
+/// there are keys at all, the setting that makes the SSH server read them.
+///
+/// Each line is rebuilt from a checked key type, the key, and a label made of
+/// harmless characters, so nothing pasted into the console can become an
+/// option that runs a command or forwards a port.
+fn ssh_keys(cfg: &Config) -> Vec<RenderedFile> {
+    let mut accounts: Vec<&str> = cfg.system.ssh_keys.iter().map(|k| k.user.as_str()).filter(|u| crate::sshkey::valid_account(u)).collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    let mut out = vec![];
+    for account in &accounts {
+        let mut s = String::from(HEADER);
+        for k in cfg.system.ssh_keys.iter().filter(|k| k.user == *account) {
+            if let Ok(key) = crate::sshkey::parse(&k.key) {
+                let _ = writeln!(s, "{} {} {}", key.kind, key.blob, crate::net::safe_text(&k.name, 60));
+            }
+        }
+        out.push(file(&format!("{SSH_KEYS_DIR}/{account}"), s, Subsystem::Ssh));
+    }
+    if !out.is_empty() {
+        out.push(file(
+            SSHD_DROPIN,
+            format!(
+                "{HEADER}# Keys added in the Lignite console are kept in one file per account, outside\n# home directories. The usual files in each home directory still work.\nAuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 {SSH_KEYS_DIR}/%u\n"
+            ),
+            Subsystem::Ssh,
+        ));
+    }
+    out
 }
 
 // ---- systemd-networkd -------------------------------------------------------
@@ -686,6 +729,40 @@ mod tests {
         c.tor.scope = TorScope::Off;
         c.tor.router_traffic = RouterTraffic::Tor;
         assert!(!c.ipv6_active());
+    }
+
+    #[test]
+    fn ssh_keys_become_one_file_per_account() {
+        const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILPrIfLL0MPyXc3Ly8WiE3Ny+7kQgur0l1VbQ0RYWRr3";
+        let key = |name: &str, user: &str, key: &str| SshKey { name: name.into(), user: user.into(), key: key.into() };
+        // No keys: the SSH server's configuration is not touched at all.
+        let mut c = Config::demo();
+        assert!(!render(&c, &Runtime::default()).iter().any(|f| f.subsystem == Subsystem::Ssh));
+
+        c.system.ssh_keys = vec![key("Work laptop", "admin", KEY), key("Phone", "admin", KEY), key("Backups", "backup", KEY)];
+        let files = render(&c, &Runtime::default());
+        let admin = get(&files, "/etc/ssh/lignite-authorized-keys/admin");
+        assert_eq!(admin.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), [format!("{KEY} Work laptop"), format!("{KEY} Phone")]);
+        assert_eq!(get(&files, "/etc/ssh/lignite-authorized-keys/backup").lines().filter(|l| !l.starts_with('#')).count(), 1);
+        let dropin = get(&files, SSHD_DROPIN);
+        assert!(dropin.ends_with("AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/lignite-authorized-keys/%u\n"), "{dropin}");
+        assert_eq!(dropin.lines().filter(|l| !l.starts_with('#')).count(), 1, "one setting, nothing else");
+
+        // Even a configuration that skipped validation cannot put more than a key on a line:
+        // options and second lines are dropped with the entry, and the label is reduced to harmless characters.
+        c.system.ssh_keys = vec![
+            key("ok", "admin", KEY),
+            key("x", "admin", &format!("command=\"/bin/sh\" {KEY}")),
+            key("x", "admin", &format!("{KEY}\nssh-ed25519 AAAA")),
+            key("label\ncommand=\"id\" ssh-ed25519 AAAA", "admin", KEY),
+            key("x", "../../../root/.ssh/authorized_keys", KEY),
+        ];
+        let files = render(&c, &Runtime::default());
+        let keys: Vec<&RenderedFile> = files.iter().filter(|f| f.path.starts_with(SSH_KEYS_DIR)).collect();
+        assert_eq!(keys.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["/etc/ssh/lignite-authorized-keys/admin"], "no path outside the directory");
+        let lines: Vec<&str> = keys[0].content.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(lines, [format!("{KEY} ok"), format!("{KEY} labelcommandid ssh-ed25519 AAAA")]);
+        assert!(lines.iter().all(|l| l.starts_with("ssh-ed25519 ")), "every line starts with a key type: {lines:?}");
     }
 
     #[test]

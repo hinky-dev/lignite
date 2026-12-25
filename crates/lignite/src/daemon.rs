@@ -138,6 +138,7 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/update/rollback", post(post_update_rollback))
         .route("/api/update/progress", get(get_update_progress))
         .route("/api/system/power", post(post_power))
+        .route("/api/system/accounts", get(get_accounts))
         .route("/api/s3/status", get(s3_status))
         .route("/api/s3/credentials", post(s3_set_credentials))
         .route("/api/s3/credentials/delete", post(s3_delete_credentials))
@@ -754,6 +755,31 @@ struct PowerBody {
     action: String,
 }
 
+/// The accounts a person can log in to over SSH: ordinary accounts with a
+/// shell, then root. Read from the router's own account list.
+async fn get_accounts(State(app): State<Arc<App>>) -> Json<Value> {
+    if app.demo {
+        return Json(json!({ "accounts": [{ "name": "admin", "uid": 1000 }, { "name": "root", "uid": 0 }] }));
+    }
+    Json(json!({ "accounts": login_accounts(&app.sys.read("/etc/passwd").unwrap_or_default()) }))
+}
+
+/// Parses `/etc/passwd` for accounts with a login shell: uid 1000 to 59999
+/// (Debian's range for people), and root last.
+fn login_accounts(passwd: &str) -> Vec<Value> {
+    let mut accounts: Vec<(u32, &str)> = passwd
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split(':').collect();
+            let (name, uid, shell) = (*f.first()?, f.get(2)?.parse::<u32>().ok()?, *f.get(6)?);
+            let can_log_in = !shell.ends_with("/nologin") && !shell.ends_with("/false") && !shell.is_empty();
+            ((uid == 0 || (1000..60000).contains(&uid)) && can_log_in && lignite_core::sshkey::valid_account(name)).then_some((uid, name))
+        })
+        .collect();
+    accounts.sort_by_key(|(uid, name)| (*uid == 0, name.to_string()));
+    accounts.into_iter().map(|(uid, name)| json!({ "name": name, "uid": uid })).collect()
+}
+
 /// Restarts or powers off the whole machine, shortly after answering so the
 /// console hears back first.
 async fn post_power(State(app): State<Arc<App>>, Json(body): Json<PowerBody>) -> Api {
@@ -995,4 +1021,26 @@ async fn s3_test(State(app): State<Arc<App>>, Json(body): Json<S3Test>) -> Api {
     }
     let message = blocking(&app, move |a| s3::test_connection(&a.sys, &body.share)).await?.map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "ok": true, "message": message })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_accounts_a_person_can_log_in_to() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                      daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
+                      sshd:x:101:65534::/run/sshd:/usr/sbin/nologin\n\
+                      zed:x:1001:1001:,,,:/home/zed:/bin/zsh\n\
+                      ekeyser:x:1000:1000:,,,:/home/ekeyser:/bin/bash\n\
+                      locked:x:1002:1002::/home/locked:/usr/sbin/nologin\n\
+                      nothing:x:1003:1003::/home/nothing:/bin/false\n\
+                      nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n\
+                      Odd.Name:x:1004:1004::/home/odd:/bin/bash\n\
+                      broken line\n";
+        let names: Vec<String> = login_accounts(passwd).iter().map(|a| a["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["ekeyser", "zed", "root"], "people first, by name; root last; no service or locked accounts");
+        assert!(login_accounts("").is_empty());
+    }
 }

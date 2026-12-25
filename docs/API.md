@@ -163,6 +163,15 @@ is paranoid mode. These endpoints report on, and nudge, the running daemon.
 arrangement: `off`, `networks`, `router`, `paranoid`, or `router-traffic` (only
 the router's own traffic). `networks` lists the zones currently behind Tor.
 
+## Accounts
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/system/accounts` | `{accounts: [{name, uid}]}` — accounts a person can log in to over SSH: ordinary ones by name, then root |
+
+An SSH key in `Config.system.sshKeys` names one of these. Applying a key for
+an account that does not exist is refused.
+
 ## Power
 
 | Method | Path | Body | Response |
@@ -213,7 +222,10 @@ lines go to the daemon's log, prefixed `lignite: update:`. `load1`, `load5` and
 ```ts
 type Config = {
   version: 1;
-  system: {hostname: string; domain: string; adminPort: number; sshPort: number};
+  system: {hostname: string; domain: string; adminPort: number; sshPort: number;
+           sshKeys?: Array<{name: string;    // label shown in the console
+                            user: string;    // account on the router the key logs in to
+                            key: string}>};  // "<type> <key>" from a .pub file, without its comment
   networks: Network[];   // each network is also a firewall zone
   hosts: Host[];
   rules: Rule[];         // forwarding policy; first match wins; default is block

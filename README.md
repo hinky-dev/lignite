@@ -259,6 +259,44 @@ packet is correct, that a scan finds machines with fixed addresses, that a
 machine which stops answering stays listed, and that nothing leaves on the
 upstream port; it runs on every push and before every release.
 
+## SSH keys
+
+**System → SSH keys** takes a public key pasted from a `.pub` file, the account
+on the router it logs in to, and a name. After you apply, that key logs in
+over SSH from any network that allows management access:
+
+```bash
+ssh account@router-address
+```
+
+The keys are part of the configuration (`system.sshKeys`), so they are
+reviewed, applied, rolled back and exported like everything else. Public keys
+are not secret.
+
+* **Nothing pasted is copied through.** A line of `authorized_keys` can carry
+  options that run a command or forward ports for whoever logs in with it.
+  Lignite takes the pasted line apart, checks that the key is what its type
+  says, and writes it back out from the parts: key type, key, and a label of
+  harmless characters. Anything in front of the key type, a second line, or a
+  private key pasted by mistake is refused; the console clears a private key
+  from the field and sends it nowhere.
+* **Where they are kept:** one file per account under
+  `/etc/ssh/lignite-authorized-keys/`, which only root can change, and a
+  single setting in `/etc/ssh/sshd_config.d/10-lignite.conf` that has the SSH
+  server read it as well as the usual `~/.ssh/authorized_keys`. With no keys
+  configured, neither exists and the SSH server is not touched.
+* **The SSH server is reloaded, never restarted,** and only when that setting
+  appears or goes away; a configuration it rejects is not loaded. Removing a
+  key takes effect at the next login.
+* **Password logins are not changed.** The account must already exist; Lignite
+  does not create accounts.
+
+`tests/sandbox/ssh.sh` starts a real OpenSSH server that reads keys only from
+what Lignite generated and logs in to it with real keys: the keys that were
+added work, one that was not does not, a line carrying a command is refused
+and never reaches a file, and a removed key stops working at the next login.
+It runs on every push and before every release.
+
 ## Console extras
 
 * **Networks → Hardware interfaces** lists every network port the machine
@@ -459,6 +497,10 @@ adjust details on first boot. Known gaps:
   Samba; the discovery daemons' configuration is untested.
 * **Receive buffer sizing** is tested for what it generates and decides, not
   on a card: no machine here has a port whose ring can be changed.
+* **SSH keys** are tested against a real OpenSSH server, not yet on a
+  router. If another file under `/etc/ssh/sshd_config.d/` already sets
+  `AuthorizedKeysFile`, it wins and Lignite reports that its keys are not
+  being read.
 * **Devices and Wake-on-LAN** are tested on a virtual network, not yet on a
   router with real machines. Machines are found by IPv4 only; a scan is
   limited to networks of 254 addresses or fewer.

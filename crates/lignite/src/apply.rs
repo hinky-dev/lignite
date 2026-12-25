@@ -240,6 +240,16 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
     if !sys.exec {
         return Ok(());
     }
+    // A key for an account that does not exist would never be read, and
+    // would start working the day someone creates an account of that name.
+    let mut accounts: Vec<&str> = cfg.system.ssh_keys.iter().map(|k| k.user.as_str()).collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    for account in accounts {
+        if !sys.run("getent", &["passwd", account]).ok {
+            bail!("there is no account named {account} on this router, so the SSH key for it cannot be used. Choose an existing account for the key, or create the account first (`adduser {account}`)");
+        }
+    }
     // Optional features bring their packages with them the first time they
     // are used. The firewall names Tor's account, so that one has to be
     // installed before the ruleset is even checked.
@@ -383,6 +393,9 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
     let files = render::render(cfg, &Runtime::default());
     let mut changed: HashSet<Subsystem> = HashSet::new();
     let mut unit_files_changed = false;
+    // Key files are read at every login, so only a change to the SSH
+    // server's own setting needs the server to re-read anything.
+    let mut sshd_setting_changed = false;
     // Whether any network is about to get a different share of the
     // provider's IPv6 block than it has now (or none, or its first).
     let mut ipv6_moved = false;
@@ -394,6 +407,7 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
         match sys.write(&f.path, &f.content, f.mode) {
             Ok(true) => {
                 changed.insert(f.subsystem);
+                sshd_setting_changed |= f.path == render::SSHD_DROPIN;
                 unit_files_changed |= f.path.starts_with("/etc/systemd/system/");
                 run.note(format!("wrote {}", f.path));
             }
@@ -419,6 +433,20 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
                 stale_devices.push(dev.to_string());
             }
         }
+    }
+    // SSH keys: the file of an account that has none left, and the server
+    // setting once no key is left at all.
+    for name in sys.list(render::SSH_KEYS_DIR) {
+        let path = format!("{}/{name}", render::SSH_KEYS_DIR);
+        if !wanted.contains(path.as_str()) && sys.remove(&path).unwrap_or(false) {
+            changed.insert(Subsystem::Ssh);
+            run.note(format!("removed {path}"));
+        }
+    }
+    if !wanted.contains(render::SSHD_DROPIN) && sys.remove(render::SSHD_DROPIN).unwrap_or(false) {
+        changed.insert(Subsystem::Ssh);
+        sshd_setting_changed = true;
+        run.note(format!("removed {}", render::SSHD_DROPIN));
     }
     for path in render::OPTIONAL_FILES {
         if !wanted.contains(path) && sys.remove(path).unwrap_or(false) {
@@ -576,7 +604,41 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
         }
     }
     run.unit("suricata.service", cfg.ids.enabled, changed.contains(&Subsystem::Suricata));
+    if sshd_setting_changed {
+        reload_sshd(&mut run, wanted.contains(render::SSHD_DROPIN));
+    }
     run.ok
+}
+
+/// Has the SSH server pick up a change to its settings, and checks that the
+/// keys added in the console are really what it will read. The server is
+/// never restarted, and a configuration it rejects is never loaded: sessions
+/// in progress, and the way back in, are left alone.
+fn reload_sshd(run: &mut Run, keys_wanted: bool) {
+    if !run.sys.has("sshd") {
+        run.note("the SSH server is not installed, so the SSH keys are stored but cannot be used yet");
+        return;
+    }
+    if !run.step("checking the SSH server's configuration", "sshd", &["-t"]) {
+        run.note("the SSH server keeps its previous settings; keys added in the console will not work until its configuration is valid");
+        return;
+    }
+    if run.quiet("systemctl", &["is-active", "--quiet", "ssh.service"]) {
+        run.step("reloading the SSH server", "systemctl", &["reload", "ssh.service"]);
+    }
+    if keys_wanted {
+        // Another file under sshd_config.d that sets the same option first wins.
+        let effective = run.sys.run("sshd", &["-T"]);
+        if effective.ok && !effective.stdout.contains(render::SSH_KEYS_DIR) {
+            run.ok = false;
+            run.note(format!(
+                "the SSH server is not reading keys from {}: another setting of AuthorizedKeysFile in /etc/ssh takes precedence over Lignite's. Keys added in the console will not work until that is removed",
+                render::SSH_KEYS_DIR
+            ));
+        } else {
+            run.note("the SSH server now also reads the keys added in the console");
+        }
+    }
 }
 
 /// One-time hand-over from Debian's ifupdown (or NetworkManager) to
@@ -636,6 +698,14 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
             }
             let _ = sys.remove(&format!("{}/{name}", render::NETWORKD_DIR));
         }
+    }
+    // Keys added in the console go with the rest of Lignite's configuration.
+    for name in sys.list(render::SSH_KEYS_DIR) {
+        let _ = sys.remove(&format!("{}/{name}", render::SSH_KEYS_DIR));
+    }
+    let _ = std::fs::remove_dir(sys.path(render::SSH_KEYS_DIR));
+    if sys.remove(render::SSHD_DROPIN).unwrap_or(false) && sys.exec && sys.run("sshd", &["-t"]).ok {
+        let _ = sys.run("systemctl", &["reload", "ssh.service"]);
     }
     let _ = sys.remove(render::LINK_DROPIN);
     if let Some(dir) = sys.path(render::LINK_DROPIN).parent() {
