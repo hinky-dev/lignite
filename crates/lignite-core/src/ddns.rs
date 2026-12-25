@@ -24,10 +24,11 @@ pub fn valid_login(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'+' | b'-'))
 }
 
-/// `host` or `host:port` of an update service.
+/// `host` or `host:port` of an update service. ddclient takes only a full
+/// name here, one with a dot in it: it turns `localhost:8245` away.
 pub fn valid_server(s: &str) -> bool {
     let (host, port) = s.rsplit_once(':').map_or((s, None), |(h, p)| (h, Some(p)));
-    crate::net::valid_domain(host) && !host.contains('_') && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0) && p.bytes().all(|b| b.is_ascii_digit()))
+    crate::net::valid_domain(host) && host.contains('.') && !host.contains('_') && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0) && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The name as the service wants it. DuckDNS takes `name`, not
@@ -141,7 +142,8 @@ mod tests {
         assert_eq!(missing, ["duck"]);
         assert!(!conf.contains("evil"));
         assert!(valid_login("sam@example.org") && valid_login("sam.b+home_1") && !valid_login("sam b") && !valid_login("a,b") && !valid_login("") && !valid_login("it's"));
-        assert!(valid_server("update.example.net") && valid_server("update.example.net:8245") && valid_server("localhost:8443"));
+        assert!(valid_server("update.example.net") && valid_server("update.example.net:8245"));
+        assert!(!valid_server("localhost:8443") && !valid_server("updates"), "ddclient refuses a name without a dot");
         assert!(!valid_server("https://update.example.net") && !valid_server("update.example.net/nic") && !valid_server("host:0") && !valid_server("host:99999") && !valid_server("host:+80") && !valid_server(""));
     }
 }

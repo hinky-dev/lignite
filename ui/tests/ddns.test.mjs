@@ -30,7 +30,7 @@ test('each service gets what it needs, and nothing odd', () => {
   const other = over => entry({ provider: 'dyndns2', login: 'sam', server: 'members.dyndns.org', hostnames: ['home.example.net'], ...over });
   assert.equal(entryProblem(other(), []), '');
   assert.equal(entryProblem(other({ server: 'update.example.net:8245' }), []), '');
-  for (const server of ['', 'https://members.dyndns.org', 'members.dyndns.org/nic/update', 'members', 'a b.example'])
+  for (const server of ['', 'https://members.dyndns.org', 'members.dyndns.org/nic/update', 'members', 'localhost:8245', 'a b.example'])
     assert.match(entryProblem(other({ server }), []), /update server/, server);
   assert.match(entryProblem(other({ hostnames: ['home.example.net\nprotocol=x'] }), []), /full name/);
 });

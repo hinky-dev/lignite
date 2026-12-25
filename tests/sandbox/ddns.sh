@@ -16,8 +16,9 @@
 #
 #   tests/sandbox/ddns.sh [path/to/lignite]
 #
-# Needs ddclient, ip, openssl, python3 and unshare. Runs in a private network
-# namespace and touches nothing outside a scratch directory. Exits 77 when the
+# Needs ddclient, ip, openssl, python3 and unshare. Runs in private network
+# and mount namespaces (the stand-in service gets a name there, in a copy of
+# /etc/hosts) and touches nothing outside a scratch directory. Exits 77 when the
 # machine cannot run it (or 1 with SANDBOX_REQUIRED=1, for CI).
 
 set -u
@@ -36,15 +37,15 @@ if [ -z "${LIGNITE_DDNS_INSIDE:-}" ]; then
   DDCLIENT="${DDCLIENT:-$(command -v ddclient || true)}"; [ -n "$DDCLIENT" ] || DDCLIENT="$(ls /usr/bin/ddclient /usr/sbin/ddclient 2>/dev/null | head -n1)"
   [ -n "$DDCLIENT" ] && [ -x "$DDCLIENT" ] || skip "ddclient is not installed"
   for tool in ip openssl python3 unshare; do command -v "$tool" >/dev/null || skip "$tool is not installed"; done
-  if [ "$(id -u)" -eq 0 ]; then enter=(unshare -n); else enter=(unshare -rn); fi
-  "${enter[@]}" true 2>/dev/null || skip "cannot make a network namespace here"
+  if [ "$(id -u)" -eq 0 ]; then enter=(unshare -n -m); else enter=(unshare -r -n -m); fi
+  "${enter[@]}" true 2>/dev/null || skip "cannot make a network and mount namespace here"
   # Everything below runs in a network namespace of its own: the pretend
   # upstream port and the stand-in service exist only there.
   LIGNITE_DDNS_INSIDE=1 DDCLIENT="$DDCLIENT" exec "${enter[@]}" "$0" "$LIGNITE"
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/lignite-ddns.XXXXXX")"; R="$WORK/root"; REPORT="$WORK/report.txt"
-PORT=18443; WAN=wan0; FIRST=203.0.113.7; SECOND=203.0.113.99; FAILED=0; SERVICE=""
+SERVICE_NAME=ddns.lignite.test; PORT=18443; WAN=wan0; FIRST=203.0.113.7; SECOND=203.0.113.99; FAILED=0; SERVICE=""
 # Awkward on purpose: everything a password may contain that could upset a settings file.
 SECRET='p#ss,w=rd"x;$1'
 CACHE="$R/var/cache/ddclient/ddclient.cache"; SEEN="$WORK/requests.jsonl"
@@ -85,7 +86,11 @@ ip link set lo up
 ip link add "$WAN" type dummy && ip addr add "$FIRST/24" dev "$WAN" && ip link set "$WAN" up
 ip link add lan0 type dummy && ip addr add 192.168.77.1/24 dev lan0 && ip link set lan0 up
 check "the upstream port has its address" sh -c "ip -4 -o addr show dev $WAN | grep -q '$FIRST'"
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -keyout "$WORK/service.key" -out "$WORK/service.pem" >/dev/null 2>&1
+# ddclient only takes a full name for a service, so the stand-in gets one,
+# in this namespace's own copy of /etc/hosts.
+cp /etc/hosts "$WORK/hosts" && echo "127.0.0.1 $SERVICE_NAME" >> "$WORK/hosts" && mount --bind "$WORK/hosts" /etc/hosts
+check "the stand-in service has a name here" sh -c "getent hosts $SERVICE_NAME | grep -q '^127.0.0.1'"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$SERVICE_NAME" -addext "subjectAltName=DNS:$SERVICE_NAME" -keyout "$WORK/service.key" -out "$WORK/service.pem" >/dev/null 2>&1
 python3 -I - "$PORT" "$WORK/service.pem" "$WORK/service.key" "$SEEN" "$WORK/accept" > "$WORK/service.log" 2>&1 <<'PY' &
 import base64, http.server, json, ssl, sys, urllib.parse
 port, cert, key, seen, accept = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
@@ -125,17 +130,18 @@ check "the stand-in service is up" kill -0 "$SERVICE"
 
 echo "== names, an account, and a password kept apart"
 lignite --dry-run init --wan "$WAN" --lan lan0 --lan-address 192.168.77.1/24 >/dev/null || { echo "    FAIL  lignite init"; exit 1; }
-python3 -I - "$R/etc/lignite/config.json" "$PORT" <<'PY'
+python3 -I - "$R/etc/lignite/config.json" "$SERVICE_NAME:$PORT" <<'PY'
 import json, sys
-path, port = sys.argv[1], sys.argv[2]
+path, server = sys.argv[1], sys.argv[2]
 cfg = json.load(open(path))
 cfg["ddns"] = {"enabled": True, "entries": [
-    {"id": "home", "provider": "dyndns2", "server": f"localhost:{port}", "login": "sam", "hostnames": ["home.example.test", "vpn.example.test"], "ipv6": False},
+    {"id": "home", "provider": "dyndns2", "server": server, "login": "sam", "hostnames": ["home.example.test", "vpn.example.test"], "ipv6": False},
     {"id": "nokey", "provider": "duckdns", "hostnames": ["forgotten"], "ipv6": False},
 ]}
 json.dump(cfg, open(path, "w"))
 PY
 check "the configuration is valid" lignite check
+refute "a service named without a dot is refused, as ddclient would refuse it" sh -c "sed 's/$SERVICE_NAME:$PORT/localhost:$PORT/' '$R/etc/lignite/config.json' > '$WORK/dotless.json' && '$LIGNITE' --root '$R' check '$WORK/dotless.json'"
 refute "a password that cannot be written safely is refused" sh -c "printf \"%s\n\" \"it's\" | '$LIGNITE' --root '$R' ddns secret home.example.test --stdin"
 refute "so is one for a name nobody keeps up to date" sh -c "printf 'hunter22\n' | '$LIGNITE' --root '$R' ddns secret other.example.test --stdin"
 check "the password is stored, given one of the account's names" sh -c "printf '%s\n' '$SECRET' | '$LIGNITE' --root '$R' ddns secret vpn.example.test --stdin"
@@ -155,6 +161,8 @@ refute "nor does a preview of the configuration" sh -c "'$LIGNITE' --root '$R' r
 echo "== the real updater, with those settings"
 mkdir -p "$(dirname "$CACHE")"
 update; ROUND=$?
+cp "$WORK/ddclient.log" "$WORK/ddclient.first.log"
+refute "ddclient finds nothing wrong with the settings" grep -Eqi "invalid|unknown|unrecognized|syntax" "$WORK/ddclient.first.log"
 check "ddclient accepts the settings and finishes" test "$ROUND" = 0
 BOTH='hosts == ["home.example.test", "vpn.example.test"]'
 check "it asked the service about both names" seen 0 "$BOTH"
@@ -195,7 +203,8 @@ if [ "$FAILED" -eq 0 ]; then
 else
   echo "ddns sandbox: FAILURES above"
   echo "--- ddclient's settings (passwords hidden):"; sed "s/password='[^']*'/password='(hidden)'/" "$R/etc/ddclient.conf" 2>/dev/null
-  echo "--- last ddclient round:"; sed "s/p#ss[^ ]*/(hidden)/g" "$WORK/ddclient.log" 2>/dev/null | tail -n 40
+  echo "--- first ddclient round:"; sed "s/p#ss[^ ]*/(hidden)/g" "$WORK/ddclient.first.log" 2>/dev/null | tail -n 40
+  echo "--- last ddclient round:"; sed "s/p#ss[^ ]*/(hidden)/g" "$WORK/ddclient.log" 2>/dev/null | tail -n 25
   echo "--- its notes:"; cat "$CACHE" 2>/dev/null
   echo "--- what the service was asked:"; sed 's/"password": "[^"]*"/"password": "(hidden)"/' "$SEEN" 2>/dev/null
   echo "--- status:"; cat "$WORK/status.txt" 2>/dev/null

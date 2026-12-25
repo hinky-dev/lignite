@@ -42,7 +42,7 @@ export function entryProblem(e: DdnsEntry, others: string[]): string {
   const zone = (e.zone || '').toLowerCase();
   if (p.zone && !domain(zone)) return 'Give the domain the names are in, as Cloudflare lists it: example.com.';
   if (p.server && !/^[a-z0-9.-]+(:\d{1,5})?$/i.test(e.server || '')) return 'Give the service’s update server, such as members.dyndns.org, without https:// or a path.';
-  if (p.server && !domain((e.server || '').split(':')[0].toLowerCase()) && (e.server || '').split(':')[0] !== 'localhost') return 'Give the service’s update server, such as members.dyndns.org, without https:// or a path.';
+  if (p.server && !domain((e.server || '').split(':')[0].toLowerCase())) return 'Give the service’s update server, such as members.dyndns.org, without https:// or a path.';
   if (p.login && !/^[A-Za-z0-9@._+-]{1,128}$/.test(e.login || '')) return 'Give the account name or e-mail address you sign in to the service with.';
   if (!e.hostnames.length) return 'Give at least one name.';
   if (e.hostnames.length > 16) return 'At most 16 names for one account.';
