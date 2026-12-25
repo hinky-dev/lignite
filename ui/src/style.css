@@ -51,6 +51,7 @@
 @media (max-width:1180px){.meter-columns{grid-template-columns:1fr;gap:4px}.meter-list+.meter-list{margin-top:10px}}
 @media (max-width:520px){.meter-row{grid-template-columns:1fr auto;gap:6px 10px}.meter-row .meter-track{grid-column:1/-1;grid-row:2}}
 @media (prefers-reduced-motion:reduce){.meter-fill{transition:none}}
+.ipv6-note{margin:0 22px 14px}
 .update-now{font-size:11px;color:#55634c;font-variant-numeric:tabular-nums;margin:10px 0}
 .sort-header{display:inline-flex;align-items:center;gap:4px;font:inherit;letter-spacing:inherit;color:inherit;padding:0;cursor:pointer}
 .sort-header:hover,.sort-header.active{color:#263e30}

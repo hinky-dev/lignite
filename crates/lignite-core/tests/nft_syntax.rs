@@ -147,4 +147,31 @@ fn kernel_accepts_generated_rulesets() {
     ips.ids.mode = IdsMode::Ips;
     let listed = load(&nft::render(&ips, &rt), &["enp1s0f0", "enp1s0f1", "enp1s0f1.30"]).unwrap_or_else(|e| panic!("{e}"));
     assert!(listed.contains("queue flags bypass to 0") && !listed.contains("flowtable"), "{listed}");
+
+    // IPv6 in every arrangement: alone, with a portal network, with one
+    // network behind Tor, with a network opted out, and with flow offload.
+    for (label, tor_guest, opt_out_iot) in [("plain", false, false), ("tor network", true, false), ("opt-out", false, true)] {
+        let mut c = everything_on();
+        c.ipv6.enabled = true;
+        if tor_guest {
+            c.tor = Tor { scope: TorScope::Networks, networks: vec!["IoT".into()], router_traffic: RouterTraffic::Direct, direct_ntp: true };
+        }
+        if opt_out_iot {
+            c.networks.iter_mut().find(|n| n.name == "IoT").unwrap().ipv6 = false;
+        }
+        let issues = lignite_core::validate(&c);
+        assert!(!lignite_core::has_errors(&issues), "{issues:?}");
+        let listed = load(&nft::render(&c, &here), &[]).unwrap_or_else(|e| panic!("ipv6 {label}: {e}"));
+        for needle in ["nd-router-solicit", "udp sport 547 udp dport 546", "ipv6: not on this network"] {
+            assert!(listed.contains(needle), "ipv6 {label}: kernel listing lacks {needle}:\n{listed}");
+        }
+        assert!(!listed.contains("ipv6 is not routed"), "{listed}");
+    }
+    let mut c = everything_on();
+    c.ipv6.enabled = true;
+    let listed = load(&nft::render(&c, &rt), &["enp1s0f0", "enp1s0f1", "enp1s0f1.30"]).unwrap_or_else(|e| panic!("ipv6 with offload: {e}"));
+    assert!(listed.contains("flow add @ft") && listed.contains("ipv6: not on this network"), "{listed}");
+    // Off: the kernel is told plainly that IPv6 is not routed.
+    let listed = load(&nft::render(&everything_on(), &Runtime::default()), &[]).unwrap_or_else(|e| panic!("{e}"));
+    assert!(listed.contains("ipv6 is not routed") && !listed.contains("dport 546"), "{listed}");
 }

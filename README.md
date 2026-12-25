@@ -18,6 +18,7 @@ configuration for the ones in Debian and tells them to reload.
 | IDS / IPS | `suricata`, `suricata-update` | chooses interfaces (IDS) or the netfilter queue (IPS), reads alerts |
 | File sharing | `samba` | generates `smb.conf` |
 | File shares stored in S3 | `rclone` mount (FUSE) under Samba | generates one mount unit per share, keeps the access keys apart from the configuration |
+| IPv6 (optional) | `systemd-networkd`: router advertisements, DHCPv6 prefix delegation | generates the upstream and local network settings and the firewall rules |
 | Device list, Wake-on-LAN | the kernel's neighbour table (`iproute2`), `dnsmasq` leases | merges and remembers the machines it sees, sends the wake signal |
 | Captive portal | `nftables` set + redirect | serves the splash page, adds clients to the set |
 | Routing through Tor | `tor` (transparent proxy) + `nftables` redirects | generates `torrc` and the redirect and no-leak rules |
@@ -170,6 +171,40 @@ identify themselves through logins and cookies. Use Tor Browser for that.
 `tests/sandbox/tor.sh` checks all of this against the generated firewall in a
 network of namespaces with a stand-in Tor and a stand-in internet; it runs on
 every push and before every release.
+
+## IPv6
+
+Off by default; **Networks → IPv6** switches it on. The router then asks the
+provider for an address and for a block of addresses to hand on (router
+advertisements and DHCPv6 prefix delegation, by `systemd-networkd`), gives
+each local network that takes part a /64 of that block with itself at `::1`,
+and announces it there, so devices configure themselves and use the router
+for DNS.
+
+There is no address translation with IPv6: every device gets a public
+address, and the firewall is all that stands in front of it. So:
+
+* **Nothing from the internet can open a connection inwards** unless a rule
+  from the upstream network allows it, exactly as the rules already read.
+  Such a rule now reaches real devices, and the configuration check says so.
+* **Networks behind Tor or the guest portal get no IPv6**, and the router's
+  services are closed to IPv6 there: both are policed by IPv4 address, and
+  IPv6 would be a way around them. Routing everything through Tor turns IPv6
+  off altogether.
+* **A network can opt out** (edit the network), and a network that does not
+  take part routes no IPv6 at all, whatever a device there configures.
+* **A rule that blocks one device by its IPv4 address** does not stop that
+  device's IPv6 traffic. The check warns about each such rule.
+
+Each local network needs its own block from the provider. The router asks for
+room for sixteen; a provider that delegates a single /64 gives IPv6 to the
+first network in the list only.
+
+`tests/sandbox/ipv6.sh` loads the generated ruleset into a real kernel inside
+a namespace and sends packets through it: a device reaching out and getting
+its answers, the internet failing to reach in, the networks that take no part,
+the router's own exposure, and IPv4 unchanged. It runs on every push and before
+every release.
 
 ## Devices and Wake-on-LAN
 
@@ -387,8 +422,13 @@ engine, API and console are implemented and tested on a development machine.
 **Nothing has run on the target hardware or on Debian 13 yet**; expect to
 adjust details on first boot. Known gaps:
 
-* **IPv4 only.** IPv6 is not routed (forwarding is off and there is no
-  RA/DHCPv6-PD). ICMPv6 needed for the router itself is allowed.
+* **IPv6** is new and off by default. Its firewall behaviour is tested on a
+  real kernel; getting addresses from a provider (router advertisements,
+  DHCPv6 prefix delegation through `systemd-networkd`) has not run against
+  one. A block rule that names a device by IPv4 address does not cover that
+  device's IPv6 traffic (the configuration check warns). No IPv6 port
+  forwards, none inside VPN tunnels, and the console itself is reached over
+  IPv4.
 * **Suricata** is started with Debian's stock `suricata.yaml` plus
   command-line overrides; the override syntax and the default IPS drop groups
   need checking against a running Suricata 7.

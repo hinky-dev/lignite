@@ -5,11 +5,12 @@ import { cfg, dropZone, layout, message, renameZone, status, toast, update, zone
 import { cidrContains, parseCidr, speed } from '../format';
 import { addressFrom, deviceStatus, nextSort, sortDevices, type Sort, type SortKey } from '../devices';
 import { positionInRegion, validCidr, validIPv4 } from '../topology';
-import { Field, Modal, toNumber, usePoll } from '../ui';
+import { Field, Modal, Toggle, toNumber, usePoll } from '../ui';
+import { ipv6Part } from '../ipv6';
 
 type Editing = { original: string | null; network: Network; vlan: string; mtu: string; lease: string };
 
-const blank = (): Network => ({ name: '', kind: 'lan', interface: '', vlan: null, address: '', gateway: null, mtu: null, dhcp: null, management: false, ping: true });
+const blank = (): Network => ({ name: '', kind: 'lan', interface: '', vlan: null, address: '', gateway: null, mtu: null, dhcp: null, management: false, ping: true, ipv6: true });
 
 export default function Networks() {
   const [editing, setEditing] = createSignal<Editing | null>(null);
@@ -168,7 +169,7 @@ export default function Networks() {
                     <td><button class="rule-name" onClick={() => open(n)}>{n.name}</button></td>
                     <td><span class="zone-chip">{n.kind === 'wan' ? 'Upstream (WAN)' : 'Local'}</span></td>
                     <td><code>{ifname(n)}</code><Show when={n.vlan}><small class="host-address">VLAN {n.vlan} on {n.interface}</small></Show></td>
-                    <td><code>{n.address || 'DHCP client'}</code><small class="host-address">{live(n.name)?.addresses[0] && live(n.name)!.addresses[0] !== n.address ? `now ${live(n.name)!.addresses[0]}` : n.gateway ? `gateway ${n.gateway}` : ''}</small></td>
+                    <td><code>{n.address || 'DHCP client'}</code><small class="host-address">{live(n.name)?.addresses[0] && live(n.name)!.addresses[0] !== n.address ? `now ${live(n.name)!.addresses[0]}` : n.gateway ? `gateway ${n.gateway}` : ''}</small><Show when={live(n.name)?.addresses6?.[0]}><small class="host-address">{live(n.name)!.addresses6[0]}</small></Show></td>
                     <td>{n.dhcp ? <><code>{n.dhcp.start} – {n.dhcp.end}</code><small class="host-address">{n.dhcp.leaseHours} h leases</small></> : <span class="muted-note">Off</span>}</td>
                     <td>{[n.management && 'Console & SSH', n.ping && 'Ping'].filter(Boolean).join(' · ') || <span class="muted-note">None</span>}</td>
                     <td><Show when={live(n.name)} fallback={<span class="muted-note">—</span>}><span class="up-badge" classList={{ down: !live(n.name)!.up }}>{live(n.name)!.up ? 'Up' : live(n.name)!.present ? 'Down' : 'Missing'}</span> <span class="link-speed">{speed(live(n.name)!.speedMbps)}</span></Show></td>
@@ -181,6 +182,34 @@ export default function Networks() {
           <Show when={!cfg().networks.length}><div class="empty">No networks yet. Add an upstream (WAN) network and at least one local network.</div></Show>
         </div>
         <div class="table-footer"><span>Each network is also a firewall zone. VLAN networks share a physical interface with an 802.1Q tag.</span></div>
+      </section>
+
+      <section class="surface rule-surface">
+        <div class="section-title"><div class="rule-title"><h2>IPv6</h2><span class="tiny-tag">{cfg().ipv6.enabled ? 'ON' : 'OFF'}</span></div><Toggle label="IPv6" checked={cfg().ipv6.enabled} onChange={v => update(c => { c.ipv6.enabled = v; })} /></div>
+        <Show when={cfg().ipv6.enabled} fallback={<div class="table-footer"><span>Off: the router and its networks use IPv4 only. Turning it on asks your provider for IPv6 addresses and hands them on to your local networks.</span></div>}>
+          <Show when={cfg().tor.scope === 'all' || cfg().tor.routerTraffic === 'tor'}><div class="connection-warning ipv6-note">IPv6 stays off while everything, or the router's own traffic, goes through Tor. Tor carries no IPv6 here, so it would be a way around it.</div></Show>
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th>NETWORK</th><th>IPV6</th><th>ADDRESS NOW</th></tr></thead>
+              <tbody>
+                <For each={cfg().networks}>
+                  {n => {
+                    const part = () => ipv6Part(cfg(), n);
+                    const now = () => live(n.name)?.addresses6?.[0];
+                    return (
+                      <tr>
+                        <td><span class="rule-name">{n.name}</span></td>
+                        <td>{part().takes ? <span class="up-badge">{part().text}</span> : <span class="muted-note">{part().text}</span>}</td>
+                        <td>{now() ? <code>{now()}</code> : <span class="muted-note">{part().takes ? (n.kind === 'wan' ? 'Nothing from the provider yet' : 'No addresses to hand on yet') : '—'}</span>}</td>
+                      </tr>
+                    );
+                  }}
+                </For>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-footer"><span>Devices on a network with IPv6 get public addresses, with no address translation in front of them. The firewall decides what reaches them, exactly as for IPv4: nothing from the internet gets in unless one of your rules allows it, and Review &amp; apply warns about any rule that does. Each local network needs its own block of addresses from the provider; if the provider hands out only one, the first network in the list gets it. Port forwards remain IPv4 only.</span></div>
+        </Show>
       </section>
 
       <section class="surface rule-surface">
@@ -285,6 +314,7 @@ export default function Networks() {
               <label class="inspector-check"><input type="checkbox" checked={state().network.management} onChange={e => patch({ management: e.currentTarget.checked })} />Allow this console and SSH from this network</label>
               <Show when={state().network.management && state().network.kind === 'wan'}><div class="connection-warning">This exposes the management console and SSH to the upstream network. Prefer a VPN tunnel for remote administration.</div></Show>
               <label class="inspector-check"><input type="checkbox" checked={state().network.ping} onChange={e => patch({ ping: e.currentTarget.checked })} />Answer ping from this network</label>
+              <label class="inspector-check"><input type="checkbox" checked={state().network.ipv6} onChange={e => patch({ ipv6: e.currentTarget.checked })} />{state().network.kind === 'wan' ? 'Ask the provider for IPv6 on this network, when IPv6 is on' : 'Give this network IPv6 addresses, when IPv6 is on'}</label>
               <Show when={error()}><p class="connection-error" role="alert">{error()}</p></Show>
               <div class="modal-actions">
                 <Show when={state().original}><button type="button" class="button danger" onClick={remove}>Remove network</button></Show>

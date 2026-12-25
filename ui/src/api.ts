@@ -13,6 +13,8 @@ export type Network = {
   dhcp: null | { start: string; end: string; leaseHours: number };
   management: boolean;
   ping: boolean;
+  /** Takes part in IPv6 when it is switched on. */
+  ipv6: boolean;
 };
 
 export type Host = {
@@ -76,6 +78,8 @@ export type Config = {
   portal: { enabled: boolean; networks: string[]; title: string; message: string; sessionMinutes: number; passphrase?: string };
   /** `scope: 'all'` with `routerTraffic: 'tor'` is paranoid mode. */
   tor: { scope: 'off' | 'networks' | 'all'; networks: string[]; routerTraffic: 'direct' | 'tor'; directNtp: boolean };
+  /** Off by default: with it on, devices on local networks get public addresses. */
+  ipv6: { enabled: boolean };
 };
 
 export type PendingConfirm = null | { secondsLeft: number; previousGeneration: number | null };
@@ -93,6 +97,8 @@ export type StatusInterface = {
   speedMbps: number | null;
   mac: string | null;
   addresses: string[];
+  /** Public IPv6 addresses; empty when IPv6 is off or nothing has been handed out yet. */
+  addresses6: string[];
   rxBytes: number;
   txBytes: number;
   rxBps: number;

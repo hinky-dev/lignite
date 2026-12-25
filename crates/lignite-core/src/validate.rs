@@ -68,6 +68,7 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
     samba(cfg, &zones, &mut r);
     portal(cfg, &zones, &mut r);
     tor(cfg, &zones, &mut r);
+    ipv6(cfg, &zones, &mut r);
 
     r.0
 }
@@ -586,6 +587,54 @@ fn portal(cfg: &Config, zones: &[Zone], r: &mut Report) {
     }
 }
 
+fn ipv6(cfg: &Config, zones: &[Zone], r: &mut Report) {
+    if !cfg.ipv6.enabled {
+        return;
+    }
+    if !cfg.ipv6_active() {
+        r.warn("ipv6.enabled", "IPv6 stays off while everything, or the router's own traffic, goes through Tor: Tor carries no IPv6 here, so it would be a way around it.");
+        return;
+    }
+    if !zones.iter().any(|z| z.kind == ZoneKind::Wan) {
+        r.warn("ipv6.enabled", "IPv6 needs an upstream (WAN) network to get addresses from.");
+    }
+    let takers: Vec<&str> = cfg.ipv6_networks().iter().map(|n| n.name.as_str()).collect();
+    if takers.is_empty() {
+        r.warn("ipv6.enabled", "No local network takes part in IPv6, so only the router itself would use it. Networks behind Tor or the guest portal never take part.");
+    }
+    if takers.len() > 1 {
+        r.warn(
+            "ipv6.enabled",
+            format!(
+                "Each local network needs its own block of addresses from the provider. Some providers hand out only one; in that case {} gets IPv6 and {} {} without until more are available.",
+                takers[0],
+                takers[1..].join(", "),
+                if takers.len() == 2 { "goes" } else { "go" }
+            ),
+        );
+    }
+    // Devices get public addresses and there is no address translation, so
+    // rules mean something they did not mean with IPv4 alone.
+    let kind = |name: &str| zones.iter().find(|z| z.name == name).map(|z| z.kind);
+    let takes = |name: &str| name == ANY || takers.contains(&name);
+    for (i, rule) in cfg.rules.iter().enumerate().filter(|(_, rule)| rule.enabled) {
+        let by_address = rule.source_address.is_some() || rule.destination_address.is_some();
+        let from_outside = rule.source == ANY || kind(&rule.source) == Some(ZoneKind::Wan);
+        if rule.action == Action::Allow && !by_address && from_outside && takes(&rule.destination) && !takers.is_empty() {
+            r.warn(
+                format!("rules[{i}]"),
+                format!("With IPv6 on, rule \"{}\" lets the internet open connections to devices on {}: they have public IPv6 addresses, with no address translation in front of them.", rule.name, if rule.destination == ANY { "every local network".to_string() } else { rule.destination.clone() }),
+            );
+        }
+        if rule.action == Action::Block && by_address && (takes(&rule.source) || takes(&rule.destination)) && !takers.is_empty() {
+            r.warn(
+                format!("rules[{i}]"),
+                format!("Rule \"{}\" blocks by IPv4 address. With IPv6 on it does not stop the same device's IPv6 traffic, which the rules after it decide.", rule.name),
+            );
+        }
+    }
+}
+
 fn tor(cfg: &Config, zones: &[Zone], r: &mut Report) {
     let t = &cfg.tor;
     for (i, z) in t.networks.iter().enumerate() {
@@ -644,7 +693,7 @@ mod tests {
     fn long_interface_names_still_take_vlans() {
         // X710 ports (i40e) carry a port suffix: enp1s0f0np0 is 11 characters.
         let mut c = Config::starter("enp1s0f0np0", "enp1s0f1np1", "192.168.10.1/24");
-        let vlan = |name: &str, id: u16, third: u8| Network { name: name.into(), kind: NetworkKind::Lan, interface: "enp1s0f1np1".into(), vlan: Some(id), address: Some(format!("192.168.{third}.1/24")), gateway: None, mtu: None, dhcp: None, management: false, ping: true };
+        let vlan = |name: &str, id: u16, third: u8| Network { name: name.into(), kind: NetworkKind::Lan, interface: "enp1s0f1np1".into(), vlan: Some(id), address: Some(format!("192.168.{third}.1/24")), gateway: None, mtu: None, dhcp: None, management: false, ping: true, ipv6: true };
         c.networks.push(vlan("Guest", 20, 20));
         c.networks.push(vlan("Cameras", 1000, 30));
         assert_eq!(c.networks[2].ifname(), "enp1s0f1np1.20");
@@ -697,6 +746,58 @@ mod tests {
         // Older configurations, without the new fields, still load.
         let old: Samba = serde_json::from_str(r#"{"enabled":true,"shares":[{"name":"media","path":"/srv/media"}]}"#).unwrap();
         assert!(!old.discovery && old.shares[0].s3.is_none());
+    }
+
+    #[test]
+    fn ipv6_changes_what_rules_mean() {
+        let warned = |c: &Config, text: &str| validate(c).iter().any(|i| i.severity == Severity::Warning && i.message.contains(text));
+        let mut c = Config::demo();
+        let quiet = validate(&c).len();
+        c.ipv6.enabled = true;
+        assert_eq!(errors(&c), Vec::<String>::new());
+        // The demo has three local networks: say plainly what happens if the provider gives one block.
+        assert!(warned(&c, "LAN gets IPv6 and Guest, IoT go without"));
+        assert_eq!(validate(&c).len(), quiet + 1, "nothing else to say about the demo policy: {:?}", validate(&c));
+
+        // A rule from the internet into a local network now reaches real devices.
+        let mut inbound = c.rules[0].clone();
+        inbound.id = "in".into();
+        inbound.name = "Web in".into();
+        inbound.source = "WAN".into();
+        inbound.destination = "LAN".into();
+        c.rules.push(inbound.clone());
+        assert!(warned(&c, "\"Web in\" lets the internet open connections to devices on LAN"));
+        // Not when the rule is tied to an IPv4 address (a port forward), switched off, or aimed at a network without IPv6.
+        c.rules.last_mut().unwrap().destination_address = Some("192.168.10.20".into());
+        assert!(!warned(&c, "lets the internet open connections"));
+        c.rules.last_mut().unwrap().destination_address = None;
+        c.rules.last_mut().unwrap().enabled = false;
+        assert!(!warned(&c, "lets the internet open connections"));
+        c.rules.last_mut().unwrap().enabled = true;
+        c.networks.iter_mut().find(|n| n.name == "LAN").unwrap().ipv6 = false;
+        assert!(!warned(&c, "lets the internet open connections"));
+        c.networks.iter_mut().find(|n| n.name == "LAN").unwrap().ipv6 = true;
+        c.rules.last_mut().unwrap().source = ANY.into();
+        c.rules.last_mut().unwrap().destination = ANY.into();
+        assert!(warned(&c, "devices on every local network"));
+        c.rules.pop();
+
+        // A block by IPv4 address no longer covers everything that device sends.
+        let mut block = inbound;
+        block.name = "Block the TV".into();
+        block.source = "LAN".into();
+        block.destination = "WAN".into();
+        block.action = Action::Block;
+        block.source_address = Some("192.168.10.102".into());
+        c.rules.insert(0, block);
+        assert!(warned(&c, "\"Block the TV\" blocks by IPv4 address"));
+        c.ipv6.enabled = false;
+        assert!(!warned(&c, "blocks by IPv4 address") && !warned(&c, "gets IPv6"));
+
+        // Switched on but ruled out by Tor: one warning saying so, and none of the others.
+        c.ipv6.enabled = true;
+        c.tor.scope = TorScope::All;
+        assert!(warned(&c, "IPv6 stays off while everything") && !warned(&c, "blocks by IPv4 address"));
     }
 
     #[test]

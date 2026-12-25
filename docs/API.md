@@ -70,7 +70,9 @@ type Status = {
            swapTotalKb: number; swapFreeKb: number};
   interfaces: Array<{zone: string; kind: 'wan'|'lan'|'vpn'; ifname: string;
            present: boolean; up: boolean; speedMbps: number|null; mac: string|null;
-           addresses: string[]; rxBytes: number; txBytes: number;
+           addresses: string[];
+           addresses6: string[];                // public IPv6 addresses; empty when off or none yet
+           rxBytes: number; txBytes: number;
            rxBps: number; txBps: number}>;      // Bps = bits per second
   services: Array<{unit: string; wanted: boolean; active: boolean}>;
   leases: Array<{mac: string; address: string; hostname: string|null;
@@ -242,6 +244,7 @@ type Config = {
         networks: string[];                  // used when scope is 'networks'
         routerTraffic: 'direct'|'tor';       // the router's own traffic
         directNtp: boolean};                 // keep time sync direct when routerTraffic is 'tor'
+  ipv6: {enabled: boolean};                  // off by default; see "IPv6" in the README
 };
 
 type Network = {
@@ -255,6 +258,8 @@ type Network = {
   dhcp: null | {start: string; end: string; leaseHours: number};
   management: boolean;         // console + SSH reachable from this network
   ping: boolean;
+  ipv6: boolean;               // takes part when IPv6 is on (default true): an upstream network
+                               // asks the provider, a local one hands addresses to its devices
 };
 
 type Host = {id: string; name: string; address: string; zone: string;

@@ -46,6 +46,7 @@ pub struct Config {
     pub samba: Samba,
     pub portal: Portal,
     pub tor: Tor,
+    pub ipv6: Ipv6,
 }
 
 impl Default for Config {
@@ -63,6 +64,7 @@ impl Default for Config {
             samba: Samba::default(),
             portal: Portal::default(),
             tor: Tor::default(),
+            ipv6: Ipv6::default(),
         }
     }
 }
@@ -126,6 +128,10 @@ pub struct Network {
     /// Answer ICMP echo requests arriving from this network.
     #[serde(default)]
     pub ping: bool,
+    /// Take part in IPv6 when it is switched on: an upstream network asks the
+    /// provider for addresses, a local one gets a subnet of what was delegated.
+    #[serde(default = "yes")]
+    pub ipv6: bool,
 }
 
 impl Network {
@@ -574,6 +580,20 @@ pub enum RouterTraffic {
 /// Routing through Tor. Tor carries TCP and DNS only, so everything else a
 /// Tor-routed network sends to the internet is refused rather than leaked.
 ///
+/// IPv6. Off by default: with it on, devices on local networks get public
+/// addresses, so nothing but the firewall stands between them and the internet.
+///
+/// The router asks the provider for an address (router advertisements and
+/// DHCPv6) and for a block of addresses to hand on (prefix delegation), gives
+/// each taking-part local network a /64 of that block, and announces it there
+/// so devices configure themselves (SLAAC). There is no IPv6 address
+/// translation and no IPv6 port forwarding.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ipv6 {
+    pub enabled: bool,
+}
+
 /// `scope: all` together with `routerTraffic: tor` is "paranoid" mode: nothing
 /// leaves the router for the internet except through Tor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -680,6 +700,27 @@ impl Config {
             .collect()
     }
 
+    /// Whether IPv6 is really in use. Sending everything through Tor rules
+    /// it out: Tor carries no IPv6 here, so it would be a way around Tor.
+    pub fn ipv6_active(&self) -> bool {
+        self.ipv6.enabled && self.tor.scope != TorScope::All && self.tor.router_traffic != RouterTraffic::Tor
+    }
+
+    /// The local networks that get IPv6, in the order their subnets are
+    /// numbered. Networks behind Tor or the captive portal never do: both
+    /// work by IPv4 address, and IPv6 would be a way around them.
+    pub fn ipv6_networks(&self) -> Vec<&Network> {
+        if !self.ipv6_active() {
+            return vec![];
+        }
+        let tor: Vec<String> = self.tor_zones().into_iter().map(|z| z.name).collect();
+        self.networks
+            .iter()
+            .filter(|n| n.kind == NetworkKind::Lan && n.ipv6)
+            .filter(|n| !tor.contains(&n.name) && !(self.portal.enabled && self.portal.networks.contains(&n.name)))
+            .collect()
+    }
+
     pub fn zone(&self, name: &str) -> Option<Zone> {
         self.zones().into_iter().find(|z| z.name == name)
     }
@@ -724,6 +765,7 @@ impl Config {
                     dhcp: None,
                     management: false,
                     ping: false,
+                    ipv6: true,
                 },
                 Network {
                     name: "LAN".into(),
@@ -736,6 +778,7 @@ impl Config {
                     dhcp: pool,
                     management: true,
                     ping: true,
+                    ipv6: true,
                 },
             ],
             rules: vec![Rule {
@@ -777,6 +820,7 @@ impl Config {
             }),
             management: false,
             ping: true,
+            ipv6: true,
         };
         c.networks.push(vlan("Guest", 20, 20));
         c.networks.push(vlan("IoT", 30, 30));

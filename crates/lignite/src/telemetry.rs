@@ -116,6 +116,9 @@ pub struct InterfaceStatus {
     pub speed_mbps: Option<u32>,
     pub mac: Option<String>,
     pub addresses: Vec<String>,
+    /// Public (global) IPv6 addresses, with prefix length. Empty when IPv6
+    /// is off, or the provider has not handed anything out yet.
+    pub addresses6: Vec<String>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_bps: f64,
@@ -188,9 +191,19 @@ fn sysfs(sys: &Sys, ifname: &str, attr: &str) -> Option<String> {
 
 /// IPv4 addresses per interface, from `ip -j -4 addr show`.
 fn addresses(sys: &Sys) -> HashMap<String, Vec<String>> {
-    let out = sys.run("ip", &["-j", "-4", "addr", "show"]);
+    parse_addresses(&sys.run("ip", &["-j", "-4", "addr", "show"]).stdout)
+}
+
+/// Public IPv6 addresses per interface. Link-local ones say nothing about
+/// whether the provider gave the router anything; temporary and deprecated
+/// ones are left out too.
+fn addresses6(sys: &Sys) -> HashMap<String, Vec<String>> {
+    parse_addresses(&sys.run("ip", &["-j", "-6", "addr", "show", "scope", "global", "-temporary", "-deprecated"]).stdout)
+}
+
+fn parse_addresses(json: &str) -> HashMap<String, Vec<String>> {
     let mut map = HashMap::new();
-    if let Ok(Value::Array(links)) = serde_json::from_str::<Value>(&out.stdout) {
+    if let Ok(Value::Array(links)) = serde_json::from_str::<Value>(json) {
         for link in links {
             let Some(name) = link["ifname"].as_str() else { continue };
             let addrs = link["addr_info"]
@@ -223,6 +236,9 @@ pub fn status(sys: &Sys, cfg: &Config, telemetry: &Telemetry) -> Status {
     };
 
     let addrs = addresses(sys);
+    let addrs6 = if cfg.ipv6_active() { addresses6(sys) } else { HashMap::new() };
+    // Demo mode shows what a provider's block looks like once handed on.
+    let demo6: Vec<&str> = if demo { cfg.ipv6_networks().iter().map(|n| n.name.as_str()).collect() } else { vec![] };
     let interfaces = zones
         .iter()
         .map(|z| {
@@ -246,6 +262,11 @@ pub fn status(sys: &Sys, cfg: &Config, telemetry: &Telemetry) -> Status {
                     Some(a) => a.clone(),
                     None if demo => z.cidr.map(|c| vec![format!("{}/{}", c.addr, c.prefix)]).unwrap_or_else(|| vec!["203.0.113.24/24".into()]),
                     None => vec![],
+                },
+                addresses6: match addrs6.get(&z.ifname) {
+                    Some(a) => a.clone(),
+                    None if demo && cfg.ipv6_active() && z.kind == ZoneKind::Wan => vec!["2001:db8:0:1:1c2f:8dff:fe3a:9b10/64".into()],
+                    None => demo6.iter().position(|n| *n == z.name).map(|i| vec![format!("2001:db8:35{i:x}0::1/64")]).unwrap_or_default(),
                 },
                 rx_bytes: s.rx,
                 tx_bytes: s.tx,
