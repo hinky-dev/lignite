@@ -200,6 +200,12 @@ Each local network needs its own block from the provider. The router asks for
 room for sixteen; a provider that delegates a single /64 gives IPv6 to the
 first network in the list only.
 
+When a network stops taking part (the block moves to another network, the
+network is opted out, or IPv6 is switched off), Lignite removes the address
+and the route it had there. `systemd-networkd` leaves both until they expire,
+and a router with two routes for one block sends half of the answers out of
+the wrong port.
+
 `tests/sandbox/ipv6.sh` loads the generated ruleset into a real kernel inside
 a namespace and sends packets through it: a device reaching out and getting
 its answers, the internet failing to reach in, the networks that take no part,
@@ -424,8 +430,8 @@ adjust details on first boot. Known gaps:
 
 * **IPv6** is new and off by default. Its firewall behaviour is tested on a
   real kernel; getting addresses from a provider (router advertisements,
-  DHCPv6 prefix delegation through `systemd-networkd`) has not run against
-  one. A block rule that names a device by IPv4 address does not cover that
+  DHCPv6 prefix delegation through `systemd-networkd`) has run against one
+  provider, AT&T fiber, which delegates a single /64. A block rule that names a device by IPv4 address does not cover that
   device's IPv6 traffic (the configuration check warns). No IPv6 port
   forwards, none inside VPN tunnels, and the console itself is reached over
   IPv4.

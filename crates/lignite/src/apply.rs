@@ -500,6 +500,15 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
         }
     }
 
+    // A local network that does not take part in IPv6 must not keep an
+    // address from a block it was given earlier; see `clear_stale_ipv6`.
+    let takes_part: HashSet<String> = cfg.ipv6_networks().iter().map(|n| n.ifname()).collect();
+    for zone in cfg.zones().iter().filter(|z| z.kind == lignite_core::config::ZoneKind::Lan && !takes_part.contains(&z.ifname)) {
+        if let Some(done) = nic::clear_stale_ipv6(sys, &zone.ifname) {
+            run.note(done);
+        }
+    }
+
     // 4. The full ruleset, now that devices exist.
     load_live_ruleset(sys, cfg, run.log);
 

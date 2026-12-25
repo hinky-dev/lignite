@@ -68,6 +68,66 @@ pub fn ensure_rx_ring(sys: &Sys, port: &str) -> Option<String> {
     })
 }
 
+/// How many public (global) IPv6 addresses `ip -json -6 addr show dev PORT scope global` lists.
+pub fn count_global6(json: &str) -> usize {
+    let Ok(serde_json::Value::Array(links)) = serde_json::from_str::<serde_json::Value>(json) else { return 0 };
+    links.iter().filter_map(|l| l["addr_info"].as_array()).map(|a| a.iter().filter(|i| i["scope"] == "global").count()).sum()
+}
+
+/// The routes to public IPv6 networks in `ip -json -6 route show dev PORT`:
+/// everything but the link-local network, multicast and a default route.
+pub fn global_routes6(json: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Array(routes)) = serde_json::from_str::<serde_json::Value>(json) else { return vec![] };
+    routes
+        .iter()
+        .filter_map(|r| r["dst"].as_str())
+        .filter(|dst| dst.contains(':') && !dst.starts_with("fe80") && !dst.starts_with("ff"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Takes public IPv6 addresses, and the routes to their networks, off a
+/// local network that does not take part in IPv6. Returns what was done, for
+/// the log.
+///
+/// Lignite only ever puts these there by handing the network a share of the
+/// provider's block. When the network stops taking part (the block moved to
+/// another network, the network was opted out, or IPv6 was switched off)
+/// systemd-networkd leaves both in place until they expire, and the route
+/// outlives the address. The router then has two routes for one block and
+/// sends half of the answers out of the wrong port, where the firewall
+/// rightly drops them: IPv6 that works for some connections and not others.
+pub fn clear_stale_ipv6(sys: &Sys, port: &str) -> Option<String> {
+    if !sys.exec || !sys.exists(&format!("/sys/class/net/{port}")) {
+        return None;
+    }
+    let addresses = count_global6(&sys.run("ip", &["-json", "-6", "addr", "show", "dev", port, "scope", "global"]).stdout);
+    let mut failed = vec![];
+    if addresses > 0 {
+        let out = sys.run("ip", &["-6", "addr", "flush", "dev", port, "scope", "global"]);
+        if !out.ok {
+            failed.push(out.reason());
+        }
+    }
+    // Read after the addresses are gone: the kernel removes the routes it
+    // added for them itself, and what is left was installed separately.
+    let routes = global_routes6(&sys.run("ip", &["-json", "-6", "route", "show", "dev", port]).stdout);
+    for dst in &routes {
+        let out = sys.run("ip", &["-6", "route", "del", dst, "dev", port]);
+        if !out.ok {
+            failed.push(out.reason());
+        }
+    }
+    if addresses == 0 && routes.is_empty() {
+        return None;
+    }
+    Some(if failed.is_empty() {
+        format!("removed what was left on {port} from when it took part in IPv6 ({addresses} address{}, {} route{})", if addresses == 1 { "" } else { "es" }, routes.len(), if routes.len() == 1 { "" } else { "s" })
+    } else {
+        format!("could not fully remove what was left on {port} from when it took part in IPv6: {}", failed.join("; "))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +152,23 @@ mod tests {
         assert_eq!(target(8160, 8160), None, "never shrinks a ring someone made larger");
         assert_eq!(target(1024, 256), Some(1024), "a card that cannot reach the goal gets its maximum");
         assert_eq!(target(1024, 1024), None);
+    }
+
+    #[test]
+    fn counts_leftover_public_addresses() {
+        // As printed for a port that kept a share of the provider's block: one public address, one link-local.
+        let left = r#"[{"ifindex":5,"ifname":"enx9cebe8a6f2bc","addr_info":[{"family":"inet6","local":"2001:db8:35f::1","prefixlen":64,"scope":"global","dynamic":true,"mngtmpaddr":true,"valid_life_time":2458}]}]"#;
+        assert_eq!(count_global6(left), 1);
+        assert_eq!(count_global6("[]"), 0);
+        assert_eq!(count_global6(r#"[{"ifname":"lan0","addr_info":[]}]"#), 0);
+        assert_eq!(count_global6(r#"[{"ifname":"lan0","addr_info":[{"local":"fe80::1","scope":"link"}]}]"#), 0);
+        assert_eq!(count_global6(""), 0);
+        // The route to the block outlives the address; the link-local network and a default route are not ours to remove.
+        let routes = r#"[{"dst":"2001:db8:35f::/64","protocol":"kernel","metric":256,"expires":2379},{"dst":"fe80::/64","protocol":"kernel","metric":256},{"dst":"default","gateway":"fe80::1"},{"dst":"ff00::/8","metric":256}]"#;
+        assert_eq!(global_routes6(routes), ["2001:db8:35f::/64"]);
+        assert!(global_routes6("[]").is_empty() && global_routes6("").is_empty());
+        // Dry runs and scratch roots never touch a port.
+        assert_eq!(clear_stale_ipv6(&Sys::new(None, false), "lo"), None);
     }
 
     #[test]
