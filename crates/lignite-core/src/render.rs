@@ -207,8 +207,10 @@ net.core.wmem_max = 16777216
 
 // ---- SSH keys ---------------------------------------------------------------
 
-/// One `authorized_keys` file per account that has keys, and, only when
-/// there are keys at all, the setting that makes the SSH server read them.
+/// One `authorized_keys` file per account that has keys, and the SSH server
+/// settings Lignite adds: where those files are, and whether passwords are
+/// accepted. With no keys and passwords allowed there is nothing to add, and
+/// the server's configuration is not touched.
 ///
 /// Each line is rebuilt from a checked key type, the key, and a label made of
 /// harmless characters, so nothing pasted into the console can become an
@@ -227,14 +229,23 @@ fn ssh_keys(cfg: &Config) -> Vec<RenderedFile> {
         }
         out.push(file(&format!("{SSH_KEYS_DIR}/{account}"), s, Subsystem::Ssh));
     }
+    // The server takes the first value it reads for each setting, and reads
+    // this directory before its main file, so these lines decide unless a
+    // file sorted before this one says otherwise (activation checks).
+    let mut settings = String::new();
     if !out.is_empty() {
-        out.push(file(
-            SSHD_DROPIN,
-            format!(
-                "{HEADER}# Keys added in the Lignite console are kept in one file per account, outside\n# home directories. The usual files in each home directory still work.\nAuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 {SSH_KEYS_DIR}/%u\n"
-            ),
-            Subsystem::Ssh,
-        ));
+        let _ = write!(
+            settings,
+            "# Keys added in the Lignite console are kept in one file per account, outside\n# home directories. The usual files in each home directory still work.\nAuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 {SSH_KEYS_DIR}/%u\n"
+        );
+    }
+    if !cfg.system.ssh_password_login {
+        // Both ways a password can be typed: directly, and through the
+        // challenge-and-response exchange that PAM offers.
+        settings.push_str("# Password logins are switched off in the Lignite console: keys only.\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n");
+    }
+    if !settings.is_empty() {
+        out.push(file(SSHD_DROPIN, format!("{HEADER}{settings}"), Subsystem::Ssh));
     }
     out
 }
@@ -747,6 +758,17 @@ mod tests {
         let dropin = get(&files, SSHD_DROPIN);
         assert!(dropin.ends_with("AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/lignite-authorized-keys/%u\n"), "{dropin}");
         assert_eq!(dropin.lines().filter(|l| !l.starts_with('#')).count(), 1, "one setting, nothing else");
+
+        // Passwords off: two more lines. With no keys left, those are all there is; back on, the file goes.
+        c.system.ssh_password_login = false;
+        let settings = |c: &Config| render(c, &Runtime::default()).iter().find(|f| f.path == SSHD_DROPIN).map(|f| f.content.lines().filter(|l| !l.starts_with('#')).map(str::to_string).collect::<Vec<_>>());
+        assert_eq!(settings(&c).unwrap()[1..], ["PasswordAuthentication no", "KbdInteractiveAuthentication no"]);
+        assert!(settings(&c).unwrap()[0].starts_with("AuthorizedKeysFile "));
+        let saved = std::mem::take(&mut c.system.ssh_keys);
+        assert_eq!(settings(&c).unwrap(), ["PasswordAuthentication no", "KbdInteractiveAuthentication no"]);
+        c.system.ssh_password_login = true;
+        assert_eq!(settings(&c), None, "nothing to say: the server's configuration is left alone");
+        c.system.ssh_keys = saved;
 
         // Even a configuration that skipped validation cannot put more than a key on a line:
         // options and second lines are dropped with the entry, and the label is reduced to harmless characters.

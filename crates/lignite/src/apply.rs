@@ -615,40 +615,70 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
     }
     run.unit("suricata.service", cfg.ids.enabled, changed.contains(&Subsystem::Suricata));
     if sshd_setting_changed {
-        reload_sshd(&mut run, wanted.contains(render::SSHD_DROPIN));
+        reload_sshd(&mut run, !cfg.system.ssh_keys.is_empty(), !cfg.system.ssh_password_login);
     }
     run.ok
 }
 
-/// Has the SSH server pick up a change to its settings, and checks that the
-/// keys added in the console are really what it will read. The server is
-/// never restarted, and a configuration it rejects is never loaded: sessions
-/// in progress, and the way back in, are left alone.
-fn reload_sshd(run: &mut Run, keys_wanted: bool) {
+/// Has the SSH server pick up a change to its settings, and checks that
+/// what Lignite asked for is really in effect. The server is never
+/// restarted, and a configuration it rejects is never loaded: sessions in
+/// progress, and the way back in, are left alone.
+fn reload_sshd(run: &mut Run, keys_wanted: bool, passwords_off: bool) {
     if !run.sys.has("sshd") {
-        run.note("the SSH server is not installed, so the SSH keys are stored but cannot be used yet");
+        run.note("the SSH server is not installed, so the SSH settings are stored but have no effect yet");
         return;
     }
     if !run.step("checking the SSH server's configuration", "sshd", &["-t"]) {
-        run.note("the SSH server keeps its previous settings; keys added in the console will not work until its configuration is valid");
+        run.note("the SSH server keeps its previous settings until its configuration is valid");
         return;
     }
     if run.quiet("systemctl", &["is-active", "--quiet", "ssh.service"]) {
         run.step("reloading the SSH server", "systemctl", &["reload", "ssh.service"]);
     }
-    if keys_wanted {
-        // Another file under sshd_config.d that sets the same option first wins.
-        let effective = run.sys.run("sshd", &["-T"]);
-        if effective.ok && !effective.stdout.contains(render::SSH_KEYS_DIR) {
+    // The server takes the first value it reads for a setting; another file
+    // under sshd_config.d sorted before Lignite's would win. Ask the server.
+    let effective = run.sys.run("sshd", &["-T"]);
+    if !effective.ok {
+        return;
+    }
+    for line in effective_ssh_report(&effective.stdout, keys_wanted, passwords_off) {
+        if line.starts_with("WARNING") {
             run.ok = false;
-            run.note(format!(
-                "the SSH server is not reading keys from {}: another setting of AuthorizedKeysFile in /etc/ssh takes precedence over Lignite's. Keys added in the console will not work until that is removed",
+        }
+        run.note(line);
+    }
+}
+
+/// Compares what the SSH server says its settings are (`sshd -T`) with what
+/// the configuration asked for. Lines starting with `WARNING` mean the
+/// server is not doing what the console shows.
+fn effective_ssh_report(sshd_t: &str, keys_wanted: bool, passwords_off: bool) -> Vec<String> {
+    // Setting names are printed in lower case by older servers and as written by newer ones.
+    let value = |name: &str| sshd_t.lines().find_map(|l| l.split_once(' ').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_ascii_lowercase()));
+    let mut out = vec![];
+    if keys_wanted {
+        if sshd_t.contains(render::SSH_KEYS_DIR) {
+            out.push("the SSH server reads the keys added in the console".to_string());
+        } else {
+            out.push(format!(
+                "WARNING: the SSH server is not reading keys from {}: another setting of AuthorizedKeysFile in /etc/ssh takes precedence over Lignite's. Keys added in the console will not work until that is removed",
                 render::SSH_KEYS_DIR
             ));
-        } else {
-            run.note("the SSH server now also reads the keys added in the console");
         }
     }
+    let passwords = value("passwordauthentication").unwrap_or_default();
+    let interactive = value("kbdinteractiveauthentication").unwrap_or_default();
+    if passwords_off {
+        if passwords == "no" && interactive != "yes" {
+            out.push("password logins over SSH are off: keys only".to_string());
+        } else {
+            out.push("WARNING: password logins over SSH are still accepted: another setting in /etc/ssh takes precedence over Lignite's. Remove it, or passwords stay usable whatever the console shows".to_string());
+        }
+    } else if passwords == "yes" {
+        out.push("password logins over SSH are allowed".to_string());
+    }
+    out
 }
 
 /// One-time hand-over from Debian's ifupdown (or NetworkManager) to
@@ -789,6 +819,32 @@ pub fn portal_sessions(sys: &Sys) -> HashMap<Ipv4Addr, u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_what_the_ssh_server_is_really_doing() {
+        let keys = format!("authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2 {}/%u", render::SSH_KEYS_DIR);
+        let server = |passwords: &str, interactive: &str, with_keys: bool| format!("port 22\n{}\npasswordauthentication {passwords}\nkbdinteractiveauthentication {interactive}\n", if with_keys { keys.as_str() } else { "authorizedkeysfile .ssh/authorized_keys" });
+        let warns = |lines: &[String]| lines.iter().filter(|l| l.starts_with("WARNING")).count();
+
+        // Everything as asked.
+        let ok = effective_ssh_report(&server("no", "no", true), true, true);
+        assert_eq!((ok.len(), warns(&ok)), (2, 0), "{ok:?}");
+        assert!(ok[1].contains("keys only"));
+        // Passwords were meant to be off, but something else on the router keeps them on.
+        let still_on = effective_ssh_report(&server("yes", "no", true), true, true);
+        assert!(still_on.iter().any(|l| l.starts_with("WARNING: password logins over SSH are still accepted")), "{still_on:?}");
+        // Off directly but still offered through the challenge-and-response route.
+        assert_eq!(warns(&effective_ssh_report(&server("no", "yes", true), true, true)), 1);
+        // The keys directory is not what the server reads.
+        let no_keys = effective_ssh_report(&server("yes", "no", false), true, false);
+        assert!(no_keys[0].starts_with("WARNING: the SSH server is not reading keys"), "{no_keys:?}");
+        // Passwords allowed and no keys: one plain line, no warning.
+        assert_eq!(effective_ssh_report(&server("yes", "no", false), false, false), ["password logins over SSH are allowed"]);
+        // Newer servers print setting names as written.
+        let newer = format!("AuthorizedKeysFile {}/%u\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n", render::SSH_KEYS_DIR);
+        assert_eq!(warns(&effective_ssh_report(&newer, true, true)), 0);
+        assert_eq!(effective_ssh_report(&newer, true, true).len(), 2);
+    }
 
     fn scratch(name: &str) -> Sys {
         let dir = std::env::temp_dir().join(format!("lignite-apply-{name}-{}", std::process::id()));

@@ -61,7 +61,9 @@ export type S3ShareStatus = {
 
 export type Config = {
   version: number;
-  system: { hostname: string; domain: string; adminPort: number; sshPort: number; sshKeys?: SshKey[] };
+  system: { hostname: string; domain: string; adminPort: number; sshPort: number; sshKeys?: SshKey[];
+    /** False: the SSH server accepts keys only. The console is not affected. */
+    sshPasswordLogin?: boolean };
   networks: Network[];
   hosts: Host[];
   rules: Rule[];

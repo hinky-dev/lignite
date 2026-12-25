@@ -3,7 +3,7 @@ import { KeyRound, Plus } from 'lucide-solid';
 import { api } from '../api';
 import { cfg, status, toast, update } from '../store';
 import { fingerprint, keyName, kindLabel, parsePublicKey } from '../sshkey';
-import { Modal, usePoll } from '../ui';
+import { Modal, Setting, Toggle, usePoll } from '../ui';
 
 type Adding = { name: string; user: string; text: string; error: string };
 
@@ -14,6 +14,7 @@ export default function SshKeys() {
   /** Fingerprints by stored key, filled in as they are computed. */
   const [prints, setPrints] = createSignal<Record<string, string>>({});
   const keys = () => cfg().system.sshKeys || [];
+  const passwords = () => cfg().system.sshPasswordLogin !== false;
   const names = () => accounts.data()?.accounts.map(a => a.name) || [];
   const address = () => (status()?.interfaces.find(i => i.kind === 'lan')?.addresses[0] || '').split('/')[0] || 'router-address';
 
@@ -71,7 +72,13 @@ export default function SshKeys() {
         </table>
         <Show when={!keys().length}><div class="empty"><KeyRound size={16} /> No keys yet. Add your public key to log in over SSH without typing a password.</div></Show>
       </div>
-      <p class="section-note footer-note">Log in with <code>ssh{cfg().system.sshPort === 22 ? '' : ` -p ${cfg().system.sshPort}`} {keys()[0]?.user || 'account'}@{address()}</code> from a network that allows management access. Keys are kept on the router in a file only root can change; the usual <code>~/.ssh/authorized_keys</code> still works, and password logins are not changed. The fingerprint is what <code>ssh-keygen -lf</code> prints for the same key on your computer.</p>
+      <div class="ssh-passwords">
+        <Setting title="Password logins over SSH" note={passwords() ? 'An account’s password is accepted as well as its keys. Turn this off once your key works, so a key is the only way in over SSH.' : 'Off: only keys log in over SSH. This console, and a keyboard and screen on the router itself, still take a password, so you can turn this back on here.'}>
+          <Toggle label="Password logins over SSH" checked={passwords()} onChange={v => update(c => { c.system.sshPasswordLogin = v; })} />
+        </Setting>
+        <Show when={!passwords() && !keys().length}><div class="connection-warning">No key is listed here. Unless one is already installed in an account’s own <code>~/.ssh/authorized_keys</code>, nobody will be able to log in over SSH once you apply.</div></Show>
+      </div>
+      <p class="section-note footer-note">Log in with <code>ssh{cfg().system.sshPort === 22 ? '' : ` -p ${cfg().system.sshPort}`} {keys()[0]?.user || 'account'}@{address()}</code> from a network that allows management access. Keys are kept on the router in a file only root can change; the usual <code>~/.ssh/authorized_keys</code> still works. The fingerprint is what <code>ssh-keygen -lf</code> prints for the same key on your computer.</p>
 
       <Show when={adding()}>
         {state => (

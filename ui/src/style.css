@@ -55,6 +55,8 @@
 .make-first{margin-left:14px}
 .fingerprint{font-size:9px;word-break:break-all}
 .footer-note{padding:0 22px 6px;font-size:10px}
+.ssh-passwords{padding:0 22px 4px}
+.ssh-passwords .connection-warning{margin:4px 0 12px}
 .key-paste{font-family:monospace;font-size:11px!important;word-break:break-all}
 .empty svg{vertical-align:-3px;margin-right:6px}
 .update-now{font-size:11px;color:#55634c;font-variant-numeric:tabular-nums;margin:10px 0}

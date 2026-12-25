@@ -81,6 +81,10 @@ pub struct System {
     /// SSH public keys that may log in to the router, each to one account.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ssh_keys: Vec<SshKey>,
+    /// Whether the SSH server accepts an account's password. Off leaves keys
+    /// as the only way in over SSH; the console and a keyboard and screen on
+    /// the router itself are not affected.
+    pub ssh_password_login: bool,
 }
 
 /// One SSH public key and the account it logs in to. Public keys are not
@@ -104,6 +108,7 @@ impl Default for System {
             admin_port: 8443,
             ssh_port: 22,
             ssh_keys: vec![],
+            ssh_password_login: true,
         }
     }
 }

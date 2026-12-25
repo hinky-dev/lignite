@@ -114,6 +114,12 @@ fn system(cfg: &Config, r: &mut Report) {
             }
         }
     }
+    if !s.ssh_password_login && s.ssh_keys.is_empty() {
+        r.warn(
+            "system.sshPasswordLogin",
+            "Password logins over SSH are being turned off and no SSH key is listed here. Unless a key is already installed in an account's own ~/.ssh/authorized_keys, nobody will be able to log in over SSH. The console, and a keyboard and screen on the router, still work.",
+        );
+    }
     if s.ssh_keys.len() > 64 {
         r.error("system.sshKeys", "At most 64 SSH keys.");
     }
@@ -900,6 +906,17 @@ mod tests {
             assert!(e.iter().any(|m| m.starts_with(path) && m.contains(needle)), "wanted {path}: {needle} in {e:?}");
             c.system.ssh_keys.pop();
         }
+
+        // Turning passwords off with no key listed is allowed, and called out; with a key it is not.
+        let warned = |c: &Config| validate(c).iter().any(|i| i.severity == Severity::Warning && i.path == "system.sshPasswordLogin");
+        assert!(!warned(&c));
+        c.system.ssh_password_login = false;
+        assert!(!warned(&c), "a key is listed");
+        let saved = std::mem::take(&mut c.system.ssh_keys);
+        assert!(warned(&c) && errors(&c).is_empty());
+        c.system.ssh_password_login = true;
+        assert!(!warned(&c));
+        c.system.ssh_keys = saved;
 
         // Logging in as root is allowed, and called out.
         c.system.ssh_keys.push(key("Emergency", "root", KEY));

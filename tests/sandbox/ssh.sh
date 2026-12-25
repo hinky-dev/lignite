@@ -9,6 +9,8 @@
 #   - a pasted line carrying options (a command to run) is refused outright,
 #     and never reaches a file;
 #   - removing a key stops it working at the next login, with no reload.
+#   - switching password logins off makes the server stop offering them, while
+#     keys keep working.
 #
 #   tests/sandbox/ssh.sh [path/to/lignite]
 #
@@ -113,36 +115,81 @@ ln -s "$KEYS/$ME" "$WORK/keyfile-as-first-applied"; namei -l "$KEYS/$ME" >"$WORK
 check "the server setting adds Lignite's directory to the usual files" grep -qx "AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/lignite-authorized-keys/%u" "$R/etc/ssh/sshd_config.d/10-lignite.conf"
 
 echo "== a real SSH server reading only what Lignite generated"
-# Lignite's own setting, with its directory moved into the scratch root and the
-# home-directory files left out, so a login can only succeed through Lignite's file.
-OURS="$(awk '/^AuthorizedKeysFile/{print $NF}' "$R/etc/ssh/sshd_config.d/10-lignite.conf")"
-SETTING="AuthorizedKeysFile ${OURS/#\/etc\/ssh\/lignite-authorized-keys/$KEYS}"
-cat >"$WORK/sshd_config" <<CONF
+# The server's configuration is Lignite's own settings file, line for line,
+# followed by what a test server needs. The server takes the first value it
+# reads for a setting, so Lignite's lines decide wherever they say anything.
+# Only Lignite's key directory is kept (moved into the scratch root), so a
+# login can succeed through Lignite's file and nothing else.
+PENALTIES=""
+server_config() {
+  {
+    if [ -f "$R/etc/ssh/sshd_config.d/10-lignite.conf" ]; then
+      grep -v '^#' "$R/etc/ssh/sshd_config.d/10-lignite.conf" \
+        | sed -E "s#^AuthorizedKeysFile .* /etc/ssh/lignite-authorized-keys/#AuthorizedKeysFile $KEYS/#"
+    fi
+    cat <<CONF
 Port $PORT
 ListenAddress 127.0.0.1
 HostKey $WORK/host
 PidFile $WORK/sshd.pid
 UsePAM no
-PasswordAuthentication no
-KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 PermitRootLogin yes
 StrictModes yes
 LogLevel DEBUG
-$SETTING
+AuthorizedKeysFile none
+$PENALTIES
 CONF
+  } >"$WORK/sshd_config"
+}
+start_server() {  # (re)starts the test server on the current configuration
+  [ -n "$SERVER" ] && { kill "$SERVER" 2>/dev/null; wait "$SERVER" 2>/dev/null; }
+  server_config
+  "$SSHD" -D -e -f "$WORK/sshd_config" >>"$WORK/sshd.log" 2>&1 & SERVER=$!
+  for _ in $(seq 40); do ssh-keyscan -p "$PORT" 127.0.0.1 >/dev/null 2>&1 && return 0; sleep 0.25; done
+  return 1
+}
+offered() {  # the ways of logging in the server offers this account, e.g. "publickey,password"
+  ssh -v -p "$PORT" -o PreferredAuthentications=none -o PubkeyAuthentication=no -o BatchMode=yes -o IdentityAgent=none \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 -F /dev/null "$ME@127.0.0.1" true 2>&1 \
+    | tr -d '\r' | sed -n 's/.*Authentications that can continue: //p' | head -n1   # ssh ends its log lines with a carriage return
+}
+offers() { offered | tr ',' '\n' | grep -qx "$1"; }   # offers <method>
+set_passwords() {  # set_passwords true|false
+  python3 -I -c 'import json, sys
+cfg = json.load(open(sys.argv[1])); cfg["system"]["sshPasswordLogin"] = sys.argv[2] == "true"; json.dump(cfg, open(sys.argv[1], "w"))' "$R/etc/lignite/config.json" "$1"
+}
+server_config
 # Newer servers shut out an address for a while after failed logins. This test
 # fails logins on purpose, so that is switched off where the server knows the option.
-"$SSHD" -t -f "$WORK/sshd_config" -o PerSourcePenalties=no 2>/dev/null && echo "PerSourcePenalties no" >>"$WORK/sshd_config"
+"$SSHD" -t -f "$WORK/sshd_config" -o PerSourcePenalties=no 2>/dev/null && PENALTIES="PerSourcePenalties no"
+server_config
 check "the server accepts its configuration" "$SSHD" -t -f "$WORK/sshd_config"
 check "and will read keys from Lignite's directory" sh -c "'$SSHD' -T -f '$WORK/sshd_config' 2>/dev/null | grep -qix 'authorizedkeysfile $KEYS/%u'"
-"$SSHD" -D -e -f "$WORK/sshd_config" >"$WORK/sshd.log" 2>&1 & SERVER=$!
-for _ in $(seq 40); do ssh-keyscan -p "$PORT" 127.0.0.1 >/dev/null 2>&1 && break; sleep 0.25; done
+check "the server starts" start_server
 
 echo "== logging in"
 check "the key added in the configuration logs in" login "$WORK/laptop"
 check "so does the RSA key" login "$WORK/rsa"
 refute "a key that was not added does not" login "$WORK/other"
+
+echo "== password logins"
+check "by default the server offers passwords as well as keys" offers password
+set_passwords false
+refute "switching passwords off raises no warning while a key is listed" sh -c "'$LIGNITE' --root '$R' check 2>&1 | grep -q 'nobody will be able to log in'"
+check "apply with passwords off" lignite --dry-run apply --yes
+check "the settings file now says so, for both ways a password can be typed" sh -c "grep -qx 'PasswordAuthentication no' '$R/etc/ssh/sshd_config.d/10-lignite.conf' && grep -qx 'KbdInteractiveAuthentication no' '$R/etc/ssh/sshd_config.d/10-lignite.conf'"
+check "the server restarts on it" start_server
+check "the server says passwords are off" sh -c "'$SSHD' -T -f '$WORK/sshd_config' 2>/dev/null | grep -qix 'passwordauthentication no'"
+check "it still offers keys" offers publickey
+refute "and no longer offers passwords" offers password
+refute "nor the other way of typing one" offers keyboard-interactive
+check "a key still logs in" login "$WORK/laptop"
+set_passwords true
+check "apply with passwords allowed again" lignite --dry-run apply --yes
+refute "the settings file no longer mentions passwords" grep -q "PasswordAuthentication" "$R/etc/ssh/sshd_config.d/10-lignite.conf"
+check "the server restarts on it" start_server
+check "and offers passwords again" offers password
 
 echo "== a pasted line that is more than a key"
 set_keys "Work laptop|$WORK/laptop.pub" "Sneaky|command=\"touch $WORK/pwned\" $(cut -d' ' -f1,2 "$WORK/other.pub")"
@@ -165,6 +212,15 @@ check "apply with no keys left" lignite --dry-run apply --yes
 refute "the key file is gone" test -e "$KEYS/$ME"
 refute "and so is the server setting" test -e "$R/etc/ssh/sshd_config.d/10-lignite.conf"
 refute "nothing logs in any more" login "$WORK/rsa"
+
+echo "== passwords off with no key listed"
+set_passwords false
+check "the configuration check warns that nobody could log in over SSH" sh -c "'$LIGNITE' --root '$R' check 2>&1 | grep -q 'nobody will be able to log in over SSH'"
+check "it is allowed all the same: a key may live in a home directory" lignite --dry-run apply --yes
+check "the settings file holds the two password lines and nothing else" test "$(grep -vc '^#' "$R/etc/ssh/sshd_config.d/10-lignite.conf")" = 2
+set_passwords true
+check "apply with passwords allowed again" lignite --dry-run apply --yes
+refute "with nothing left to say, the settings file is gone" test -e "$R/etc/ssh/sshd_config.d/10-lignite.conf"
 
 echo
 if [ "$FAILED" -eq 0 ]; then

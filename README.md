@@ -288,13 +288,22 @@ are not secret.
 * **The SSH server is reloaded, never restarted,** and only when that setting
   appears or goes away; a configuration it rejects is not loaded. Removing a
   key takes effect at the next login.
-* **Password logins are not changed.** The account must already exist; Lignite
-  does not create accounts.
+* **The account must already exist;** Lignite does not create accounts.
+* **Password logins over SSH** stay as they are unless you turn them off with
+  the switch on the same card (`system.sshPasswordLogin: false`). Off, the
+  SSH server accepts keys only: Lignite adds `PasswordAuthentication no` and
+  `KbdInteractiveAuthentication no`, then asks the server what is really in
+  effect and warns if another file under `/etc/ssh` keeps passwords on. The
+  console has its own password and is not affected, and neither is a keyboard
+  and screen on the router, so the switch can always be turned back. Turning
+  it off with no key listed is allowed, with a warning.
 
 `tests/sandbox/ssh.sh` starts a real OpenSSH server that reads keys only from
 what Lignite generated and logs in to it with real keys: the keys that were
 added work, one that was not does not, a line carrying a command is refused
-and never reaches a file, and a removed key stops working at the next login.
+and never reaches a file, a removed key stops working at the next login, and
+with passwords switched off the server stops offering them while keys still
+log in.
 It runs on every push and before every release.
 
 ## Console extras

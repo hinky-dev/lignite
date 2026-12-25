@@ -225,7 +225,8 @@ type Config = {
   system: {hostname: string; domain: string; adminPort: number; sshPort: number;
            sshKeys?: Array<{name: string;    // label shown in the console
                             user: string;    // account on the router the key logs in to
-                            key: string}>};  // "<type> <key>" from a .pub file, without its comment
+                            key: string}>;   // "<type> <key>" from a .pub file, without its comment
+           sshPasswordLogin?: boolean};      // false: the SSH server accepts keys only (default true)
   networks: Network[];   // each network is also a firewall zone
   hosts: Host[];
   rules: Rule[];         // forwarding policy; first match wins; default is block
