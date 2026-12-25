@@ -383,7 +383,14 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
     let files = render::render(cfg, &Runtime::default());
     let mut changed: HashSet<Subsystem> = HashSet::new();
     let mut unit_files_changed = false;
+    // Whether any network is about to get a different share of the
+    // provider's IPv6 block than it has now (or none, or its first).
+    let mut ipv6_moved = false;
     for f in &files {
+        if f.subsystem == Subsystem::Networkd {
+            let before = sys.read(&f.path).unwrap_or_default();
+            ipv6_moved |= nic::delegation(&before) != nic::delegation(&f.content);
+        }
         match sys.write(&f.path, &f.content, f.mode) {
             Ok(true) => {
                 changed.insert(f.subsystem);
@@ -401,6 +408,10 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
     let mut stale_devices = vec![];
     for name in sys.list(render::NETWORKD_DIR) {
         let path = format!("{}/{name}", render::NETWORKD_DIR);
+        if name.starts_with(render::NETWORKD_PREFIX) && !wanted.contains(path.as_str()) {
+            // A network that is going away may have held a share too.
+            ipv6_moved |= !nic::delegation(&sys.read(&path).unwrap_or_default()).is_empty();
+        }
         if name.starts_with(render::NETWORKD_PREFIX) && !wanted.contains(path.as_str()) && sys.remove(&path).unwrap_or(false) {
             changed.insert(Subsystem::Networkd);
             run.note(format!("removed {path}"));
@@ -480,6 +491,17 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
         for dev in &stale_devices {
             if sys.exists(&format!("/sys/class/net/{dev}")) {
                 run.step(&format!("removing interface {dev}"), "ip", &["link", "delete", dev]);
+            }
+        }
+        if ipv6_moved {
+            // systemd-networkd hands the block out afresh when the networks
+            // are reconfigured below, but leaves the address and route a
+            // network had before. Clear every local network first, so the
+            // block ends up where the configuration says and nowhere else.
+            for zone in cfg.zones().iter().filter(|z| z.kind == lignite_core::config::ZoneKind::Lan) {
+                if let Some(done) = nic::clear_stale_ipv6(sys, &zone.ifname) {
+                    run.note(done);
+                }
             }
         }
         run.step("reloading network configuration", "networkctl", &["reload"]);

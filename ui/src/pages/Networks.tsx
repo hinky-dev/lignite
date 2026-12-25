@@ -6,7 +6,7 @@ import { cidrContains, parseCidr, speed } from '../format';
 import { addressFrom, deviceStatus, nextSort, sortDevices, type Sort, type SortKey } from '../devices';
 import { positionInRegion, validCidr, validIPv4 } from '../topology';
 import { Field, Modal, Toggle, toNumber, usePoll } from '../ui';
-import { ipv6Part } from '../ipv6';
+import { ipv6Order, ipv6Part, makeFirst, ordinal } from '../ipv6';
 
 type Editing = { original: string | null; network: Network; vlan: string; mtu: string; lease: string };
 
@@ -190,16 +190,24 @@ export default function Networks() {
           <Show when={cfg().tor.scope === 'all' || cfg().tor.routerTraffic === 'tor'}><div class="connection-warning ipv6-note">IPv6 stays off while everything, or the router's own traffic, goes through Tor. Tor carries no IPv6 here, so it would be a way around it.</div></Show>
           <div class="table-scroll">
             <table>
-              <thead><tr><th>NETWORK</th><th>IPV6</th><th>ADDRESS NOW</th></tr></thead>
+              <thead><tr><th>NETWORK</th><th>IPV6</th><th>IN LINE FOR A BLOCK</th><th>ADDRESS NOW</th></tr></thead>
               <tbody>
                 <For each={cfg().networks}>
                   {n => {
                     const part = () => ipv6Part(cfg(), n);
                     const now = () => live(n.name)?.addresses6?.[0];
+                    // Where this network stands when the provider's block is shared out; 0 when it has no place.
+                    const place = () => ipv6Order(cfg(), cfg().networks).indexOf(n.name) + 1;
                     return (
                       <tr>
                         <td><span class="rule-name">{n.name}</span></td>
                         <td>{part().takes ? <span class="up-badge">{part().text}</span> : <span class="muted-note">{part().text}</span>}</td>
+                        <td>
+                          <Show when={place() > 0} fallback={<span class="muted-note">—</span>}>
+                            <span class="rule-name">{ordinal(place())}</span>
+                            <Show when={place() > 1}><button class="text-button make-first" title={`Give ${n.name} the first block from the provider`} onClick={() => update(c => { c.ipv6.order = makeFirst(c, c.networks, n.name); })}>Make first</button></Show>
+                          </Show>
+                        </td>
                         <td>{now() ? <code>{now()}</code> : <span class="muted-note">{part().takes ? (n.kind === 'wan' ? 'Nothing from the provider yet' : 'No addresses to hand on yet') : '—'}</span>}</td>
                       </tr>
                     );
@@ -208,7 +216,7 @@ export default function Networks() {
               </tbody>
             </table>
           </div>
-          <div class="table-footer"><span>Devices on a network with IPv6 get public addresses, with no address translation in front of them. The firewall decides what reaches them, exactly as for IPv4: nothing from the internet gets in unless one of your rules allows it, and Review &amp; apply warns about any rule that does. Each local network needs its own block of addresses from the provider; if the provider hands out only one, the first network in the list gets it. Port forwards remain IPv4 only.</span></div>
+          <div class="table-footer"><span>Devices on a network with IPv6 get public addresses, with no address translation in front of them. The firewall decides what reaches them, exactly as for IPv4: nothing from the internet gets in unless one of your rules allows it, and Review &amp; apply warns about any rule that does. Each local network needs its own block of addresses from the provider, handed out in the order shown; if the provider gives only one, the network marked 1st gets it. Make first changes which that is. Port forwards remain IPv4 only.</span></div>
         </Show>
       </section>
 

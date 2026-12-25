@@ -592,6 +592,12 @@ pub enum RouterTraffic {
 #[serde(rename_all = "camelCase", default)]
 pub struct Ipv6 {
     pub enabled: bool,
+    /// Local networks in the order they are given a share of the provider's
+    /// block: the first named gets the first /64, and so on. Networks not
+    /// named follow in the order of `networks`. It matters most with a
+    /// provider that delegates a single /64, where only the first gets IPv6.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
 }
 
 /// `scope: all` together with `routerTraffic: tor` is "paranoid" mode: nothing
@@ -714,11 +720,16 @@ impl Config {
             return vec![];
         }
         let tor: Vec<String> = self.tor_zones().into_iter().map(|z| z.name).collect();
-        self.networks
+        let mut takers: Vec<&Network> = self
+            .networks
             .iter()
             .filter(|n| n.kind == NetworkKind::Lan && n.ipv6)
             .filter(|n| !tor.contains(&n.name) && !(self.portal.enabled && self.portal.networks.contains(&n.name)))
-            .collect()
+            .collect();
+        // Named networks first, in the order named; the sort is stable, so
+        // the rest keep the order of the list.
+        takers.sort_by_key(|n| self.ipv6.order.iter().position(|name| name == &n.name).unwrap_or(usize::MAX));
+        takers
     }
 
     pub fn zone(&self, name: &str) -> Option<Zone> {

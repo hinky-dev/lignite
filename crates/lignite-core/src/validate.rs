@@ -588,6 +588,18 @@ fn portal(cfg: &Config, zones: &[Zone], r: &mut Report) {
 }
 
 fn ipv6(cfg: &Config, zones: &[Zone], r: &mut Report) {
+    // The order is checked whether or not IPv6 is on, so a stale name never
+    // sits in the configuration waiting for the day it is switched on.
+    let mut named = HashSet::new();
+    for (i, name) in cfg.ipv6.order.iter().enumerate() {
+        let path = format!("ipv6.order[{i}]");
+        match zones.iter().find(|z| &z.name == name) {
+            None => r.error(path, format!("Unknown network {name}.")),
+            Some(z) if z.kind != ZoneKind::Lan => r.error(path, format!("{name} is not a local network; only local networks are given a share of the provider's block.")),
+            Some(_) if !named.insert(name) => r.error(path, format!("{name} is named twice.")),
+            Some(_) => {}
+        }
+    }
     if !cfg.ipv6.enabled {
         return;
     }
@@ -794,7 +806,39 @@ mod tests {
         c.ipv6.enabled = false;
         assert!(!warned(&c, "blocks by IPv4 address") && !warned(&c, "gets IPv6"));
 
+        // Which network is first in line for the provider's block is the user's choice.
+        let mut c = Config::demo();
+        c.ipv6.enabled = true;
+        assert_eq!(c.ipv6_networks().iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["LAN", "Guest", "IoT"]);
+        c.ipv6.order = vec!["IoT".into()];
+        assert_eq!(c.ipv6_networks().iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["IoT", "LAN", "Guest"]);
+        assert!(warned(&c, "IoT gets IPv6 and LAN, Guest go without"));
+        c.ipv6.order = vec!["Guest".into(), "IoT".into()];
+        assert_eq!(c.ipv6_networks().iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Guest", "IoT", "LAN"]);
+        // A named network that takes no part is simply passed over.
+        c.networks.iter_mut().find(|n| n.name == "Guest").unwrap().ipv6 = false;
+        assert_eq!(c.ipv6_networks().iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["IoT", "LAN"]);
+        assert_eq!(errors(&c), Vec::<String>::new());
+        // Names that cannot be right are refused, with IPv6 on or off.
+        c.ipv6.order = vec!["WAN".into(), "Nowhere".into(), "IoT".into(), "IoT".into()];
+        for on in [true, false] {
+            c.ipv6.enabled = on;
+            let e = errors(&c);
+            assert!(e.iter().any(|m| m.starts_with("ipv6.order[0]") && m.contains("not a local network")), "{e:?}");
+            assert!(e.iter().any(|m| m.starts_with("ipv6.order[1]") && m.contains("Unknown network Nowhere")), "{e:?}");
+            assert!(e.iter().any(|m| m.starts_with("ipv6.order[3]") && m.contains("named twice")), "{e:?}");
+            assert_eq!(e.len(), 3, "{e:?}");
+        }
+
         // Switched on but ruled out by Tor: one warning saying so, and none of the others.
+        let mut c = Config::demo();
+        c.rules.insert(0, {
+            let mut block = c.rules[0].clone();
+            block.id = "blk".into();
+            block.action = Action::Block;
+            block.source_address = Some("192.168.10.102".into());
+            block
+        });
         c.ipv6.enabled = true;
         c.tor.scope = TorScope::All;
         assert!(warned(&c, "IPv6 stays off while everything") && !warned(&c, "blocks by IPv4 address"));

@@ -666,6 +666,13 @@ mod tests {
         c.tor.networks = vec!["IoT".into()];
         assert!(c.ipv6_active() && c.ipv6_networks().is_empty());
 
+        // The order is the user's to choose: the network named first gets subnet 0.
+        let mut ordered = Config::demo();
+        ordered.ipv6.enabled = true;
+        ordered.ipv6.order = vec!["IoT".into()];
+        let files = render(&ordered, &Runtime::default());
+        assert!(net(&files, "enp1s0f1.30").contains("SubnetId=0\n") && net(&files, "enp1s0f1").contains("SubnetId=1\n") && net(&files, "enp1s0f1.20").contains("SubnetId=2\n"));
+
         // An upstream network opted out is left alone.
         c.networks[0].ipv6 = false;
         assert!(net(&render(&c, &Runtime::default()), "enp1s0f0").contains("IPv6AcceptRA=no\nLinkLocalAddressing=no"));

@@ -79,7 +79,7 @@ export type Config = {
   /** `scope: 'all'` with `routerTraffic: 'tor'` is paranoid mode. */
   tor: { scope: 'off' | 'networks' | 'all'; networks: string[]; routerTraffic: 'direct' | 'tor'; directNtp: boolean };
   /** Off by default: with it on, devices on local networks get public addresses. */
-  ipv6: { enabled: boolean };
+  ipv6: { enabled: boolean; order?: string[] };
 };
 
 export type PendingConfirm = null | { secondsLeft: number; previousGeneration: number | null };

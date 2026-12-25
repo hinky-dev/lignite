@@ -68,6 +68,13 @@ pub fn ensure_rx_ring(sys: &Sys, port: &str) -> Option<String> {
     })
 }
 
+/// The lines of a `.network` file that decide whether, and which, share of
+/// the provider's IPv6 block its network gets. Two files that agree here
+/// leave the block where it is.
+pub fn delegation(network_file: &str) -> Vec<&str> {
+    network_file.lines().filter(|l| l.starts_with("DHCPPrefixDelegation=") || l.starts_with("SubnetId=")).collect()
+}
+
 /// How many public (global) IPv6 addresses `ip -json -6 addr show dev PORT scope global` lists.
 pub fn count_global6(json: &str) -> usize {
     let Ok(serde_json::Value::Array(links)) = serde_json::from_str::<serde_json::Value>(json) else { return 0 };
@@ -169,6 +176,19 @@ mod tests {
         assert!(global_routes6("[]").is_empty() && global_routes6("").is_empty());
         // Dry runs and scratch roots never touch a port.
         assert_eq!(clear_stale_ipv6(&Sys::new(None, false), "lo"), None);
+    }
+
+    #[test]
+    fn notices_when_a_network_gets_a_different_share() {
+        let first = "[Network]\nAddress=192.168.11.1/24\nDHCPPrefixDelegation=yes\nIPv6SendRA=yes\n\n[DHCPPrefixDelegation]\nUplinkInterface=:auto\nSubnetId=0\n";
+        let second = first.replace("SubnetId=0", "SubnetId=1");
+        let none = "[Network]\nAddress=192.168.11.1/24\nIPv6AcceptRA=no\n";
+        assert_eq!(delegation(first), ["DHCPPrefixDelegation=yes", "SubnetId=0"]);
+        assert_ne!(delegation(first), delegation(&second), "moved down the order");
+        assert_ne!(delegation(first), delegation(none), "stopped taking part");
+        assert!(delegation(none).is_empty());
+        // Anything else changing in the file is not a move of the block.
+        assert_eq!(delegation(first), delegation(&first.replace("192.168.11.1/24", "192.168.12.1/24")));
     }
 
     #[test]

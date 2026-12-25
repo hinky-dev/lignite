@@ -197,12 +197,15 @@ address, and the firewall is all that stands in front of it. So:
   device's IPv6 traffic. The check warns about each such rule.
 
 Each local network needs its own block from the provider. The router asks for
-room for sixteen; a provider that delegates a single /64 gives IPv6 to the
-first network in the list only.
+room for sixteen; a provider that delegates a single /64 gives IPv6 to one
+network only. Which one is yours to choose: the IPv6 table shows each
+network's place in line, and **Make first** puts a network at the front
+(`ipv6.order` in the configuration; networks not named there follow in the
+order they are listed).
 
-When a network stops taking part (the block moves to another network, the
-network is opted out, or IPv6 is switched off), Lignite removes the address
-and the route it had there. `systemd-networkd` leaves both until they expire,
+When a network's share changes (the order is changed, the network is opted
+out, or IPv6 is switched off), Lignite removes the address and the route it
+had there before the networks are reconfigured. `systemd-networkd` leaves both until they expire,
 and a router with two routes for one block sends half of the answers out of
 the wrong port.
 

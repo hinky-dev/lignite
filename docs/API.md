@@ -244,7 +244,9 @@ type Config = {
         networks: string[];                  // used when scope is 'networks'
         routerTraffic: 'direct'|'tor';       // the router's own traffic
         directNtp: boolean};                 // keep time sync direct when routerTraffic is 'tor'
-  ipv6: {enabled: boolean};                  // off by default; see "IPv6" in the README
+  ipv6: {enabled: boolean;                   // off by default; see "IPv6" in the README
+         order?: string[]};                  // local networks first in line for a share of the
+                                             // provider's block; the rest follow as listed
 };
 
 type Network = {

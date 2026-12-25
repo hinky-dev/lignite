@@ -140,6 +140,7 @@ export function renameZone(config: Config, from: string, to: string) {
   config.samba.networks = config.samba.networks.map(swap);
   config.portal.networks = config.portal.networks.map(swap);
   config.tor.networks = config.tor.networks.map(swap);
+  if (config.ipv6.order) config.ipv6.order = config.ipv6.order.map(swap);
 }
 
 /** What still refers to a zone, as human-readable reasons it cannot be removed yet. */
@@ -158,4 +159,5 @@ export function dropZone(config: Config, zone: string) {
   config.samba.networks = config.samba.networks.filter(keep);
   config.portal.networks = config.portal.networks.filter(keep);
   config.tor.networks = config.tor.networks.filter(keep);
+  if (config.ipv6.order) config.ipv6.order = config.ipv6.order.filter(keep);
 }
