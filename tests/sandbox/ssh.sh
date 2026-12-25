@@ -38,7 +38,10 @@ for tool in ssh ssh-keygen python3; do command -v "$tool" >/dev/null || skip "$t
 # directory above them, which rules out /tmp. A per-user runtime directory, or
 # /run for root, passes that check the way /etc/ssh does on a router.
 BASE=""
-for candidate in "${XDG_RUNTIME_DIR:-}" /run "$HOME"; do
+# Root uses /run whatever the environment says: a runtime directory inherited
+# from the user who ran sudo belongs to that user, and the server would not trust it.
+CANDIDATES=("${XDG_RUNTIME_DIR:-}" /run "$HOME"); [ "$(id -u)" -eq 0 ] && CANDIDATES=(/run)
+for candidate in "${CANDIDATES[@]}"; do
   [ -n "$candidate" ] && [ -d "$candidate" ] && [ -w "$candidate" ] && { BASE="$candidate"; break; }
 done
 [ -n "$BASE" ] || skip "no directory the SSH server would trust for key files"
@@ -101,6 +104,8 @@ check "every line starts with a key type" sh -c "! grep -v '^#' '$KEYS/$ME' | gr
 check "the file is not writable by anyone but its owner" test "$(stat -c %a "$KEYS/$ME")" = 644
 # The scratch directory is private to whoever runs the test; the account logging in must be able to reach its key file.
 chmod 755 "$WORK" "$R" "$R/etc" "$R/etc/ssh" "$KEYS" 2>/dev/null
+# Kept for the diagnostics printed when a login fails.
+ln -s "$KEYS/$ME" "$WORK/keyfile-as-first-applied"; namei -l "$KEYS/$ME" >"$WORK/path-as-first-applied" 2>&1 || true
 check "the server setting adds Lignite's directory to the usual files" grep -qx "AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/lignite-authorized-keys/%u" "$R/etc/ssh/sshd_config.d/10-lignite.conf"
 
 echo "== a real SSH server reading only what Lignite generated"
@@ -119,6 +124,7 @@ KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 PermitRootLogin yes
 StrictModes yes
+LogLevel DEBUG
 $SETTING
 CONF
 # Newer servers shut out an address for a while after failed logins. This test
@@ -157,6 +163,16 @@ refute "and so is the server setting" test -e "$R/etc/ssh/sshd_config.d/10-ligni
 refute "nothing logs in any more" login "$WORK/rsa"
 
 echo
-if [ "$FAILED" -eq 0 ]; then echo "ssh sandbox: all checks passed"; else echo "ssh sandbox: FAILURES above"; echo "--- server log:"; tail -15 "$WORK/sshd.log"; fi
+if [ "$FAILED" -eq 0 ]; then
+  echo "ssh sandbox: all checks passed"
+else
+  echo "ssh sandbox: FAILURES above"
+  echo "--- what the server said about keys and accounts:"
+  grep -iE "authorized|refus|not allowed|could not|denied|bad owner|locked|trying public key|matching|userauth|fail" "$WORK/sshd.log" | grep -v "ssh-keyscan" | sed -E 's/^debug[0-9]: //' | awk '!seen[$0]++' | head -30
+  echo "--- who is logging in, and the path to the key file:"
+  id "$ME" 2>&1; echo "running as $(id -un), umask $(umask)"
+  namei -l "$WORK/keyfile-as-first-applied" 2>/dev/null || true
+  cat "$WORK/path-as-first-applied" 2>/dev/null
+fi
 sleep 0.2
 exit "$FAILED"
