@@ -97,13 +97,17 @@ ssh-keygen -q -t rsa -b 3072 -N "" -C "old@test" -f "$WORK/rsa"
 lignite --dry-run init --wan eth0 --lan eth1 >/dev/null || { echo "    FAIL  lignite init"; exit 1; }
 set_keys "Work laptop|$WORK/laptop.pub" "Old RSA key|$WORK/rsa.pub"
 check "the configuration with two keys is valid" lignite check
-check "apply writes the files" lignite --dry-run apply --yes
+# Applied with a default that makes new files private, as a hardened service
+# would: the server reads keys as the account logging in, so the directory and
+# file must be readable by it regardless.
+check "apply writes the files" sh -c "umask 077 && '$LIGNITE' --root '$R' --dry-run apply --yes"
 check "one key file, named after the account" test "$(ls "$KEYS")" = "$ME"
 check "it holds both keys and nothing else" test "$(grep -vc '^#' "$KEYS/$ME")" = 2
 check "every line starts with a key type" sh -c "! grep -v '^#' '$KEYS/$ME' | grep -vqE '^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/=]+ [A-Za-z0-9 ]+\$'"
 check "the file is not writable by anyone but its owner" test "$(stat -c %a "$KEYS/$ME")" = 644
+check "the directory can be entered by the account logging in, and changed only by its owner" test "$(stat -c %a "$KEYS")" = 755
 # The scratch directory is private to whoever runs the test; the account logging in must be able to reach its key file.
-chmod 755 "$WORK" "$R" "$R/etc" "$R/etc/ssh" "$KEYS" 2>/dev/null
+chmod 755 "$WORK" "$R" "$R/etc" "$R/etc/ssh" 2>/dev/null
 # Kept for the diagnostics printed when a login fails.
 ln -s "$KEYS/$ME" "$WORK/keyfile-as-first-applied"; namei -l "$KEYS/$ME" >"$WORK/path-as-first-applied" 2>&1 || true
 check "the server setting adds Lignite's directory to the usual files" grep -qx "AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/lignite-authorized-keys/%u" "$R/etc/ssh/sshd_config.d/10-lignite.conf"

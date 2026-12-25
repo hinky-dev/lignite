@@ -434,6 +434,16 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
             }
         }
     }
+    // The SSH server reads a key file as the account logging in, so that
+    // account must be able to enter the directory, whatever the default
+    // permissions of the process writing it. A directory it cannot enter
+    // makes every key fail without a word in the server's log.
+    if wanted.iter().any(|p| p.starts_with(render::SSH_KEYS_DIR)) {
+        if let Err(e) = sys.mkdir(render::SSH_KEYS_DIR, 0o755) {
+            run.ok = false;
+            run.note(format!("could not set permissions on {}: {e}", render::SSH_KEYS_DIR));
+        }
+    }
     // SSH keys: the file of an account that has none left, and the server
     // setting once no key is left at all.
     for name in sys.list(render::SSH_KEYS_DIR) {
