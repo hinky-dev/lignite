@@ -84,6 +84,9 @@ pub const LINK_DROPIN: &str = "/etc/systemd/network/99-default.link.d/10-lignite
 /// when a burst arrives while the processor is in a deep idle state.
 pub const RX_RING: u32 = 4096;
 pub const DNSMASQ_CONF: &str = "/etc/dnsmasq.d/lignite.conf";
+/// The router's own name, once for each of its local addresses. dnsmasq
+/// answers with the one on the network the question came from.
+pub const ROUTER_HOSTS: &str = "/var/lib/lignite/dns/router.hosts";
 pub const UNBOUND_CONF: &str = "/etc/unbound/unbound.conf.d/lignite.conf";
 pub const SMB_CONF: &str = "/etc/samba/smb.conf";
 pub const SURICATA_DROPIN: &str = "/etc/systemd/system/suricata.service.d/10-lignite.conf";
@@ -126,6 +129,7 @@ pub fn render(cfg: &Config, rt: &Runtime) -> Vec<RenderedFile> {
         // on top once interfaces are up.
         RenderedFile { mode: 0o755, ..file(NFTABLES_CONF, nft::render(cfg, &Runtime::default()), Subsystem::Nftables) },
         file(DNSMASQ_CONF, dnsmasq(cfg), Subsystem::Dnsmasq),
+        file(ROUTER_HOSTS, router_hosts(cfg), Subsystem::Dnsmasq),
         file(UNBOUND_CONF, unbound(cfg), Subsystem::Unbound),
         // The router's own lookups: its dnsmasq normally, Tor's resolver when
         // the router's own traffic is meant to leave only through Tor.
@@ -388,6 +392,19 @@ fn l3(cfg: &Config, n: &Network) -> String {
 
 // ---- dnsmasq: DHCP, local names, blocking -----------------------------------
 
+/// A hosts file naming the router at each of its local IPv4 addresses, the
+/// first local network's first (that one also answers for askers on no local
+/// network, such as the router itself). `expand-hosts` adds the domain.
+fn router_hosts(cfg: &Config) -> String {
+    let mut s = String::from(HEADER);
+    for z in cfg.zones().iter().filter(|z| z.kind != ZoneKind::Wan) {
+        if let Some(c) = z.cidr {
+            let _ = writeln!(s, "{} {}", c.addr, cfg.system.hostname);
+        }
+    }
+    s
+}
+
 fn dnsmasq(cfg: &Config) -> String {
     let mut s = String::from(HEADER);
     let domain = &cfg.system.domain;
@@ -403,20 +420,19 @@ fn dnsmasq(cfg: &Config) -> String {
     for z in zones.iter().filter(|z| z.kind == ZoneKind::Wan) {
         let _ = writeln!(s, "except-interface={}", z.ifname);
     }
-    let mut router_addr: Option<Ipv4Addr> = None;
     for z in zones.iter().filter(|z| z.kind != ZoneKind::Wan) {
         let _ = writeln!(s, "interface={}", z.ifname);
         if z.kind == ZoneKind::Vpn {
             // Answer DNS for tunnel clients but never offer DHCP there.
             let _ = writeln!(s, "no-dhcp-interface={}", z.ifname);
         }
-        if router_addr.is_none() {
-            router_addr = z.cidr.map(|c| c.addr);
-        }
     }
-    if let Some(ip) = router_addr {
-        let _ = writeln!(s, "host-record={0},{0}.{domain},{ip}", cfg.system.hostname);
-    }
+    // The router has an address on every local network, and its name has to
+    // lead to the one the asker can use: services such as file sharing only
+    // listen on the networks they are switched on for, so the address of
+    // another network answers "connection refused". The name is listed with
+    // every address, and dnsmasq gives out the one on the asker's network.
+    let _ = writeln!(s, "addn-hosts={ROUTER_HOSTS}\nlocalise-queries");
 
     let mut any_dhcp = false;
     for n in cfg.networks.iter().filter(|n| n.kind == NetworkKind::Lan) {
@@ -720,7 +736,11 @@ mod tests {
         let dns = get(&files, DNSMASQ_CONF);
         assert!(dns.contains("dhcp-range=set:guest,192.168.20.100,192.168.20.249,255.255.255.0,4h"));
         assert!(dns.contains("except-interface=enp1s0f0"));
-        assert!(dns.contains("host-record=lignite,lignite.lan,192.168.10.1"));
+        // The router's name is given every local address it has, and answered per network.
+        assert!(dns.contains("addn-hosts=/var/lib/lignite/dns/router.hosts\nlocalise-queries\n") && dns.contains("expand-hosts") && !dns.contains("host-record=lignite"));
+        let names = get(&files, ROUTER_HOSTS);
+        assert!(names.contains("\n192.168.10.1 lignite\n192.168.20.1 lignite\n"), "{names}");
+        assert!(!names.contains("lignite.lan"), "the domain is added by dnsmasq: {names}");
         assert!(dns.contains("conf-file=/var/lib/lignite/dns/blocklist.conf"));
         assert!(get(&files, UNBOUND_CONF).contains("port: 5335"));
         assert!(!files.iter().any(|f| f.path == SMB_CONF || f.path == SURICATA_DROPIN));

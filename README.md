@@ -568,6 +568,18 @@ runs in the browser is the SolidJS/Three.js mockup, kept as designed and wired
 to the API; it is compiled to static files and embedded in the Rust binary, so
 the router runs no Node.js.
 
+## The router's own name
+
+The router has an address on every local network, and its name (`lignite`,
+`lignite.lan`) is answered with the one on the network the question came
+from. That matters because file sharing, the media server and the console
+listen only on the networks they are switched on for: a machine given the
+address of another network would be refused there. Machines on no local
+network, and the router itself, are given every address.
+
+`tests/sandbox/dns.sh` runs the real dnsmasq with the generated settings on a
+router with two local networks and asks from a machine on each.
+
 ## Live data
 
 The console does not ask the router for the same things over and over. It
@@ -707,6 +719,9 @@ adjust details on first boot. Known gaps:
   No-IP are generated from `ddclient` 3.11's documentation and have not been
   tried against the services. The address always comes from the upstream
   port: a router behind another router cannot publish its public address.
+* **The router's name per network** is tested with a real dnsmasq between
+  virtual networks, not yet on a router. It is IPv4 only: the name has no
+  IPv6 address.
 * **Live data** is tested against a running daemon and in a browser, not yet
   on a router. The kernel's drive events are tested with a stand-in for
   `udevadm`; a real drive being plugged in has not been observed.
