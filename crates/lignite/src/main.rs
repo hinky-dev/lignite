@@ -28,6 +28,7 @@ mod devices;
 mod drives;
 mod dnsblock;
 mod fetch;
+mod live;
 mod media;
 mod nic;
 mod oui;

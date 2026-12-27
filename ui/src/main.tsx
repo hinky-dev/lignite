@@ -1,10 +1,11 @@
 import { render } from 'solid-js/web';
 import { createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, type JSX } from 'solid-js';
 import { Activity, ArrowUpRight, Check, ChevronRight, CircleHelp, Download, EyeOff, FolderOpen, Globe, HardDrive, KeyRound, LayoutDashboard, LogOut, Network, Plus, RotateCcw, Settings, Shield, ShieldAlert, Terminal, TriangleAlert, VenetianMask, Wifi } from 'lucide-solid';
-import { api, ApiError } from './api';
+import { api, ApiError, type Status } from './api';
+import { live } from './liveData';
 import { ApplyBar, ConfirmDialog, ReviewDialog, applyState } from './ApplyFlow';
 import { Simulator, TraceResult, setSimOpen } from './Simulator';
-import { boot, booting, cfg, confirming, draft, loadConfig, loadError, logout, message, meta, notice, page, pending, refreshStatus, reviewOpen, session, setPage, status, statusError, updateInfo, type Page } from './store';
+import { boot, booting, cfg, confirming, draft, loadConfig, loadError, logout, message, meta, notice, page, pending, refreshStatus, reviewOpen, session, setPage, setStatus, setStatusError, status, statusError, updateInfo, type Page } from './store';
 import { Modal } from './ui';
 import Overview from './pages/Overview';
 import Firewall, { newRule, setEditRequest } from './pages/Firewall';
@@ -94,9 +95,11 @@ function Console() {
   const routerName = () => cfg().system.hostname || session()?.hostname || 'Lignite router';
   const number = createMemo(() => String([...workspaceNav.map(n => n.page), 'System'].indexOf(page()) + 1).padStart(2, '0'));
   const go = (p: Page) => { setPage(p); window.scrollTo({ top: 0 }); };
-  const timer = setInterval(() => { if (!document.hidden) void refreshStatus(); }, 3000);
-  onCleanup(() => clearInterval(timer));
-  onMount(() => void refreshStatus());
+  // The router sends its status as it changes, for as long as the console is open.
+  onCleanup(live.watch('status', update => {
+    if (update.data !== undefined) setStatus(update.data as Status);
+    setStatusError(update.error || '');
+  }));
 
   return (
     <div class="app">

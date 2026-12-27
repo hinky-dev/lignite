@@ -2,10 +2,10 @@ import { createSignal, For, Show } from 'solid-js';
 import { api } from '../api';
 import { cfg, message, toast, update, zones } from '../store';
 import { duration } from '../format';
-import { Toggle, usePoll, ZoneChecks } from '../ui';
+import { Toggle, useLive, ZoneChecks } from '../ui';
 
 export default function Portal() {
-  const sessions = usePoll(api.portalSessions, 5000);
+  const sessions = useLive('portalSessions');
   const [busy, setBusy] = createSignal('');
   const portal = () => cfg().portal;
   async function revoke(address: string) {

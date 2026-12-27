@@ -5,7 +5,7 @@ import { applied, cfg, message, toast, update, zones } from '../store';
 import { folderProblem, folderStatus, kindLabels, serverState, type MediaKind } from '../media';
 import { bytes } from '../format';
 import { s3Policy } from '../s3';
-import { Modal, Setting, Toggle, usePoll, ZoneChecks } from '../ui';
+import { Modal, Setting, Toggle, useLive, ZoneChecks } from '../ui';
 
 type Editing = { index: number | null; share: Share; users: string; keyId: string; secret: string; busy: string; keyNote: string; keyError: string };
 
@@ -15,10 +15,10 @@ const validName = (name: string) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name
 export default function Sharing() {
   const [editing, setEditing] = createSignal<Editing | null>(null);
   const [error, setError] = createSignal('');
-  const live = usePoll(api.s3Status, 5000);
+  const live = useLive('s3Status');
   const samba = () => cfg().samba;
   const media = () => cfg().media;
-  const mediaLive = usePoll(api.mediaStatus, 10000);
+  const mediaLive = useLive('mediaStatus');
   const [folder, setFolder] = createSignal<{ path: string; kind: MediaKind }>({ path: '', kind: 'all' });
   const [folderError, setFolderError] = createSignal('');
   const [rescanning, setRescanning] = createSignal(false);

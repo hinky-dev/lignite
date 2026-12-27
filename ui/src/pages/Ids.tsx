@@ -2,12 +2,12 @@ import { For, Show } from 'solid-js';
 import { api } from '../api';
 import { cfg, update, zones } from '../store';
 import { clock } from '../format';
-import { Setting, StringList, Toggle, usePoll, ZoneChecks } from '../ui';
+import { Setting, StringList, Toggle, useLive, ZoneChecks } from '../ui';
 
 const expression = (value: string) => (/^[A-Za-z0-9:._*\-\/ ]{1,120}$/.test(value) ? '' : 'Use a suricata-update match such as group:emerging-malware.rules or a rule id.');
 
 export default function Ids() {
-  const alerts = usePoll(api.alerts, 5000);
+  const alerts = useLive('alerts');
   const ids = () => cfg().ids;
   const severity = (n: number) => (n <= 1 ? 'High' : n === 2 ? 'Medium' : 'Low');
   return (

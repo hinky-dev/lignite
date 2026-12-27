@@ -5,7 +5,7 @@ import { cfg, dropZone, layout, message, renameZone, status, toast, update, zone
 import { cidrContains, parseCidr, speed } from '../format';
 import { addressFrom, deviceStatus, nextSort, portsNote, sortDevices, webLink, type Sort, type SortKey } from '../devices';
 import { positionInRegion, validCidr, validIPv4 } from '../topology';
-import { Field, Modal, Toggle, toNumber, usePoll } from '../ui';
+import { Field, Modal, Toggle, toNumber, useLive } from '../ui';
 import { ipv6Order, ipv6Part, makeFirst, ordinal } from '../ipv6';
 import { internetOffer, internetRule } from '../newnet';
 
@@ -16,8 +16,8 @@ const blank = (): Network => ({ name: '', kind: 'lan', interface: '', vlan: null
 export default function Networks() {
   const [editing, setEditing] = createSignal<Editing | null>(null);
   const [error, setError] = createSignal('');
-  const nics = usePoll(api.interfaces, 10000);
-  const devices = usePoll(api.devices, 5000);
+  const nics = useLive('interfaces');
+  const devices = useLive('devices');
   /** When a wake signal was last sent to a machine (Unix seconds), by MAC. */
   const [wakeSent, setWakeSent] = createSignal<Record<string, number>>({});
   const [scanning, setScanning] = createSignal(false);

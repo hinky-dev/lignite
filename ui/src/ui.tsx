@@ -2,7 +2,7 @@
 import { createSignal, For, onCleanup, onMount, Show, type Accessor, type JSX } from 'solid-js';
 import { Plus, X } from 'lucide-solid';
 import type { ZoneInfo } from './topology';
-import { message } from './store';
+import { live, type LiveData, type LiveTopic } from './liveData';
 
 export function Toggle(props: { checked: boolean; onChange: (value: boolean) => void; label: string; disabled?: boolean }) {
   return (
@@ -114,25 +114,15 @@ export function StringList(props: { value: string[]; onChange: (value: string[])
   );
 }
 
-/** Fetch now and then every `ms` while the calling component is mounted. */
-export function usePoll<T>(fetcher: () => Promise<T>, ms: number): { data: Accessor<T | null>; error: Accessor<string>; refresh: () => Promise<void> } {
-  const [data, setData] = createSignal<T | null>(null);
+/** Shows a live topic: what the router last said about it, kept up to date for as long as the calling component is mounted. */
+export function useLive<K extends LiveTopic>(topic: K): { data: Accessor<LiveData[K] | null>; error: Accessor<string>; refresh: () => Promise<void> } {
+  const [data, setData] = createSignal<LiveData[K] | null>(null);
   const [error, setError] = createSignal('');
-  let alive = true;
-  async function refresh() {
-    try {
-      const value = await fetcher();
-      if (alive) { setData(() => value); setError(''); }
-    } catch (e) {
-      if (alive) setError(message(e));
-    }
-  }
-  onMount(() => {
-    void refresh();
-    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, ms);
-    onCleanup(() => { alive = false; clearInterval(timer); });
-  });
-  return { data, error, refresh };
+  onCleanup(live.watch(topic, update => {
+    if (update.data !== undefined) setData(() => update.data as LiveData[K]);
+    setError(update.error || '');
+  }));
+  return { data, error, refresh: () => live.refresh(topic) };
 }
 
 export const validDomain = (value: string) =>

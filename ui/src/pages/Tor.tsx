@@ -2,7 +2,7 @@ import { createSignal, For, Show } from 'solid-js';
 import { EyeOff, Globe, RefreshCw, Router, ShieldAlert, ShieldOff } from 'lucide-solid';
 import { api, type Config } from '../api';
 import { applied, cfg, message, toast, update, zones } from '../store';
-import { Setting, Toggle, usePoll, ZoneChecks } from '../ui';
+import { Setting, Toggle, useLive, ZoneChecks } from '../ui';
 
 type Mode = 'off' | 'networks' | 'router' | 'paranoid';
 
@@ -20,7 +20,7 @@ const modes: Array<{ id: Mode; title: string; text: string; icon: () => any }> =
 const modeNames: Record<string, string> = { off: 'Off', networks: 'Selected networks', router: 'Whole router', paranoid: 'Paranoid', 'router-traffic': 'Router’s own traffic only' };
 
 export default function Tor() {
-  const live = usePoll(api.torStatus, 5000);
+  const live = useLive('torStatus');
   const [busy, setBusy] = createSignal(false);
   const tor = () => cfg().tor;
   const mode = () => torMode(tor());

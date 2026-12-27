@@ -1,21 +1,19 @@
-import { createMemo, createSignal, For, Show } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 import { HardDrive, Lock } from 'lucide-solid';
 import { api, ApiError } from '../api';
 import { message, setPage, toast } from '../store';
 import { actions, destinationProblem, encryptionText, filesystemText, hardware, raidName, startingPoint, type Volume } from '../drives';
 import { bytes } from '../format';
-import { Modal, usePoll } from '../ui';
+import { Modal, useLive } from '../ui';
 
 type Mounting = { volume: Volume; destination: string; passphrase: string; readOnly: boolean; remembered: boolean; busy: boolean; error: string };
 
 export default function Drives() {
-  // Often enough that a drive shows up soon after it is plugged in.
-  const live = usePoll(api.drives, 4000);
+  const live = useLive('drives');
   const [mounting, setMounting] = createSignal<Mounting | null>(null);
   const [busy, setBusy] = createSignal('');
   const [problem, setProblem] = createSignal('');
-  // The same list again leaves the rows alone, so a button is not replaced under the pointer every few seconds.
-  const volumes = createMemo<Volume[]>(() => live.data()?.volumes || [], [], { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) });
+  const volumes = () => live.data()?.volumes || [];
   const needsPassphrase = (v: Volume) => v.state === 'locked';
 
   function open(v: Volume) {
@@ -104,7 +102,7 @@ export default function Drives() {
             </tbody>
           </table>
           <Show when={live.error()}><div class="empty">The list of drives is unavailable: {live.error()}</div></Show>
-          <Show when={!live.error() && !volumes().length}><div class="empty"><HardDrive size={15} />{live.data() ? 'No drives are attached besides the router’s own. Plug one in and it appears here within a few seconds.' : 'Loading…'}</div></Show>
+          <Show when={!live.error() && !volumes().length}><div class="empty"><HardDrive size={15} />{live.data() ? 'No drives are attached besides the router’s own. Plug one in and it appears here.' : 'Loading…'}</div></Show>
         </div>
         <div class="table-footer"><span>Every drive plugged into the router, apart from the one it runs from. A drive in a RAID enclosure appears as one drive; two drives in a Linux software RAID array appear as one array. Nothing here formats or changes a drive.</span></div>
       </section>

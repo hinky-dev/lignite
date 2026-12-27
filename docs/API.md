@@ -94,6 +94,54 @@ type DnsStats = {
 };
 ```
 
+## Live connection
+
+`GET /api/live` upgrades to a WebSocket over which the router sends observed
+state as it changes, so that a client need not ask for it repeatedly. It
+needs the session cookie, and a browser's `Origin` must be the console's own
+(`403` otherwise). Messages are JSON text in both directions.
+
+A topic is the answer of one `GET` request, under these names:
+
+| Topic | The same as |
+|---|---|
+| `status` | `/api/status` |
+| `interfaces` | `/api/interfaces` |
+| `counters` | `/api/firewall/counters` |
+| `dnsStats` | `/api/dns/stats` |
+| `alerts` | `/api/ids/alerts` |
+| `vpnStatus` | `/api/vpn/status` |
+| `portalSessions` | `/api/portal/sessions` |
+| `accounts` | `/api/system/accounts` |
+| `s3Status` | `/api/s3/status` |
+| `ddnsStatus` | `/api/ddns/status` |
+| `mediaStatus` | `/api/media/status` |
+| `devices` | `/api/devices` |
+| `torStatus` | `/api/tor/status` |
+| `drives` | `/api/drives` |
+| `updateProgress` | `/api/update/progress` |
+
+From the client:
+
+| Message | Meaning |
+|---|---|
+| `{"watch": ["status", "drives"]}` | The topics wanted from now on, replacing the previous list. Each newly watched topic is sent at once. Unknown names are ignored; `[]` stops everything. |
+| `{"refresh": ["drives"]}` | Work these out now and send them to this connection, changed or not. |
+
+From the router:
+
+| Message | Meaning |
+|---|---|
+| `{"topic": "drives", "data": …}` | The topic's value, when watched and whenever it changes. |
+| `{"topic": "drives", "error": "…", "status": 500}` | The request it stands for failed. |
+| `{"closed": "unauthenticated"}` | The session ended; the connection closes after this. |
+
+A topic is worked out only while some connection watches it. `drives` is
+prompted by the kernel's block-device events, `status` by each traffic
+sample, `updateProgress` by each step, and every topic by a successful
+`POST` that can change it. The others are looked at every 5 to 10 seconds
+(`accounts`: 60) while watched, and sent only when they differ.
+
 ## S3-backed shares
 
 A share with an `s3` section stores its files in a bucket. Its access key is

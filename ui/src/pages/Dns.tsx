@@ -5,7 +5,7 @@ import { applied, cfg, message, toast, update } from '../store';
 import { entryProblem, hostResult, newId, providers, secretProblem, splitNames, type DdnsEntry, type DdnsProvider } from '../ddns';
 import { clock, count, dateTime, percent } from '../format';
 import { validIPv4 } from '../topology';
-import { Modal, Setting, StringList, Toggle, usePoll, validDomain } from '../ui';
+import { Modal, Setting, StringList, Toggle, useLive, validDomain } from '../ui';
 
 const domainCheck = (value: string) => (validDomain(value) ? '' : 'Enter a domain name such as ads.example.com.');
 
@@ -26,7 +26,7 @@ export default function Dns() {
   // ---- dynamic DNS ----
   type Account = { index: number | null; entry: DdnsEntry; names: string; secret: string; busy: boolean; error: string };
   const ddns = () => cfg().ddns;
-  const ddnsLive = usePoll(api.ddnsStatus, 10000);
+  const ddnsLive = useLive('ddnsStatus');
   const [account, setAccount] = createSignal<Account | null>(null);
   const [checking, setChecking] = createSignal(false);
   /** Ids whose password was stored from this page since it loaded, before the router's own list catches up. */
@@ -94,7 +94,7 @@ export default function Dns() {
     }
   }
 
-  const stats = usePoll(api.dnsStats, 5000);
+  const stats = useLive('dnsStats');
   const [refreshing, setRefreshing] = createSignal(false);
   const [list, setList] = createSignal({ name: '', url: '' }), [listError, setListError] = createSignal('');
   const [forwarder, setForwarder] = createSignal({ address: '', tlsName: '' }), [forwarderError, setForwarderError] = createSignal('');

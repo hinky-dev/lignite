@@ -4,7 +4,7 @@ import { api, type WgPeer, type WgTunnel } from '../api';
 import { cfg, dropZone, message, renameZone, update, zoneReferences } from '../store';
 import { bytes, nextFreeAddress } from '../format';
 import { validCidr } from '../topology';
-import { Modal, toNumber, usePoll } from '../ui';
+import { Modal, toNumber, useLive } from '../ui';
 
 type TunnelEdit = { index: number | null; tunnel: WgTunnel; port: string };
 type PeerEdit = { tunnel: number; index: number | null; peer: WgPeer; allowed: string; keepalive: string };
@@ -21,7 +21,7 @@ function ago(unix: number | null) {
 }
 
 export default function Vpn() {
-  const live = usePoll(api.vpnStatus, 5000);
+  const live = useLive('vpnStatus');
   const [tunnelEdit, setTunnelEdit] = createSignal<TunnelEdit | null>(null);
   const [peerEdit, setPeerEdit] = createSignal<PeerEdit | null>(null);
   const [client, setClient] = createSignal<{ tunnel: number; name: string } | null>(null);

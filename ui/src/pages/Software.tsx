@@ -2,6 +2,7 @@ import { createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
 import { ArrowUpCircle, Check, RefreshCw, RotateCcw } from 'lucide-solid';
 import { api, type UpdateResult } from '../api';
 import { message, pending, refreshUpdateInfo, session, setUpdating, updateInfo } from '../store';
+import { live } from '../liveData';
 import { Modal } from '../ui';
 
 type Phase =
@@ -23,10 +24,11 @@ export default function Software() {
   const [error, setError] = createSignal('');
   let timer: ReturnType<typeof setInterval> | undefined;
   let ticker: ReturnType<typeof setInterval> | undefined;
+  let stopProgress: (() => void) | undefined;
   /** What the router is doing right now, and for how long, while the console can only wait. */
   const [working, setWorking] = createSignal<{ step: string | null; seconds: number }>({ step: null, seconds: 0 });
   const [away, setAway] = createSignal(0);
-  onCleanup(() => { clearInterval(timer); clearInterval(ticker); setUpdating(false); });
+  onCleanup(() => { clearInterval(timer); endProgress(); setUpdating(false); });
 
   const info = updateInfo;
   const target = () => (phase().step === 'confirm' && (phase() as { rollback: boolean }).rollback ? info()?.previous : info()?.latest) || '';
@@ -63,17 +65,21 @@ export default function Software() {
     }, 1000);
   }
 
-  /** While the router downloads and checks, ask it which step it is on. */
+  /** While the router downloads and checks, it says which step it is on as each one starts. The seconds are counted here. */
   function watchProgress() {
     const started = Date.now();
+    let step: string | null = null;
+    let since = started;
     setWorking({ step: null, seconds: 0 });
-    ticker = setInterval(async () => {
-      try {
-        const now = await api.updateProgress();
-        setWorking(now.step ? now : { step: null, seconds: Math.round((Date.now() - started) / 1000) });
-      } catch { /* the answer to the update itself will say what happened */ }
-    }, 1000);
+    stopProgress = live.watch('updateProgress', update => {
+      const now = update.data as { step: string | null; seconds: number } | undefined;
+      if (!now || now.step === step) return;
+      step = now.step;
+      since = now.step ? Date.now() - now.seconds * 1000 : started;
+    });
+    ticker = setInterval(() => setWorking({ step, seconds: Math.round((Date.now() - since) / 1000) }), 1000);
   }
+  const endProgress = () => { clearInterval(ticker); stopProgress?.(); stopProgress = undefined; };
 
   async function run(rollback: boolean) {
     setError('');
@@ -82,11 +88,11 @@ export default function Software() {
     if (!rollback) watchProgress();
     try {
       const result = rollback ? await api.updateRollback() : await api.update();
-      clearInterval(ticker);
+      endProgress();
       if (result.restarting) waitForRestart(result);
       else { setUpdating(false); setPhase({ step: 'done', result }); }
     } catch (e) {
-      clearInterval(ticker);
+      endProgress();
       setUpdating(false);
       setPhase({ step: 'idle' });
       setError(message(e));

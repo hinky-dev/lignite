@@ -307,8 +307,8 @@ nor its announcements can be reached or heard upstream.
 
 **Drives** lists every drive plugged into the router, apart from the one it
 runs from: what it is, whether it is encrypted, which filesystem is on it,
-and where it is mounted. A drive appears within a few seconds of being
-plugged in.
+and where it is mounted. A drive appears as it is plugged in: the kernel
+reports it, and the router tells the open page.
 
 * **Mount** asks for a folder under `/mnt`, `/media` or `/srv`, creates it if
   needed, and remembers it for that drive. The next time, the folder is
@@ -561,6 +561,37 @@ runs in the browser is the SolidJS/Three.js mockup, kept as designed and wired
 to the API; it is compiled to static files and embedded in the Rust binary, so
 the router runs no Node.js.
 
+## Live data
+
+The console does not ask the router for the same things over and over. It
+keeps one WebSocket open (`/api/live`), tells the router what the page on
+screen is showing, and is sent each of those things once and again only when
+it changes. Changing pages changes the list; a hidden tab asks for nothing.
+
+On the router, something is worked out only while a page showing it is open,
+once however many tabs there are. What prompts it depends on the source:
+
+* **Drives** come from the kernel's own events (`udevadm monitor`), so a
+  drive shows up as it is plugged in.
+* **Traffic** is sent after each sample the router takes anyway (every two
+  seconds); **an update's progress**, at each step.
+* **Anything you change in the console** is sent to every open page when the
+  change is made.
+* **The rest** (firewall counters, alerts, DNS statistics, the state of Tor,
+  WireGuard, MiniDLNA and the like) has no event to wait for. The router
+  looks at it every 5 to 10 seconds while a page is showing it, and sends it
+  only if it differs.
+
+The connection is for signed-in browsers and for the console's own page: a
+page on another site cannot open one. It closes when the session ends, and is
+reopened by itself after the router restarts. The `GET` requests in
+[docs/API.md](docs/API.md) answer the same data to scripts.
+
+The one place the console still asks repeatedly is while the router itself is
+restarting (after an update, a restart or a power-off): there is nothing to
+push from a router that is down, so the page tries every few seconds until it
+answers again.
+
 ## Command line
 
 ```
@@ -669,6 +700,9 @@ adjust details on first boot. Known gaps:
   No-IP are generated from `ddclient` 3.11's documentation and have not been
   tried against the services. The address always comes from the upstream
   port: a router behind another router cannot publish its public address.
+* **Live data** is tested against a running daemon and in a browser, not yet
+  on a router. The kernel's drive events are tested with a stand-in for
+  `udevadm`; a real drive being plugged in has not been observed.
 * **Attached drives** have run only in their test, on disk images, not yet
   with a real drive on a router, and pulling a drive out while it is mounted
   has not been tried. NTFS is mounted with the kernel's `ntfs3` driver and

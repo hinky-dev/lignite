@@ -6,7 +6,7 @@ import { shadowed, type Rule } from '../policy';
 import { cfg, discard, message, pending, selectedZone, setReviewOpen, setSelectedZone, update, zones } from '../store';
 import { setSimResult } from '../Simulator';
 import { bytes, count } from '../format';
-import { Modal, Setting, Toggle, usePoll } from '../ui';
+import { Modal, Setting, Toggle, useLive } from '../ui';
 
 /** Set from the page heading's "Create rule" button. */
 export const [editRequest, setEditRequest] = createSignal<Rule | null>(null);
@@ -19,7 +19,7 @@ export function newRule(): Rule {
 export default function Firewall() {
   const [search, setSearch] = createSignal(''), [filter, setFilter] = createSignal('All rules');
   const [ruleset, setRuleset] = createSignal<string | null>(null), [rulesetError, setRulesetError] = createSignal('');
-  const counters = usePoll(api.counters, 5000);
+  const counters = useLive('counters');
   const rules = () => cfg().rules;
   const setRules = (next: Rule[]) => { update(c => { c.rules = next; }); setSimResult(null); };
   const indexOf = (r: Rule) => rules().findIndex(a => a.id === r.id);

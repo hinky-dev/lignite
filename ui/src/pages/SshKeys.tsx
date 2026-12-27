@@ -3,13 +3,13 @@ import { KeyRound, Plus } from 'lucide-solid';
 import { api } from '../api';
 import { cfg, status, toast, update } from '../store';
 import { fingerprint, keyName, kindLabel, parsePublicKey } from '../sshkey';
-import { Modal, Setting, Toggle, usePoll } from '../ui';
+import { Modal, Setting, Toggle, useLive } from '../ui';
 
 type Adding = { name: string; user: string; text: string; error: string };
 
 /** The "SSH keys" card on the System page: public keys that may log in to the router. */
 export default function SshKeys() {
-  const accounts = usePoll(api.accounts, 60000);
+  const accounts = useLive('accounts');
   const [adding, setAdding] = createSignal<Adding | null>(null);
   /** Fingerprints by stored key, filled in as they are computed. */
   const [prints, setPrints] = createSignal<Record<string, string>>({});

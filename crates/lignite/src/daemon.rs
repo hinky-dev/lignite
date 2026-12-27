@@ -6,6 +6,7 @@ use crate::apply::{self, Invalid};
 use crate::sys::{now, Sys};
 use crate::{auth, devices, dnsblock, portal, s3, telemetry, tor, update, vpn};
 use anyhow::{Context, Result};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -56,6 +57,44 @@ pub struct App {
     update_check: Mutex<Option<(u64, Result<String, String>)>>,
     /// The step a running update is on, and when that step began.
     update_step: Mutex<Option<(String, std::time::Instant)>>,
+    /// What the console's open pages are being kept up to date about.
+    pub live: crate::live::Hub,
+}
+
+impl App {
+    fn new(sys: Sys, demo: bool, insecure: bool) -> Arc<Self> {
+        let tracker = if demo { devices::Tracker::default() } else { devices::Tracker::load(&sys) };
+        Arc::new(App {
+            sys,
+            demo,
+            insecure,
+            sessions: Mutex::new(auth::Sessions::default()),
+            telemetry: Mutex::new(telemetry::Telemetry::new(demo)),
+            dns: Mutex::new(dnsblock::Stats::default()),
+            portal_lock: Mutex::new(()),
+            devices: Mutex::new(tracker),
+            scanned: Mutex::new(0),
+            vendors: Mutex::new(None),
+            ports_checked: Mutex::new(0),
+            drives: Mutex::new(crate::drives::Demo::default()),
+            refreshing: Mutex::new(false),
+            update_check: Mutex::new(None),
+            update_step: Mutex::new(None),
+            live: crate::live::Hub::default(),
+        })
+    }
+
+    /// A demo-mode app on a scratch root, with nothing listening.
+    #[cfg(test)]
+    pub fn for_tests(sys: Sys) -> Arc<Self> {
+        Self::new(sys, true, true)
+    }
+
+    /// Mounts one of the demo's invented drives.
+    #[cfg(test)]
+    pub fn demo_mount(&self, device: &str, destination: &str) {
+        self.drives.lock().unwrap().mount(&crate::drives::MountRequest { device, destination: Some(destination), passphrase: None, read_only: None }).unwrap();
+    }
 }
 
 pub struct Options {
@@ -102,24 +141,7 @@ async fn blocking<T: Send + 'static>(app: &Arc<App>, f: impl FnOnce(&App) -> T +
 // ---- entry point ---------------------------------------------------------------
 
 pub async fn run(opts: Options) -> Result<()> {
-    let tracker = if opts.demo { devices::Tracker::default() } else { devices::Tracker::load(&opts.sys) };
-    let app = Arc::new(App {
-        sys: opts.sys,
-        demo: opts.demo,
-        insecure: opts.http.is_some(),
-        sessions: Mutex::new(auth::Sessions::default()),
-        telemetry: Mutex::new(telemetry::Telemetry::new(opts.demo)),
-        dns: Mutex::new(dnsblock::Stats::default()),
-        portal_lock: Mutex::new(()),
-        devices: Mutex::new(tracker),
-        scanned: Mutex::new(0),
-        vendors: Mutex::new(None),
-        ports_checked: Mutex::new(0),
-        drives: Mutex::new(crate::drives::Demo::default()),
-        refreshing: Mutex::new(false),
-        update_check: Mutex::new(None),
-        update_step: Mutex::new(None),
-    });
+    let app = App::new(opts.sys, opts.demo, opts.http.is_some());
 
     startup(&app).await?;
     spawn_jobs(&app);
@@ -169,6 +191,7 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/drives/mount", post(drives_mount))
         .route("/api/drives/unmount", post(drives_unmount))
         .route("/api/drives/arrays", post(drives_arrays))
+        .route("/api/live", get(live_socket))
         .route("/api/tor/status", get(tor_status))
         .route("/api/tor/newnym", post(tor_newnym))
         .fallback(static_asset)
@@ -272,6 +295,8 @@ fn spawn_jobs(app: &Arc<App>) {
                 } else {
                     dns.poll(&a.sys);
                 }
+                // There is a new traffic sample for whoever is watching.
+                a.live.poke("status");
             })
             .await;
         }
@@ -398,7 +423,15 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
     } else if !matches!(path.as_str(), "/api/session" | "/api/login") && !authenticated(&app, req.headers()) {
         ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated").into_response()
     } else {
-        next.run(req).await
+        let changes = req.method() != Method::GET;
+        let response = next.run(req).await;
+        if changes && response.status().is_success() {
+            // What was just done shows on open pages at once, not at their next turn.
+            for topic in topics_touched(&path) {
+                app.live.poke(topic);
+            }
+        }
+        response
     };
     let h = response.headers_mut();
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
@@ -412,6 +445,63 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
+}
+
+/// The live topics a change made through `path` can alter.
+fn topics_touched(path: &str) -> Vec<&'static str> {
+    let groups: [(&str, &[&'static str]); 9] = [
+        ("/api/drives/", &["drives"]),
+        ("/api/devices/", &["devices"]),
+        ("/api/portal/", &["portalSessions"]),
+        ("/api/s3/", &["s3Status"]),
+        ("/api/ddns/", &["ddnsStatus"]),
+        ("/api/media/", &["mediaStatus"]),
+        ("/api/tor/", &["torStatus"]),
+        ("/api/dns/", &["dnsStats"]),
+        ("/api/vpn/", &["vpnStatus"]),
+    ];
+    match groups.iter().find(|(prefix, _)| path.starts_with(prefix)) {
+        Some((_, topics)) => topics.to_vec(),
+        // Applying, confirming and rolling back a configuration can change anything.
+        None if matches!(path, "/api/apply" | "/api/confirm" | "/api/rollback") => crate::live::TOPICS.iter().map(|(name, _)| *name).collect(),
+        None => vec![],
+    }
+}
+
+/// The current value of a live topic: what the `GET` request of the same
+/// name answers, or the status and message it fails with.
+pub(crate) async fn topic(app: &Arc<App>, name: &str) -> Result<Value, (u16, String)> {
+    let state = State(app.clone());
+    let answer = match name {
+        "status" => get_status(state).await,
+        "interfaces" => get_interfaces(state).await,
+        "counters" => firewall_counters(state).await,
+        "dnsStats" => dns_stats(state).await,
+        "alerts" => ids_alerts(state).await,
+        "vpnStatus" => vpn_status(state).await,
+        "portalSessions" => portal_sessions(state).await,
+        "accounts" => Ok(get_accounts(state).await),
+        "s3Status" => s3_status(state).await,
+        "ddnsStatus" => ddns_status(state).await,
+        "mediaStatus" => media_status(state).await,
+        "devices" => get_devices(state).await,
+        "torStatus" => tor_status(state).await,
+        "drives" => get_drives(state).await,
+        "updateProgress" => Ok(get_update_progress(state).await),
+        _ => Err(ApiError::new(StatusCode::NOT_FOUND, "There is no such topic.")),
+    };
+    answer.map(|Json(value)| value).map_err(|ApiError(status, body)| (status.as_u16(), body["error"].as_str().unwrap_or("The request failed.").to_string()))
+}
+
+/// Opens the console's live connection. Signed-in browsers only (the guard
+/// has checked the session), and only from the console's own page.
+async fn live_socket(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+    let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    if !crate::live::same_origin(text(header::ORIGIN), text(header::HOST)) {
+        return ApiError::new(StatusCode::FORBIDDEN, "The live connection can only be opened from the console itself.").into_response();
+    }
+    let token = session_token(&headers).map(String::from);
+    upgrade.on_upgrade(move |socket| crate::live::serve(app, socket, move |a: &App| a.demo || token.as_deref().is_some_and(|t| a.sessions.lock().unwrap().valid(t))))
 }
 
 async fn static_asset(uri: Uri) -> Response {
@@ -745,11 +835,15 @@ async fn post_update(State(app): State<Arc<App>>, body: Option<Json<UpdateBody>>
         // in progress is kept for the console to show while it waits.
         let result = update::Source::configured(&a.sys).and_then(|source| {
             update::install(&a.sys, &source, target, target.is_some(), &mut |p| match p {
-                update::Progress::Started(step) => *a.update_step.lock().unwrap() = Some((step.to_string(), std::time::Instant::now())),
+                update::Progress::Started(step) => {
+                    *a.update_step.lock().unwrap() = Some((step.to_string(), std::time::Instant::now()));
+                    a.live.poke("updateProgress");
+                }
                 update::Progress::Finished(line) => err!("lignite: update: {line}"),
             })
         });
         let last = a.update_step.lock().unwrap().take();
+        a.live.poke("updateProgress");
         match &result {
             Ok(done) => err!("lignite: update: version {} installed in {}", done.to, update::seconds(began.elapsed())),
             Err(e) => err!("lignite: update: failed after {}{}: {e:#}", update::seconds(began.elapsed()), last.map(|(step, since)| format!(", while {step} ({})", update::seconds(since.elapsed()))).unwrap_or_default()),

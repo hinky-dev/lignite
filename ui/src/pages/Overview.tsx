@@ -6,13 +6,13 @@ import { shadowed } from '../policy';
 import { cfg, meta, pending, selectedZone, setPage, setSelectedZone, status, statusError, zones } from '../store';
 import { setSimOpen, simResult } from '../Simulator';
 import { clock, duration, rate, rateText, speed } from '../format';
-import { usePoll } from '../ui';
+import { useLive } from '../ui';
 import { loadMeter, memoryMeter, swapMeter, type Meter } from '../system';
 
 export default function Overview() {
   const [reset, setReset] = createSignal(0);
-  const alerts = usePoll(api.alerts, 10000);
-  const dns = usePoll(api.dnsStats, 10000);
+  const alerts = useLive('alerts');
+  const dns = useLive('dnsStats');
   const rules = () => cfg().rules;
   const conflicts = createMemo(() => rules().filter((_, i) => shadowed(rules(), i)).length);
   const wan = createMemo(() => {
