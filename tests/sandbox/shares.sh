@@ -138,9 +138,10 @@ testparm -s "$CONF" > "$WORK/testparm.txt" 2>&1
 check "Samba accepts the settings, and reads the owner from the share's file" sh -c "sed -n '/^\[backups\]/,/^\[plain\]/p' '$WORK/testparm.txt' | grep -q 'force user = lignite-u$U1'"
 refute "the other share is given no owner" sh -c "sed -n '/^\[plain\]/,\$p' '$WORK/testparm.txt' | grep -q 'force user'"
 printf '%s\n%s\n' "$SECRET" "$SECRET" | smbpasswd -c "$CONF" -s -a "$PERSON" > "$WORK/smbpasswd.txt" 2>&1
-# In a session of its own: when Samba stops it signals its whole process
-# group, which would otherwise be this script.
-setsid smbd --foreground -s "$CONF" -l "$WORK/log" > "$WORK/smbd.out" 2>&1 & SMBD=$!
+# In a session of its own, made here: when Samba stops it signals its whole
+# process group, which would otherwise be this script. Told not to make one
+# itself, which it cannot do once it leads a session.
+setsid smbd --foreground --no-process-group -s "$CONF" -l "$WORK/log" > "$WORK/smbd.out" 2>&1 & SMBD=$!
 for _ in $(seq 1 50); do timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/445' 2>/dev/null && break; sleep 0.2; done
 check "the file server is running" timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/445'
 
