@@ -553,16 +553,19 @@ fn install(sys: &Sys, program: &str, package: &str) -> Result<(), Problem> {
     crate::apply::ensure_packages(sys, program, &[package]).map_err(|e| Problem::Failed(format!("{e:#}")))
 }
 
+/// The name systemd gives the mount at a folder.
+fn unit_for(sys: &Sys, at: &str) -> Option<String> {
+    let unit = sys.run("systemd-escape", &["--path", "--suffix=mount", at]);
+    (unit.ok && !unit.skipped).then(|| unit.stdout.trim().to_string()).filter(|u| !u.is_empty())
+}
+
 /// What the system logged about a mount or unmount that did not happen: the
 /// one line from `mount` or `umount`, which says why. None when there is no
 /// such line to be found.
 fn why(sys: &Sys, at: &str) -> Option<String> {
-    let unit = sys.run("systemd-escape", &["--path", "--suffix=mount", at]);
-    if !unit.ok || unit.skipped {
-        return None;
-    }
+    let unit = unit_for(sys, at)?;
     let _ = sys.run("journalctl", &["--sync"]);
-    let log = sys.run("journalctl", &["--no-pager", "--quiet", "--output=cat", "--lines=8", "--since=-2min", "--unit", unit.stdout.trim()]);
+    let log = sys.run("journalctl", &["--no-pager", "--quiet", "--output=cat", "--lines=8", "--since=-2min", "--unit", &unit]);
     let line = log.stdout.lines().rev().find(|l| l.starts_with("mount: ") || l.starts_with("umount: "))?;
     Some(line.rsplit(": ").next().unwrap_or(line).trim_end_matches('.').to_string())
 }
@@ -631,9 +634,24 @@ pub fn mount(sys: &Sys, loops: bool, req: &MountRequest) -> Result<Volume, Probl
     let kind = mount_type(&filesystem).ok_or_else(|| Problem::Refused(format!("Lignite does not mount {filesystem} filesystems.")))?;
     let at = sys.path(&destination).to_string_lossy().into_owned();
     let options = mount_options(&filesystem, read_only);
-    let out = sys.run("systemd-mount", &["--no-ask-password", "--quiet", "--collect", "--automount=no", "--fsck=no", "-t", kind, "-o", &options, &v.source, &at]);
-    if !out.ok {
-        let reason = why(sys, &at).unwrap_or_else(|| out.reason());
+    let attach = || sys.run("systemd-mount", &["--no-ask-password", "--quiet", "--collect", "--automount=no", "--fsck=no", "-t", kind, "-o", &options, &v.source, &at]);
+    let there = || mounted_now().iter().any(|(place, _)| *place == at);
+    let mut out = attach();
+    if !(out.ok && there()) {
+        // A mount there that went away behind systemd's back (an `umount`
+        // typed on the router) can still be on systemd's books for a moment:
+        // it then refuses a new one of the same name, or takes the old one
+        // for it. Have it catch up, and ask once more.
+        if let Some(unit) = unit_for(sys, &at) {
+            let _ = sys.run("systemctl", &["stop", &unit]);
+            let _ = sys.run("systemctl", &["reset-failed", &unit]);
+        }
+        if !there() {
+            out = attach();
+        }
+    }
+    if !(out.ok && there()) {
+        let reason = if out.ok { "the system took it and nothing is mounted there".to_string() } else { why(sys, &at).unwrap_or_else(|| out.reason()) };
         if let Some(name) = opened {
             let _ = lock(sys, &name);
         }

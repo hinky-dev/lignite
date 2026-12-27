@@ -65,6 +65,8 @@ cleanup() {
   if [ -s "$REPORT" ]; then
     annotate notice "drives sandbox results" "$(sed "s/$(printf '%s' "$PASS" | sed 's/[][\\.*^$/]/\\&/g')/(hidden)/g" "$REPORT")"
     [ "$status" -ne 0 ] && annotate error "drives sandbox failures" "$(grep -E 'FAIL|rror' "$REPORT" || echo "exited with status $status before any check failed")"
+    # The results above are long; what explains a failure gets room of its own.
+    [ "$status" -ne 0 ] && annotate error "drives sandbox details" "$(sed -n '/FAILURES above/,$p' "$REPORT" | sed "s/$(printf '%s' "$PASS" | sed 's/[][\\.*^$/]/\\&/g')/(hidden)/g" | head -c 3000)"
   else
     annotate error "drives sandbox" "no results were produced (exit status $status)"
   fi
@@ -218,7 +220,9 @@ umount "$R/mnt/photos"
 check "is still expected to be mounted, which is what the console's reminder goes by" vol "$PLAIN" 'v["state"]=="ready" and v["remembered"]=={"path":"/mnt/photos","readOnly":False,"mounted":True}'
 check "being told to leave it unmounted stops that" lignite leave "$PLAIN"
 check "and keeps the folder for next time" vol "$PLAIN" 'v["state"]=="ready" and v["remembered"]=={"path":"/mnt/photos","readOnly":False,"mounted":False}'
-check "it mounts there again, and is expected again" sh -c "'$LIGNITE' --root '$R' drives --loops mount '$PLAIN' && findmnt -n '$R/mnt/photos'"
+# Straight away: the system may not have caught up with the mount having gone.
+lignite mount "$PLAIN" > "$WORK/mount-again.txt" 2>&1
+check "it mounts there again, and is expected again" sh -c "grep -q 'Mounted $PLAIN at /mnt/photos' '$WORK/mount-again.txt' && findmnt -n '$R/mnt/photos'"
 check "which the list shows" vol "$PLAIN" 'v["state"]=="mounted" and v["remembered"]["mounted"]'
 
 echo "== afterwards"
@@ -235,7 +239,7 @@ else
   echo "drives sandbox: FAILURES above"
   echo "--- what Lignite lists:"; lignite list 2>&1
   echo "--- what the system lists:"; lsblk -o NAME,TYPE,SIZE,FSTYPE,FSVER,LABEL,MOUNTPOINTS "${LOOPS[@]}" 2>&1
-  for f in list mount-plain mount-luks unmount-luks mount-md arrays mdadm; do echo "--- $f:"; cat "$WORK/$f.txt" 2>/dev/null; done
+  for f in mount-again list mount-plain mount-luks unmount-luks mount-md arrays mdadm; do echo "--- $f:"; cat "$WORK/$f.txt" 2>/dev/null; done
   echo "--- mounted under the scratch root:"; findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$R/"
   echo "--- unlocked:"; ls /dev/mapper 2>&1
   echo "--- remembered:"; cat "$R/var/lib/lignite/drives.json" 2>/dev/null
