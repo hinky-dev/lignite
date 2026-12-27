@@ -331,9 +331,15 @@ reports it, and the router tells the open page.
   network is decided by the file share.
 * To use a drive from other machines, point a file share or a media folder
   at its folder.
-* **Nothing is mounted again by itself.** After a restart or after unplugging,
-  mount the drive again on the Drives page. Until then its folder is empty,
-  and what a file share writes there lands on the router's own disk.
+* **Nothing is mounted again by itself.** After a restart or after
+  unplugging, a drive stays unmounted until you mount it: mounting an
+  encrypted drive without you would mean the router keeping its passphrase.
+  The console says so on every page while such a drive is attached, names the
+  file shares and media folders that have nothing to serve meanwhile, and
+  offers to mount it there and then. **Leave it unmounted** stops the
+  reminder; a drive you unmounted yourself is never reminded about. Until it
+  is mounted its folder is empty and belongs to root, so shares pointed into
+  it show nothing and take no files.
 * Unmount before unplugging. Unmounting is refused while something has files
   open on the drive. A drive pulled out while mounted is unmounted by the
   system.
@@ -343,6 +349,7 @@ lignite drives                         list them
 sudo lignite drives mount /dev/sdb1 /mnt/archive
 sudo lignite drives mount /dev/sdb1    where it went last time
 sudo lignite drives unmount /dev/sdb1
+sudo lignite drives leave /dev/sdb1    stop the reminder that it is not mounted
 sudo lignite drives start-arrays
 ```
 

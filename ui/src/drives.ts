@@ -22,7 +22,8 @@ export type Volume = {
   free: number | null;
   state: DriveState;
   note: string | null;
-  remembered: { path: string; readOnly: boolean } | null;
+  /** Where it went last time. `mounted`: it was mounted when the router last had to do with it, so if it is not now, nobody asked for that. */
+  remembered: { path: string; readOnly: boolean; mounted: boolean } | null;
   suggested: string;
 };
 
@@ -89,4 +90,30 @@ export function startingPoint(v: Volume): { destination: string; readOnly: boole
   return v.remembered
     ? { destination: v.remembered.path, readOnly: v.remembered.readOnly || v.readOnly, remembered: true }
     : { destination: v.suggested, readOnly: v.readOnly, remembered: false };
+}
+
+/** Drives that were mounted, are attached, and are not mounted now: what a restart or unplugging leaves behind. One unmounted on purpose is not among them. */
+export function waiting(volumes: Volume[]): Volume[] {
+  return volumes.filter(v => v.remembered?.mounted && (v.state === 'locked' || v.state === 'ready'));
+}
+
+/** What on the router is served from a folder: the names of file shares at or below it, and whether the media server has a folder there. */
+export function servedFrom(folder: string, shares: Array<{ name: string; path: string; s3?: unknown }>, mediaFolders: string[]): { shares: string[]; media: boolean } {
+  const inside = (path: string) => path === folder || path.startsWith(folder + '/');
+  return { shares: shares.filter(s => !s.s3 && inside(s.path)).map(s => s.name), media: mediaFolders.some(inside) };
+}
+
+/** The reminder for a drive that is waiting to be mounted. */
+export function reminder(v: Volume, served: { shares: string[]; media: boolean }): { title: string; text: string; action: string } {
+  const users = [
+    served.shares.length === 1 ? `the file share ${served.shares[0]}` : served.shares.length ? `the file shares ${served.shares.slice(0, -1).join(', ')} and ${served.shares[served.shares.length - 1]}` : '',
+    served.media ? 'the media server' : '',
+  ].filter(Boolean);
+  const where = v.remembered?.path || '';
+  return {
+    title: `${v.name} is attached but not mounted`,
+    text: `It was mounted at ${where} until the router restarted or the drive was unplugged.`
+      + (users.length ? ` Until it is mounted again, ${users.join(' and ')} ${users.length > 1 || served.shares.length > 1 ? 'have' : 'has'} nothing to serve from it.` : ''),
+    action: v.state === 'locked' ? 'Unlock & mount' : 'Mount',
+  };
 }

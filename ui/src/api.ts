@@ -276,6 +276,7 @@ export const api = {
   drives: () => get<{ volumes: Volume[]; roots: string[] }>('/api/drives'),
   mountDrive: (device: string, destination: string, passphrase?: string, readOnly?: boolean) => post<{ ok: boolean; volume: Volume }>('/api/drives/mount', { device, destination, passphrase, readOnly }),
   unmountDrive: (device: string) => post<{ ok: boolean; volume: Volume }>('/api/drives/unmount', { device }),
+  leaveDrive: (device: string) => post<{ ok: boolean; volume: Volume }>('/api/drives/leave', { device }),
   startArrays: () => post<{ ok: boolean }>('/api/drives/arrays', {}),
   mediaStatus: () => get<{ installed: boolean; active: boolean; folders: Array<{ path: string; state: 'ok' | 'missing' | 'unreadable' | 'unknown' }> }>('/api/media/status'),
   mediaRescan: () => post<{ ok: boolean }>('/api/media/rescan', {}),

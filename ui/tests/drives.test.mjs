@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actions, destinationProblem, encryptionText, filesystemText, hardware, raidName, startingPoint } from '../src/drives.ts';
+import { actions, destinationProblem, encryptionText, filesystemText, hardware, raidName, reminder, servedFrom, startingPoint, waiting } from '../src/drives.ts';
 
 const volume = extra => ({
   device: '/dev/sdb1', name: 'sdb1', size: 1e12, disks: [], encrypted: false, encryption: null, unlocked: false, raid: null, filesystem: 'ext4', label: null, uuid: 'u1',
@@ -54,6 +54,43 @@ test('each drive gets the buttons that fit its state', () => {
 
 test('the mount dialog starts where the drive went last time', () => {
   assert.deepEqual(startingPoint(volume({})), { destination: '/mnt/sdb1', readOnly: false, remembered: false });
-  assert.deepEqual(startingPoint(volume({ remembered: { path: '/srv/archive', readOnly: true } })), { destination: '/srv/archive', readOnly: true, remembered: true });
+  assert.deepEqual(startingPoint(volume({ remembered: { path: '/srv/archive', readOnly: true, mounted: false } })), { destination: '/srv/archive', readOnly: true, remembered: true });
   assert.deepEqual(startingPoint(volume({ readOnly: true })), { destination: '/mnt/sdb1', readOnly: true, remembered: false });
+});
+
+test('a drive that came unmounted without being asked is waiting; one unmounted on purpose is not', () => {
+  const was = mounted => ({ path: '/mnt/12TB', readOnly: false, mounted });
+  const list = [
+    volume({ device: '/dev/a', state: 'locked', remembered: was(true) }),
+    volume({ device: '/dev/b', state: 'ready', remembered: was(true) }),
+    volume({ device: '/dev/c', state: 'mounted', remembered: was(true) }),
+    volume({ device: '/dev/d', state: 'locked', remembered: was(false) }),
+    volume({ device: '/dev/e', state: 'ready', remembered: null }),
+    volume({ device: '/dev/f', state: 'stopped', remembered: was(true) }),
+  ];
+  assert.deepEqual(waiting(list).map(v => v.device), ['/dev/a', '/dev/b']);
+});
+
+test('the reminder names what has nothing to serve meanwhile', () => {
+  const shares = [
+    { name: 'films', path: '/mnt/12TB/films' },
+    { name: 'everything', path: '/mnt/12TB' },
+    { name: 'other', path: '/mnt/12TBx' },
+    { name: 'cloud', path: '/mnt/12TB/cloud', s3: { bucket: 'b' } },
+    { name: 'local', path: '/srv/share' },
+  ];
+  assert.deepEqual(servedFrom('/mnt/12TB', shares, ['/srv/music']), { shares: ['films', 'everything'], media: false });
+  assert.deepEqual(servedFrom('/mnt/12TB', [], ['/mnt/12TB/music']), { shares: [], media: true });
+
+  const drive = volume({ name: '12TB', state: 'locked', encrypted: true, remembered: { path: '/mnt/12TB', readOnly: false, mounted: true } });
+  assert.deepEqual(reminder(drive, { shares: [], media: false }), {
+    title: '12TB is attached but not mounted',
+    text: 'It was mounted at /mnt/12TB until the router restarted or the drive was unplugged.',
+    action: 'Unlock & mount',
+  });
+  assert.match(reminder(drive, { shares: ['films'], media: false }).text, /mounted again, the file share films has nothing to serve from it\.$/);
+  assert.match(reminder(drive, { shares: ['films', 'music', 'backups'], media: false }).text, /the file shares films, music and backups have nothing/);
+  assert.match(reminder(drive, { shares: ['films'], media: true }).text, /the file share films and the media server have nothing/);
+  assert.match(reminder(drive, { shares: [], media: true }).text, /the media server has nothing/);
+  assert.equal(reminder({ ...drive, state: 'ready' }, { shares: [], media: false }).action, 'Mount');
 });

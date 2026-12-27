@@ -76,7 +76,7 @@ impl App {
             scanned: Mutex::new(0),
             vendors: Mutex::new(None),
             ports_checked: Mutex::new(0),
-            drives: Mutex::new(crate::drives::Demo::default()),
+            drives: Mutex::new(crate::drives::Demo::after_restart()),
             refreshing: Mutex::new(false),
             update_check: Mutex::new(None),
             update_step: Mutex::new(None),
@@ -191,6 +191,7 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/drives/mount", post(drives_mount))
         .route("/api/drives/unmount", post(drives_unmount))
         .route("/api/drives/arrays", post(drives_arrays))
+        .route("/api/drives/leave", post(drives_leave))
         .route("/api/live", get(live_socket))
         .route("/api/tor/status", get(tor_status))
         .route("/api/tor/newnym", post(tor_newnym))
@@ -1145,6 +1146,17 @@ async fn drives_unmount(State(app): State<Arc<App>>, Json(body): Json<DriveName>
     blocking(&app, move |a| -> Result<Value, ApiError> {
         let mut demo = a.drives.lock().unwrap();
         let volume = if a.demo { demo.unmount(&body.device)? } else { crate::drives::unmount(&a.sys, false, &body.device)? };
+        Ok(json!({ "ok": true, "volume": volume }))
+    })
+    .await?
+    .map(Json)
+}
+
+/// Leaves a drive unmounted without a reminder.
+async fn drives_leave(State(app): State<Arc<App>>, Json(body): Json<DriveName>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let mut demo = a.drives.lock().unwrap();
+        let volume = if a.demo { demo.leave(&body.device)? } else { crate::drives::leave(&a.sys, false, &body.device)? };
         Ok(json!({ "ok": true, "volume": volume }))
     })
     .await?

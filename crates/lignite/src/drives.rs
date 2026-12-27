@@ -61,6 +61,16 @@ pub struct Remembered {
     pub path: String,
     #[serde(default)]
     pub read_only: bool,
+    /// It was mounted when Lignite last had to do with it. A drive like that
+    /// which is attached and not mounted came unmounted by a restart or by
+    /// being unplugged, not because someone asked: the console says so.
+    /// Entries written before this was kept count as mounted.
+    #[serde(default = "yes")]
+    pub mounted: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// One thing that can be mounted: a partition, a whole drive, or a RAID array.
@@ -482,10 +492,25 @@ fn memory(sys: &Sys) -> Memory {
 fn remember(sys: &Sys, v: &Volume, path: &str, read_only: bool) {
     let Some(uuid) = &v.uuid else { return };
     let mut m = memory(sys);
-    m.destinations.insert(uuid.clone(), Remembered { path: path.into(), read_only });
+    m.destinations.insert(uuid.clone(), Remembered { path: path.into(), read_only, mounted: true });
+    save(sys, &m);
+}
+
+fn save(sys: &Sys, memory: &Memory) {
     let _ = sys.mkdir("/var/lib/lignite", 0o755);
-    if let Ok(text) = serde_json::to_string_pretty(&m) {
+    if let Ok(text) = serde_json::to_string_pretty(memory) {
         let _ = sys.write(MEMORY_PATH, &format!("{text}\n"), 0o644);
+    }
+}
+
+/// Notes that a drive is unmounted on purpose, so nobody is reminded of it.
+/// Where it goes stays remembered.
+fn stop_expecting(sys: &Sys, v: &Volume) {
+    let Some(uuid) = &v.uuid else { return };
+    let mut m = memory(sys);
+    if let Some(entry) = m.destinations.get_mut(uuid).filter(|e| e.mounted) {
+        entry.mounted = false;
+        save(sys, &m);
     }
 }
 
@@ -642,6 +667,15 @@ pub fn unmount(sys: &Sys, loops: bool, device: &str) -> Result<Volume, Problem> 
         lock(sys, &name).map_err(|e| Problem::Failed(format!("It is unmounted, but could not be locked again: {e}.")))?;
         settle(sys);
     }
+    stop_expecting(sys, &v);
+    find(sys, loops, device)
+}
+
+/// Leaves a drive unmounted without a reminder: for one that a restart or
+/// unplugging unmounted and that is not wanted mounted now.
+pub fn leave(sys: &Sys, loops: bool, device: &str) -> Result<Volume, Problem> {
+    let v = find(sys, loops, device)?;
+    stop_expecting(sys, &v);
     find(sys, loops, device)
 }
 
@@ -676,6 +710,14 @@ const DEMO_ARRAY: &str = "/dev/md127";
 const DEMO_ARRAY_UUID: &str = "5f0c2a4e-9b1d-4c7a-8e63-2d7f1a90b3c4";
 
 impl Demo {
+    /// The demo router has just restarted: its encrypted array was mounted
+    /// before, and is attached and locked now.
+    pub fn after_restart() -> Self {
+        let mut demo = Self::default();
+        demo.remembered.insert(DEMO_ARRAY_UUID.into(), Remembered { path: "/mnt/archive".into(), read_only: false, mounted: true });
+        demo
+    }
+
     fn lsblk(&self) -> String {
         let at = |device: &str| json!([self.mounted.get(device)]);
         let inside = if self.unlocked {
@@ -735,7 +777,7 @@ impl Demo {
             self.read_only.insert(v.device.clone());
         }
         if let Some(uuid) = v.uuid {
-            self.remembered.insert(uuid, Remembered { path: destination, read_only });
+            self.remembered.insert(uuid, Remembered { path: destination, read_only, mounted: true });
         }
         self.find(req.device)
     }
@@ -750,7 +792,24 @@ impl Demo {
         if device == DEMO_ARRAY {
             self.unlocked = false;
         }
+        self.leave(device)
+    }
+
+    pub fn leave(&mut self, device: &str) -> Result<Volume, Problem> {
+        let v = self.find(device)?;
+        if let Some(entry) = v.uuid.as_ref().and_then(|u| self.remembered.get_mut(u)) {
+            entry.mounted = false;
+        }
         self.find(device)
+    }
+
+    /// What a restart of the router does to the demo's drives: everything
+    /// comes unmounted and locked, and nobody asked for it.
+    #[cfg(test)]
+    fn restart(&mut self) {
+        self.mounted.clear();
+        self.read_only.clear();
+        self.unlocked = false;
     }
 }
 
@@ -935,12 +994,19 @@ mod tests {
 
         let mut v = parse(SAMPLE, false).unwrap().remove(1);
         remember(&sys, &v, "/mnt/vault", true);
-        assert_eq!(memory(&sys).destinations.get("c3c3"), Some(&Remembered { path: "/mnt/vault".into(), read_only: true }));
+        assert_eq!(memory(&sys).destinations.get("c3c3"), Some(&Remembered { path: "/mnt/vault".into(), read_only: true, mounted: true }));
         // The passphrase is not what is remembered.
-        assert_eq!(sys.read(MEMORY_PATH).unwrap().trim(), "{\n  \"destinations\": {\n    \"c3c3\": {\n      \"path\": \"/mnt/vault\",\n      \"readOnly\": true\n    }\n  }\n}");
+        assert_eq!(sys.read(MEMORY_PATH).unwrap().trim(), "{\n  \"destinations\": {\n    \"c3c3\": {\n      \"path\": \"/mnt/vault\",\n      \"readOnly\": true,\n      \"mounted\": true\n    }\n  }\n}");
+        // Unmounting on purpose keeps the folder and drops the expectation; so does being told to leave it.
+        stop_expecting(&sys, &v);
+        assert_eq!(memory(&sys).destinations.get("c3c3"), Some(&Remembered { path: "/mnt/vault".into(), read_only: true, mounted: false }));
+        // What a version before this one wrote counts as having been mounted.
+        sys.write(MEMORY_PATH, r#"{"destinations":{"old":{"path":"/mnt/old"}}}"#, 0o644).unwrap();
+        assert_eq!(memory(&sys).destinations.get("old"), Some(&Remembered { path: "/mnt/old".into(), read_only: false, mounted: true }));
         // A volume with no identifier has nothing to be remembered by.
         v.uuid = None;
         remember(&sys, &v, "/mnt/other", false);
+        stop_expecting(&sys, &v);
         assert_eq!(memory(&sys).destinations.len(), 1);
         // With commands off there is nothing to list, and nothing is run.
         assert!(list(&sys, false).unwrap().is_empty());
@@ -970,11 +1036,23 @@ mod tests {
 
         let films = demo.mount(&MountRequest { device: "/dev/sdd1", destination: Some("/media/films"), passphrase: None, read_only: Some(true) }).unwrap();
         assert_eq!((films.state, films.read_only, films.free), (State::Mounted, true, Some(402125979648)));
-        assert_eq!((demo.unmount("/dev/sdd1").unwrap().read_only, demo.list()[1].remembered.as_ref().map(|r| r.read_only)), (false, Some(true)));
+        assert_eq!((demo.unmount("/dev/sdd1").unwrap().read_only, demo.list()[1].remembered.as_ref().map(|r| (r.read_only, r.mounted))), (false, Some((true, false))));
 
         // Unmounting locks it again, and the destination is remembered for next time.
         let locked = demo.unmount(DEMO_ARRAY).unwrap();
-        assert_eq!((locked.state, locked.remembered.as_ref().map(|r| r.path.as_str())), (State::Locked, Some("/mnt/archive")));
-        assert_eq!(demo.mount(&ask(Some("right"), None)).unwrap().mountpoint.as_deref(), Some("/mnt/archive"));
+        assert_eq!((locked.state, locked.remembered.as_ref().map(|r| (r.path.as_str(), r.mounted))), (State::Locked, Some(("/mnt/archive", false))));
+        let again = demo.mount(&ask(Some("right"), None)).unwrap();
+        assert_eq!((again.mountpoint.as_deref(), again.remembered.as_ref().map(|r| r.mounted)), (Some("/mnt/archive"), Some(true)));
+
+        // A restart unmounts it without anyone asking: it is still expected, until told otherwise.
+        demo.restart();
+        let waiting = demo.list().remove(0);
+        assert_eq!((waiting.state, waiting.remembered.as_ref().map(|r| r.mounted)), (State::Locked, Some(true)));
+        assert_eq!(demo.leave(DEMO_ARRAY).unwrap().remembered.map(|r| (r.path, r.mounted)), Some(("/mnt/archive".to_string(), false)));
+        assert!(matches!(demo.leave("/dev/nope"), Err(Problem::NotFound(_))));
+
+        // The demo the console shows starts in that state, so the reminder can be seen.
+        let shown = Demo::after_restart().list().remove(0);
+        assert_eq!((shown.state, shown.remembered), (State::Locked, Some(Remembered { path: "/mnt/archive".into(), read_only: false, mounted: true })));
     }
 }

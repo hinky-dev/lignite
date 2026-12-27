@@ -15,7 +15,9 @@
 #   - the passphrase is written nowhere, the destination is remembered, and
 #     the next mount needs no destination;
 #   - a drive in use is not unmounted, and unmounting locks an encrypted one;
-#   - a RAID array that is not running is said to be, and can be started.
+#   - a RAID array that is not running is said to be, and can be started;
+#   - a drive that came unmounted without being asked is told apart from one
+#     unmounted on purpose, which is what the console's reminder goes by.
 #
 #   tests/sandbox/drives.sh [path/to/lignite]
 #
@@ -156,9 +158,10 @@ refute "a program on it does not start" "$R/mnt/photos/hello.sh"
 check "the list says where it is, and how much room is left" vol "$PLAIN" 'v["state"]=="mounted" and v["mountpoint"]=="/mnt/photos" and v["free"]>0 and not v["readOnly"]'
 check "mounting it a second time is refused" says "already mounted at /mnt/photos" lignite mount "$PLAIN" /mnt/again
 check "another drive cannot take its folder" says "already mounted at /mnt/photos" lignite mount "$FAT" /mnt/photos
-check "the folder is remembered" vol "$PLAIN" 'v["remembered"]=={"path":"/mnt/photos","readOnly":False}'
+check "the folder is remembered" vol "$PLAIN" 'v["remembered"]=={"path":"/mnt/photos","readOnly":False,"mounted":True}'
 check "it unmounts" lignite unmount "$PLAIN"
 refute "and is gone from the folder" findmnt -n "$R/mnt/photos"
+check "unmounting on purpose is nothing to be reminded of" vol "$PLAIN" 'v["remembered"]=={"path":"/mnt/photos","readOnly":False,"mounted":False}'
 check "the next mount needs no destination" sh -c "'$LIGNITE' --root '$R' drives --loops mount '$PLAIN' && findmnt -n '$R/mnt/photos'"
 check "unmounting something not mounted is refused" says "not mounted" lignite unmount "$FAT"
 
@@ -192,7 +195,7 @@ check "so that nothing on it can be changed" sh -c "findmnt -n -o OPTIONS '$R/me
 check "every account on the router may read it, and nothing on it runs" sh -c "[ \"\$(stat -c %a '$R/media/stick')\" = 777 ] && findmnt -n -o OPTIONS '$R/media/stick' | tr ',' '\n' | grep -qx noexec"
 check "the list says it is read-only" vol "$FAT" 'v["state"]=="mounted" and v["readOnly"]'
 check "it unmounts" lignite unmount "$FAT"
-check "and read-only is remembered with the folder" vol "$FAT" 'v["remembered"]=={"path":"/media/stick","readOnly":True}'
+check "and read-only is remembered with the folder" vol "$FAT" 'v["remembered"]=={"path":"/media/stick","readOnly":True,"mounted":False}'
 
 echo "== a RAID 1 array, encrypted"
 printf '%s\n' "$PASS" | confined mount "$MD" /srv/archive --stdin > "$WORK/mount-md.txt" 2>&1
@@ -208,8 +211,17 @@ MD="$(lignite list --json | python3 -I -c 'import json,sys; print(next((v["devic
 check "and it mounts where it went before, with only the passphrase" sh -c "printf '%s\n' \"\$1\" | '$LIGNITE' --root '$R' drives --loops mount '$MD' --stdin && findmnt -n '$R/srv/archive'" -- "$PASS"
 check "then unmounts and locks" lignite unmount "$MD"
 
-echo "== afterwards"
+echo "== a drive that comes unmounted without anyone asking"
 check "the plain drive is still mounted, untouched by the rest" grep -q "a photograph" "$R/mnt/photos/photo.txt"
+# What a restart or unplugging does: the mount goes, and Lignite was not asked.
+umount "$R/mnt/photos"
+check "is still expected to be mounted, which is what the console's reminder goes by" vol "$PLAIN" 'v["state"]=="ready" and v["remembered"]=={"path":"/mnt/photos","readOnly":False,"mounted":True}'
+check "being told to leave it unmounted stops that" lignite leave "$PLAIN"
+check "and keeps the folder for next time" vol "$PLAIN" 'v["state"]=="ready" and v["remembered"]=={"path":"/mnt/photos","readOnly":False,"mounted":False}'
+check "it mounts there again, and is expected again" sh -c "'$LIGNITE' --root '$R' drives --loops mount '$PLAIN' && findmnt -n '$R/mnt/photos'"
+check "which the list shows" vol "$PLAIN" 'v["state"]=="mounted" and v["remembered"]["mounted"]'
+
+echo "== afterwards"
 check "it unmounts" lignite unmount "$PLAIN"
 refute "nothing is left mounted" sh -c "findmnt -rn -o TARGET | grep -qF '$R/'"
 refute "nothing is left unlocked" unlocked

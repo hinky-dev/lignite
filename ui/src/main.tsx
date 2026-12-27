@@ -5,8 +5,9 @@ import { api, ApiError, type Status } from './api';
 import { live } from './liveData';
 import { ApplyBar, ConfirmDialog, ReviewDialog, applyState } from './ApplyFlow';
 import { Simulator, TraceResult, setSimOpen } from './Simulator';
-import { boot, booting, cfg, confirming, draft, loadConfig, loadError, logout, message, meta, notice, page, pending, refreshStatus, reviewOpen, session, setPage, setStatus, setStatusError, status, statusError, updateInfo, type Page } from './store';
-import { Modal } from './ui';
+import { applied, boot, booting, cfg, confirming, draft, loadConfig, loadError, logout, message, meta, notice, page, pending, refreshStatus, reviewOpen, session, setPage, setStatus, setStatusError, status, statusError, toast, updateInfo, type Page } from './store';
+import { Modal, useLive } from './ui';
+import { reminder, servedFrom, waiting, type Volume } from './drives';
 import Overview from './pages/Overview';
 import Firewall, { newRule, setEditRequest } from './pages/Firewall';
 import Networks from './pages/Networks';
@@ -14,7 +15,7 @@ import Dns from './pages/Dns';
 import Vpn from './pages/Vpn';
 import Ids from './pages/Ids';
 import Sharing from './pages/Sharing';
-import Drives from './pages/Drives';
+import Drives, { setMountRequest } from './pages/Drives';
 import Portal from './pages/Portal';
 import System, { exportConfig } from './pages/System';
 import Tor from './pages/Tor';
@@ -95,6 +96,17 @@ function Console() {
   const routerName = () => cfg().system.hostname || session()?.hostname || 'Lignite router';
   const number = createMemo(() => String([...workspaceNav.map(n => n.page), 'System'].indexOf(page()) + 1).padStart(2, '0'));
   const go = (p: Page) => { setPage(p); window.scrollTo({ top: 0 }); };
+  // Drives that a restart or unplugging left unmounted are worth a word on every page.
+  const drives = useLive('drives');
+  const waitingDrives = () => waiting(drives.data()?.volumes || []);
+  const served = (v: Volume) => {
+    const live = applied() || cfg();
+    return servedFrom(v.remembered!.path, live.samba.enabled ? live.samba.shares : [], live.media.enabled ? live.media.folders.map(f => f.path) : []);
+  };
+  const mountNow = (v: Volume) => { setMountRequest(v.device); go('Drives'); };
+  const leave = async (v: Volume) => {
+    try { await api.leaveDrive(v.device); } catch (e) { toast(`Could not do that: ${message(e)}`); }
+  };
   // The router sends its status as it changes, for as long as the console is open.
   onCleanup(live.watch('status', update => {
     if (update.data !== undefined) setStatus(update.data as Status);
@@ -109,7 +121,7 @@ function Console() {
         <div class="nav-label">WORKSPACE</div>
         <nav>
           <For each={workspaceNav}>
-            {item => <button classList={{ active: page() === item.page }} onClick={() => go(item.page)}>{item.icon()}{item.page}<Show when={item.page === 'Firewall'}><span class="nav-count">{rules().length}</span></Show></button>}
+            {item => <button classList={{ active: page() === item.page }} onClick={() => go(item.page)}>{item.icon()}{item.page}<Show when={item.page === 'Firewall'}><span class="nav-count">{rules().length}</span></Show><Show when={item.page === 'Drives' && waitingDrives().length}><span class="nav-count" title="Attached but not mounted">{waitingDrives().length}</span></Show></button>}
           </For>
         </nav>
         <div class="nav-label system-label">SYSTEM</div>
@@ -138,6 +150,18 @@ function Console() {
         <div class="content">
           <Show when={statusError()}>
             <div class="banner offline" role="alert"><TriangleAlert size={17} /><div><strong>Lost contact with the router</strong><p>{statusError()} Live figures on this page may be out of date; retrying automatically.</p></div><button class="button" onClick={() => void refreshStatus()}><RotateCcw size={14} />Retry now</button></div>
+          </Show>
+          <Show when={page() !== 'Drives'}>
+            <For each={waitingDrives()}>
+              {v => {
+                const note = () => reminder(v, served(v));
+                return (
+                  <div class="banner" role="status"><HardDrive size={17} /><div><strong>{note().title}</strong><p>{note().text}</p></div>
+                    <div class="banner-actions"><button class="button" title="Stop reminding me. The folder stays remembered for the next time you mount it." onClick={() => void leave(v)}>Leave it unmounted</button><button class="button primary" onClick={() => mountNow(v)}>{note().action}</button></div>
+                  </div>
+                );
+              }}
+            </For>
           </Show>
           <Show when={!meta().applied}>
             <div class="banner" role="status"><EyeOff size={17} /><div><strong>Not yet applied</strong><p>This configuration is saved on the router but has never been activated, so the firewall, DNS, DHCP and other services described here are not running yet. Review it, then apply.</p></div></div>

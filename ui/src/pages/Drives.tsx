@@ -1,10 +1,13 @@
-import { createSignal, For, Show } from 'solid-js';
+import { createEffect, createSignal, For, Show } from 'solid-js';
 import { HardDrive, Lock } from 'lucide-solid';
 import { api, ApiError } from '../api';
 import { message, setPage, toast } from '../store';
 import { actions, destinationProblem, encryptionText, filesystemText, hardware, raidName, startingPoint, type Volume } from '../drives';
 import { bytes } from '../format';
 import { Modal, useLive } from '../ui';
+
+/** A drive whose mount dialog should open as soon as this page shows it: set by the reminder on other pages. */
+export const [mountRequest, setMountRequest] = createSignal<string | null>(null);
 
 type Mounting = { volume: Volume; destination: string; passphrase: string; readOnly: boolean; remembered: boolean; busy: boolean; error: string };
 
@@ -20,6 +23,13 @@ export default function Drives() {
     setProblem('');
     setMounting({ volume: v, ...startingPoint(v), passphrase: '', busy: false, error: '' });
   }
+  createEffect(() => {
+    const wanted = mountRequest();
+    const volume = wanted && volumes().find(v => v.device === wanted);
+    if (!volume) return;
+    setMountRequest(null);
+    if (volume.state === 'locked' || volume.state === 'ready') open(volume);
+  });
   const patch = (change: Partial<Mounting>) => setMounting(m => (m ? { ...m, ...change } : m));
 
   async function mount(e: SubmitEvent) {
@@ -112,7 +122,7 @@ export default function Drives() {
         <ul class="plain-list">
           <li><b>Mounting makes the drive a folder on the router.</b> To reach it from other machines, point a file share or a media folder at that folder on the <button class="text-button" onClick={() => setPage('File sharing')}>File sharing</button> page.</li>
           <li><b>The folder is remembered, the passphrase is not.</b> Next time the drive is offered the same folder. An encrypted drive asks for its passphrase every time; the router hands it to the drive’s encryption and keeps no copy.</li>
-          <li><b>Drives are not mounted again by themselves.</b> After the router restarts, or after a drive has been unplugged, come back here to mount it. Until then its folder is empty, and anything a file share writes there lands on the router’s own disk.</li>
+          <li><b>Drives are not mounted again by themselves.</b> After the router restarts, or after a drive has been unplugged, it stays unmounted until you mount it here, and every page of the console says so. Until then its folder is empty, and file shares pointed into it have nothing to serve.</li>
           <li><b>Unmount before unplugging.</b> Unmounting finishes what is being written and locks an encrypted drive again. It is refused while a file share or the media server has files open on it.</li>
           <li><b>Nothing on a drive can run on the router.</b> Drives are mounted so that programs on them cannot be started here. Drives formatted as FAT, exFAT or NTFS keep no permissions of their own, so who may read and write is decided by the file share.</li>
         </ul>

@@ -217,6 +217,9 @@ enum DrivesCommand {
     },
     /// Unmount a drive, and lock it again if Lignite unlocked it.
     Unmount { device: String },
+    /// Stop the console reminding that a drive is attached and not mounted.
+    /// Where it was mounted stays remembered.
+    Leave { device: String },
     /// Start software RAID arrays whose drives are attached and that are not running.
     StartArrays,
 }
@@ -601,6 +604,11 @@ fn run(cli: Cli) -> Result<()> {
                     require_root(&sys)?;
                     let v = drives::unmount(&sys, loops, &device)?;
                     out!("{}", if v.state == drives::State::Locked { "Unmounted and locked." } else { "Unmounted." });
+                }
+                DrivesCommand::Leave { device } => {
+                    require_root(&sys)?;
+                    drives::leave(&sys, loops, &device)?;
+                    out!("The console will not remind about {device}.");
                 }
                 DrivesCommand::StartArrays => {
                     require_root(&sys)?;

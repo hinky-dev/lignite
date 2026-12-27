@@ -197,6 +197,7 @@ and stored nowhere.
 | GET | `/api/drives` | | `{volumes: Volume[], roots: string[]}` — `roots`: the folders a drive may be mounted under |
 | POST | `/api/drives/mount` | `{device, destination?, passphrase?, readOnly?}` | `{ok, volume}` — unlocks first when the volume is locked. `destination` and `readOnly` default to what is remembered. Errors carry `{error, code}`: `404 gone` (no such drive), `409 refused` (already mounted, nothing mountable on it, destination outside `roots`, in use as a mount point, or a folder with files in it), `422 passphrase` (needed, or wrong), `500 failed` (the system said no; a volume unlocked by this request is locked again) |
 | POST | `/api/drives/unmount` | `{device}` | `{ok, volume}` — unmounts, and locks again what Lignite unlocked; also locks a volume that is unlocked and not mounted. `500 failed` while something has files open on it |
+| POST | `/api/drives/leave` | `{device}` | `{ok, volume}` — stops expecting the drive to be mounted (`remembered.mounted` becomes false), which ends the console's reminder. The folder stays remembered. |
 | POST | `/api/drives/arrays` | | `{ok}` — starts software RAID arrays that are not running (`mdadm --assemble --scan`), installing `mdadm` from Debian first if needed |
 
 ```ts
@@ -217,7 +218,10 @@ type Volume = {
   free: number | null;       // bytes, while mounted
   state: "mounted" | "ready" | "locked" | "stopped" | "unsupported" | "blank";
   note: string | null;       // why it cannot be mounted
-  remembered: {path: string; readOnly: boolean} | null;
+  remembered: {path: string; readOnly: boolean;
+               mounted: boolean} | null;  // mounted: it was mounted when Lignite last had to do with it. Set by mount, cleared by
+                                         // unmount and leave. True on a volume that is `locked` or `ready` means a restart or
+                                         // unplugging unmounted it, and is what the console's reminder goes by.
   suggested: string;         // a destination to offer when nothing is remembered
 };
 ```
