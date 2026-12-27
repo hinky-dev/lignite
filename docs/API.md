@@ -118,7 +118,8 @@ A topic is the answer of one `GET` request, under these names:
 | `mediaStatus` | `/api/media/status` |
 | `shareOwners` | `/api/samba/owners` |
 | `devices` | `/api/devices` |
-| `torStatus` | `/api/tor/status` |
+| `plugins` | `/api/plugins` |
+| `pluginStatus` | `/api/plugins/status` |
 | `drives` | `/api/drives` |
 | `updateProgress` | `/api/update/progress` |
 
@@ -284,15 +285,35 @@ configured for, else every local network; an upstream network is refused.
 `sent` is false in demo mode. Nothing is ever sent on an upstream (WAN)
 network.
 
-## Tor
+## Plugins
 
-Tor routing is part of `Config.tor`; `scope: "all"` with `routerTraffic: "tor"`
-is paranoid mode. These endpoints report on, and nudge, the running daemon.
+Each plugin has an entry under `Config.plugins`, keyed by its id:
+`{enabled, settings}`. Only the plugin understands its settings. What a plugin
+is, and how to write one, is in [PLUGINS.md](PLUGINS.md).
 
 | Method | Path | Response |
 |---|---|---|
-| GET | `/api/tor/status` | `{running, bootstrap, summary, circuitEstablished, version, mode, paranoid, networks}` |
-| POST | `/api/tor/newnym` | `{ok}` — fresh circuits for new connections; `409 {error}` when Tor is not running |
+| GET | `/api/plugins` | `{plugins: [...], folder}` — every plugin the router knows about: its manifest, plus `origin` (`shipped` or `local`), `enabled` (in the applied configuration), `problem` (why it cannot be used, or null) and `note` |
+| GET | `/api/plugins/status` | `{<id>: <status>}` for each switched-on plugin that reports one; `{error}` in place of a status that could not be had |
+| GET | `/api/plugins/{id}/status` | that plugin's status; `409 {error}` when it cannot be asked |
+| POST | `/api/plugins/{id}/actions/{name}` | `{ok}` — presses one of the plugin's buttons; `409 {error}` when it fails, or the plugin is off or has no such action |
+| POST | `/api/plugins/resolve` | body `{config}` — what the plugins change about that draft: `{effects, ipv6OffBy, noIpv6By, firewall: [{plugin, text}], failed: [{plugin, why}]}` |
+
+`/api/validate`, `/api/preview` and `/api/apply` ask the plugins too: their
+errors and warnings are among the issues, and a switched-on plugin that
+cannot be asked is an error.
+
+### Tor
+
+Tor is the plugin `tor`. Its settings are `{scope, networks, routerTraffic,
+directNtp}`; `scope: "all"` with `routerTraffic: "tor"` is paranoid mode. Its
+status is `{running, bootstrap, summary, circuitEstablished, version, mode,
+paranoid, networks}`, and its one action is `new-identity` (fresh circuits for
+new connections).
+
+A configuration written before plugins (`version: 1`) kept these settings in a
+`tor` section. Reading one moves them to `plugins.tor.settings` and switches
+the plugin on if Tor was in use.
 
 `bootstrap` is 0–100 and Tor carries traffic at 100. `mode` is the applied
 arrangement: `off`, `networks`, `router`, `paranoid`, or `router-traffic` (only
@@ -356,7 +377,7 @@ lines go to the daemon's log, prefixed `lignite: update:`. `load1`, `load5` and
 
 ```ts
 type Config = {
-  version: 1;
+  version: 2;                                // 1 is still read: its `tor` section becomes plugins.tor
   system: {hostname: string; domain: string; adminPort: number; sshPort: number;
            sshKeys?: Array<{name: string;    // label shown in the console
                             user: string;    // account on the router the key logs in to
@@ -394,10 +415,13 @@ type Config = {
                           kind: 'all'|'audio'|'video'|'pictures'}>};
   portal: {enabled: boolean; networks: string[]; title: string; message: string;
            sessionMinutes: number; passphrase?: string};
-  tor: {scope: 'off'|'networks'|'all';       // which networks go through Tor
-        networks: string[];                  // used when scope is 'networks'
-        routerTraffic: 'direct'|'tor';       // the router's own traffic
-        directNtp: boolean};                 // keep time sync direct when routerTraffic is 'tor'
+  plugins: Record<string,                    // by plugin id; see "Plugins" above
+                  {enabled: boolean;         // switched on
+                   settings: unknown}>;      // the plugin's own; for `tor`:
+                                             //   {scope: 'off'|'networks'|'all',  which networks go through Tor
+                                             //    networks: string[],             used when scope is 'networks'
+                                             //    routerTraffic: 'direct'|'tor',  the router's own traffic
+                                             //    directNtp: boolean}             keep time sync direct
   ipv6: {enabled: boolean;                   // off by default; see "IPv6" in the README
          order?: string[]};                  // local networks first in line for a share of the
                                              // provider's block; the rest follow as listed

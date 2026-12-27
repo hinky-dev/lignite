@@ -4,10 +4,10 @@
 
 use crate::apply::{self, Invalid};
 use crate::sys::{now, Sys};
-use crate::{auth, devices, dnsblock, portal, s3, telemetry, tor, update, vpn};
+use crate::{auth, devices, dnsblock, plugins, portal, s3, telemetry, update, vpn};
 use anyhow::{Context, Result};
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -194,8 +194,11 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/drives/arrays", post(drives_arrays))
         .route("/api/drives/leave", post(drives_leave))
         .route("/api/live", get(live_socket))
-        .route("/api/tor/status", get(tor_status))
-        .route("/api/tor/newnym", post(tor_newnym))
+        .route("/api/plugins", get(get_plugins))
+        .route("/api/plugins/status", get(plugin_statuses))
+        .route("/api/plugins/resolve", post(plugins_resolve))
+        .route("/api/plugins/{id}/status", get(plugin_status))
+        .route("/api/plugins/{id}/actions/{name}", post(plugin_action))
         .fallback(static_asset)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
@@ -458,7 +461,7 @@ fn topics_touched(path: &str) -> Vec<&'static str> {
         ("/api/s3/", &["s3Status"]),
         ("/api/ddns/", &["ddnsStatus"]),
         ("/api/media/", &["mediaStatus"]),
-        ("/api/tor/", &["torStatus"]),
+        ("/api/plugins/", &["pluginStatus"]),
         ("/api/dns/", &["dnsStats"]),
         ("/api/vpn/", &["vpnStatus"]),
     ];
@@ -488,7 +491,8 @@ pub(crate) async fn topic(app: &Arc<App>, name: &str) -> Result<Value, (u16, Str
         "mediaStatus" => media_status(state).await,
         "shareOwners" => share_owners(state).await,
         "devices" => get_devices(state).await,
-        "torStatus" => tor_status(state).await,
+        "plugins" => get_plugins(state).await,
+        "pluginStatus" => plugin_statuses(state).await,
         "drives" => get_drives(state).await,
         "updateProgress" => Ok(get_update_progress(state).await),
         _ => Err(ApiError::new(StatusCode::NOT_FOUND, "There is no such topic.")),
@@ -582,20 +586,22 @@ async fn get_config(State(app): State<Arc<App>>) -> Api {
     .map(Json)
 }
 
-async fn post_validate(Json(body): Json<ConfigBody>) -> Api {
-    Ok(Json(json!({ "issues": validate(&body.config) })))
+async fn post_validate(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Api {
+    blocking(&app, move |a| json!({ "issues": validate(&plugins::resolve(&a.sys, &body.config)) })).await.map(Json)
 }
 
 async fn post_preview(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Api {
-    let issues = validate(&body.config);
-    if has_errors(&issues) {
-        return Ok(Json(json!({ "issues": issues, "files": [] })));
-    }
     blocking(&app, move |a| {
-        let mut files = render::render(&body.config, &Runtime::default());
+        // A plugin that could not be asked is among the errors, so nothing
+        // is ever previewed with part of it missing.
+        let resolved = plugins::resolve(&a.sys, &body.config);
+        let issues = validate(&resolved);
+        if has_errors(&issues) {
+            return json!({ "issues": issues, "files": [] });
+        }
+        let mut files = render::render(&resolved, &Runtime::default());
         files.sort_by(|x, y| x.path.cmp(&y.path));
         // Never show secrets that only exist on the router.
-        let _ = a;
         json!({ "issues": issues, "files": files })
     })
     .await
@@ -635,7 +641,7 @@ async fn post_rollback(State(app): State<Arc<App>>) -> Api {
 async fn get_status(State(app): State<Arc<App>>) -> Api {
     blocking(&app, |a| -> Result<Value, ApiError> {
         let cfg = apply::load_config(&a.sys)?;
-        let status = telemetry::status(&a.sys, &cfg, &a.telemetry.lock().unwrap());
+        let status = telemetry::status(&a.sys, &plugins::resolve(&a.sys, &cfg), &a.telemetry.lock().unwrap());
         Ok(serde_json::to_value(status).map_err(anyhow::Error::from)?)
     })
     .await?
@@ -678,7 +684,7 @@ async fn firewall_ruleset(State(app): State<Arc<App>>) -> Api {
     blocking(&app, |a| {
         let out = a.sys.run("nft", &["list", "table", "inet", "lignite"]);
         let text = if out.skipped {
-            apply::load_config(&a.sys).map(|c| render::live_ruleset(&c, &Runtime::default())).unwrap_or_default()
+            apply::load_config(&a.sys).ok().and_then(|c| plugins::complete(&a.sys, &c).ok().map(|r| render::live_ruleset(&r, &Runtime::default()))).unwrap_or_default()
         } else if out.ok {
             out.stdout
         } else {
@@ -1184,31 +1190,60 @@ async fn drives_arrays(State(app): State<Arc<App>>) -> Api {
     .map(Json)
 }
 
-async fn tor_status(State(app): State<Arc<App>>) -> Api {
+/// Every plugin this router knows about, and whether the applied
+/// configuration has it switched on.
+async fn get_plugins(State(app): State<Arc<App>>) -> Api {
     blocking(&app, |a| -> Result<Value, ApiError> {
         let cfg = apply::load_config(&a.sys)?;
-        let live = if a.demo && cfg.tor.active() {
-            tor::Status { running: true, bootstrap: 100, summary: "Done (demo)".into(), circuit_established: true, version: Some("demo".into()) }
-        } else {
-            tor::status(&a.sys)
-        };
-        let mut v = serde_json::to_value(live).map_err(anyhow::Error::from)?;
-        // What the applied configuration asks for, next to what Tor reports.
-        v["mode"] = json!(cfg.tor.mode());
-        v["paranoid"] = json!(cfg.tor.paranoid());
-        v["networks"] = json!(cfg.tor_zones().into_iter().map(|z| z.name).collect::<Vec<_>>());
-        Ok(v)
+        Ok(plugins::list(&a.sys, &cfg))
     })
     .await?
     .map(Json)
 }
 
-async fn tor_newnym(State(app): State<Arc<App>>) -> Api {
-    if app.demo {
-        return Ok(Json(json!({ "ok": true })));
-    }
-    blocking(&app, |a| tor::new_identity(&a.sys)).await?.map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+/// What each switched-on plugin observes right now, by plugin. One that
+/// cannot be asked has an `error` instead.
+async fn plugin_statuses(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        let mut all = serde_json::Map::new();
+        for plugin in plugins::discover(&a.sys) {
+            let id = &plugin.manifest.id;
+            if plugin.manifest.status_secs == 0 || !cfg.plugins.get(id).is_some_and(|p| p.enabled) {
+                continue;
+            }
+            all.insert(id.clone(), plugins::status(&a.sys, &cfg, id, a.demo).unwrap_or_else(|e| json!({ "error": e })));
+        }
+        Ok(Value::Object(all))
+    })
+    .await?
+    .map(Json)
+}
+
+async fn plugin_status(State(app): State<Arc<App>>, Path(id): Path<String>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        plugins::status(&a.sys, &cfg, &id, a.demo).map_err(|e| ApiError::new(StatusCode::CONFLICT, e))
+    })
+    .await?
+    .map(Json)
+}
+
+async fn plugin_action(State(app): State<Arc<App>>, Path((id, name)): Path<(String, String)>, body: Option<Json<Value>>) -> Api {
+    let args = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    blocking(&app, move |a| -> Result<(), ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        plugins::action(&a.sys, &cfg, &id, &name, args, a.demo).map_err(|e| ApiError::new(StatusCode::CONFLICT, e))
+    })
+    .await??;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// What the plugins change about a draft: the effects the core honours and
+/// their firewall requests in words. The console shows these beside the
+/// core's own settings, so it never has to know what any plugin does.
+async fn plugins_resolve(State(app): State<Arc<App>>, Json(body): Json<ConfigBody>) -> Api {
+    blocking(&app, move |a| plugins::summary(&plugins::resolve(&a.sys, &body.config))).await.map(Json)
 }
 
 // ---- S3-backed shares ---------------------------------------------------------------

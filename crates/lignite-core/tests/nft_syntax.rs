@@ -3,8 +3,47 @@
 //! changes. Skipped when `nft`, `ip` or unprivileged namespaces are missing.
 
 use lignite_core::config::*;
-use lignite_core::{nft, Config, Runtime};
+use lignite_core::plugin::{Answer, Contributions, Effects, Exempt, FirewallRequest, Proto, Traffic};
+use lignite_core::{nft, Config, Resolved, Runtime};
 use std::process::Command;
+
+/// The configuration with no plugin taking part.
+fn plain(cfg: &Config) -> Resolved<'_> {
+    Resolved::without_plugins(cfg)
+}
+
+/// Every kind of request a plugin can make of the firewall, the way a
+/// transparent proxy would: some networks sent through it, optionally with
+/// the router's own traffic. The rules name an account, which must exist
+/// where the ruleset is loaded; `nobody` does.
+fn proxied<'a>(cfg: &'a Config, networks: &[&str], every_network: bool, router_too: bool) -> Resolved<'a> {
+    let zones: Vec<String> = networks.iter().map(|n| n.to_string()).collect();
+    let mut firewall = vec![];
+    if !zones.is_empty() {
+        let dns = if every_network { Traffic::DnsElsewhere } else { Traffic::Dns };
+        firewall.push(FirewallRequest::Redirect { zones: zones.clone(), traffic: dns, port: if every_network { 53 } else { 9053 }, comment: "proxy: dns".into() });
+        firewall.push(FirewallRequest::Redirect { zones: zones.clone(), traffic: Traffic::TcpTo { net: "10.192.0.0/10".into() }, port: 9040, comment: "proxy: mapped addresses".into() });
+        firewall.push(FirewallRequest::Redirect { zones: zones.clone(), traffic: Traffic::InternetTcp, port: 9040, comment: "proxy: all tcp".into() });
+        firewall.push(FirewallRequest::Open { zones: zones.clone(), port: 9040, protocol: Proto::Tcp, label: "proxy".into() });
+        firewall.push(FirewallRequest::Open { zones: zones.clone(), port: 9053, protocol: Proto::Both, label: "proxy dns".into() });
+        firewall.push(FirewallRequest::Open { zones: zones.clone(), port: 9054, protocol: Proto::Udp, label: "proxy udp".into() });
+        firewall.push(FirewallRequest::NoDirectInternet { zones: zones.clone(), comment: "proxy: only tcp and dns leave".into() });
+    }
+    if router_too {
+        firewall.push(FirewallRequest::LockRouterEgress {
+            port: 9040,
+            exempt: vec![Exempt { account: "nobody".into(), comment: "the proxy's own connections".into() }],
+            ntp: Some("time sync, which the proxy cannot carry".into()),
+            redirect_comment: "proxy: router's own connections".into(),
+            comment: "proxy: nothing else leaves directly".into(),
+        });
+    }
+    let effects = Effects { no_ipv6_zones: zones, ipv6_off: (every_network || router_too).then(|| "the proxy carries no IPv6".to_string()), ..Effects::default() };
+    let mut ext = Contributions::default();
+    ext.add(cfg, "proxy", true, Answer { firewall, effects, ..Answer::default() });
+    assert_eq!(ext.ensure_complete(), Ok(()));
+    Resolved { cfg, ext }
+}
 
 fn sandbox_available() -> bool {
     Command::new("unshare")
@@ -97,7 +136,7 @@ fn everything_on() -> Config {
         nat: None,
         log: false,
     });
-    let issues = lignite_core::validate(&c);
+    let issues = lignite_core::validate(&plain(&c));
     assert!(!lignite_core::has_errors(&issues), "{issues:?}");
     c
 }
@@ -110,36 +149,30 @@ fn kernel_accepts_generated_rulesets() {
     }
     // Boot-time variants: no device or session knowledge.
     for cfg in [Config::starter("enp1s0f0", "enp1s0f1", "192.168.10.1/24"), Config::demo(), everything_on()] {
-        load(&nft::render(&cfg, &Runtime::default()), &[]).unwrap_or_else(|e| panic!("{e}"));
+        load(&nft::render(&plain(&cfg), &Runtime::default()), &[]).unwrap_or_else(|e| panic!("{e}"));
     }
 
     // Live variant with flowtable and signed-in portal clients.
     let cfg = everything_on();
-    let rt = Runtime { flow_devices: vec!["enp1s0f0".into(), "enp1s0f1".into(), "enp1s0f1.30".into()], portal_sessions: vec![("192.168.20.50".parse().unwrap(), 900), ("192.168.20.51".parse().unwrap(), 5)], ..Runtime::default() };
-    let listed = load(&nft::render(&cfg, &rt), &["enp1s0f0", "enp1s0f1", "enp1s0f1.30"]).unwrap_or_else(|e| panic!("{e}"));
+    let rt = Runtime { flow_devices: vec!["enp1s0f0".into(), "enp1s0f1".into(), "enp1s0f1.30".into()], portal_sessions: vec![("192.168.20.50".parse().unwrap(), 900), ("192.168.20.51".parse().unwrap(), 5)] };
+    let listed = load(&nft::render(&plain(&cfg), &rt), &["enp1s0f0", "enp1s0f1", "enp1s0f1.30"]).unwrap_or_else(|e| panic!("{e}"));
     for needle in ["flowtable ft", "flow add @ft", "192.168.20.50", "dnat ip to 192.168.10.20:443", "masquerade", "redirect to :8480", "rule:fw-game"] {
         assert!(listed.contains(needle), "kernel listing lacks {needle}:\n{listed}");
     }
 
-    // Tor in every arrangement. The rules name the accounts Tor and Unbound
-    // run as, which must exist where the ruleset is loaded; use ones that do.
-    let here = Runtime { tor_user: "nobody".into(), unbound_user: "nobody".into(), ..Runtime::default() };
-    for (scope, networks, router) in [
-        (TorScope::Networks, vec!["Guest".to_string()], RouterTraffic::Direct),
-        (TorScope::Networks, vec!["Guest".to_string(), "VPN".to_string()], RouterTraffic::Tor),
-        (TorScope::All, vec![], RouterTraffic::Direct),
-        (TorScope::All, vec![], RouterTraffic::Tor),
-        (TorScope::Off, vec![], RouterTraffic::Tor),
-    ] {
-        let mut c = everything_on();
-        c.tor = Tor { scope, networks, router_traffic: router, direct_ntp: true };
-        let issues = lignite_core::validate(&c);
+    // Every kind of plugin request, in the arrangements a transparent proxy
+    // such as Tor makes them.
+    let c = everything_on();
+    let lans = ["LAN", "Guest", "IoT", "VPN"];
+    for (label, networks, every_network, router_too) in [("one network", &["Guest"][..], false, false), ("two networks and the router", &["Guest", "VPN"][..], false, true), ("every network", &lans[..], true, false), ("everything", &lans[..], true, true), ("the router alone", &[][..], false, true)] {
+        let r = proxied(&c, networks, every_network, router_too);
+        let issues = lignite_core::validate(&r);
         assert!(!lignite_core::has_errors(&issues), "{issues:?}");
-        let listed = load(&nft::render(&c, &here), &[]).unwrap_or_else(|e| panic!("tor {:?}/{:?}: {e}", scope, router));
-        if scope != TorScope::Off {
+        let listed = load(&nft::render(&r, &Runtime::default()), &[]).unwrap_or_else(|e| panic!("proxy, {label}: {e}"));
+        if !networks.is_empty() {
             assert!(listed.contains("redirect to :9040") && listed.contains("only tcp and dns leave"), "{listed}");
         }
-        if router == RouterTraffic::Tor {
+        if router_too {
             assert!(listed.contains("chain output_nat") && listed.contains("nothing else leaves directly"), "{listed}");
         }
     }
@@ -148,23 +181,21 @@ fn kernel_accepts_generated_rulesets() {
     let mut ips = everything_on();
     ips.ids.enabled = true;
     ips.ids.mode = IdsMode::Ips;
-    let listed = load(&nft::render(&ips, &rt), &["enp1s0f0", "enp1s0f1", "enp1s0f1.30"]).unwrap_or_else(|e| panic!("{e}"));
+    let listed = load(&nft::render(&plain(&ips), &rt), &["enp1s0f0", "enp1s0f1", "enp1s0f1.30"]).unwrap_or_else(|e| panic!("{e}"));
     assert!(listed.contains("queue flags bypass to 0") && !listed.contains("flowtable"), "{listed}");
 
     // IPv6 in every arrangement: alone, with a portal network, with one
-    // network behind Tor, with a network opted out, and with flow offload.
-    for (label, tor_guest, opt_out_iot) in [("plain", false, false), ("tor network", true, false), ("opt-out", false, true)] {
+    // network behind a proxy, with a network opted out, and with flow offload.
+    for (label, proxy_iot, opt_out_iot) in [("plain", false, false), ("proxied network", true, false), ("opt-out", false, true)] {
         let mut c = everything_on();
         c.ipv6.enabled = true;
-        if tor_guest {
-            c.tor = Tor { scope: TorScope::Networks, networks: vec!["IoT".into()], router_traffic: RouterTraffic::Direct, direct_ntp: true };
-        }
         if opt_out_iot {
             c.networks.iter_mut().find(|n| n.name == "IoT").unwrap().ipv6 = false;
         }
-        let issues = lignite_core::validate(&c);
+        let r = if proxy_iot { proxied(&c, &["IoT"], false, false) } else { plain(&c) };
+        let issues = lignite_core::validate(&r);
         assert!(!lignite_core::has_errors(&issues), "{issues:?}");
-        let listed = load(&nft::render(&c, &here), &[]).unwrap_or_else(|e| panic!("ipv6 {label}: {e}"));
+        let listed = load(&nft::render(&r, &Runtime::default()), &[]).unwrap_or_else(|e| panic!("ipv6 {label}: {e}"));
         for needle in ["nd-router-solicit", "udp sport 547 udp dport 546", "ipv6: not on this network"] {
             assert!(listed.contains(needle), "ipv6 {label}: kernel listing lacks {needle}:\n{listed}");
         }
@@ -172,9 +203,9 @@ fn kernel_accepts_generated_rulesets() {
     }
     let mut c = everything_on();
     c.ipv6.enabled = true;
-    let listed = load(&nft::render(&c, &rt), &["enp1s0f0", "enp1s0f1", "enp1s0f1.30"]).unwrap_or_else(|e| panic!("ipv6 with offload: {e}"));
+    let listed = load(&nft::render(&plain(&c), &rt), &["enp1s0f0", "enp1s0f1", "enp1s0f1.30"]).unwrap_or_else(|e| panic!("ipv6 with offload: {e}"));
     assert!(listed.contains("flow add @ft") && listed.contains("ipv6: not on this network"), "{listed}");
     // Off: the kernel is told plainly that IPv6 is not routed.
-    let listed = load(&nft::render(&everything_on(), &Runtime::default()), &[]).unwrap_or_else(|e| panic!("{e}"));
+    let listed = load(&nft::render(&plain(&everything_on()), &Runtime::default()), &[]).unwrap_or_else(|e| panic!("{e}"));
     assert!(listed.contains("ipv6 is not routed") && !listed.contains("dport 546"), "{listed}");
 }

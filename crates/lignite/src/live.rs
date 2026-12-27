@@ -51,7 +51,8 @@ pub const TOPICS: &[(&str, u64)] = &[
     ("mediaStatus", 10),
     ("shareOwners", 10),
     ("devices", 5),
-    ("torStatus", 5),
+    ("plugins", 30),
+    ("pluginStatus", 5),
     ("drives", 5),
     // Poked at every step of an update; the page counts the seconds itself.
     ("updateProgress", 10),

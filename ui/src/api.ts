@@ -2,6 +2,9 @@
 import type { Volume } from './drives';
 import type { ShareOwner } from './shares';
 
+import type { PluginInfo, PluginState, PluginSummary } from './plugins';
+export type { PluginInfo, PluginState, PluginSummary } from './plugins';
+
 export type Issue = { severity: 'error' | 'warning'; path: string; message: string };
 
 export type Network = {
@@ -87,8 +90,8 @@ export type Config = {
   /** A DLNA media server: players on `networks` find it and play what is in `folders`. */
   media: { enabled: boolean; name: string; networks: string[]; folders: Array<{ path: string; kind: 'all' | 'audio' | 'video' | 'pictures' }> };
   portal: { enabled: boolean; networks: string[]; title: string; message: string; sessionMinutes: number; passphrase?: string };
-  /** `scope: 'all'` with `routerTraffic: 'tor'` is paranoid mode. */
-  tor: { scope: 'off' | 'networks' | 'all'; networks: string[]; routerTraffic: 'direct' | 'tor'; directNtp: boolean };
+  /** Plugins by id: whether each is switched on, and its own settings, which only the plugin understands. */
+  plugins: Record<string, PluginState>;
   /** Off by default: with it on, devices on local networks get public addresses. */
   ipv6: { enabled: boolean; order?: string[] };
 };
@@ -188,6 +191,8 @@ export type UpdateInfo = {
 };
 export type UpdateResult = { ok: boolean; from: string; to: string; log: string[]; restarting: boolean };
 
+/** The Tor plugin's settings. `scope: 'all'` with `routerTraffic: 'tor'` is paranoid mode. */
+export type TorSettings = { scope: 'off' | 'networks' | 'all'; networks: string[]; routerTraffic: 'direct' | 'tor'; directNtp: boolean };
 export type TorStatus = {
   running: boolean; bootstrap: number; summary: string; circuitEstablished: boolean; version: string | null;
   mode: 'off' | 'networks' | 'router' | 'paranoid' | 'router-traffic'; paranoid: boolean; networks: string[];
@@ -293,8 +298,12 @@ export const api = {
   scanDevices: (network?: string) => post<{ ok: boolean; networks: string[]; skipped: string[]; asked: number; online: number }>('/api/devices/scan', network ? { network } : {}),
   checkPorts: (mac?: string) => post<{ ok: boolean; checked: number; ports: number[] }>('/api/devices/ports', mac ? { mac } : {}),
   forgetDevice: (mac: string) => post<{ ok: boolean; forgotten: boolean }>('/api/devices/forget', { mac }),
-  torStatus: () => get<TorStatus>('/api/tor/status'),
-  torNewnym: () => post<{ ok: boolean }>('/api/tor/newnym'),
+  plugins: () => get<{ plugins: PluginInfo[]; folder: string }>('/api/plugins'),
+  /** What each switched-on plugin observes, by plugin id. */
+  pluginStatus: () => get<Record<string, any>>('/api/plugins/status'),
+  pluginAction: (id: string, action: string) => post<{ ok: boolean }>(`/api/plugins/${encodeURIComponent(id)}/actions/${encodeURIComponent(action)}`),
+  /** What the plugins change about a draft. */
+  pluginsResolve: (config: Config) => post<PluginSummary>('/api/plugins/resolve', { config }),
   /** Accounts on the router a person can log in to: ordinary ones first, root last. */
   accounts: () => get<{ accounts: Array<{ name: string; uid: number }> }>('/api/system/accounts'),
   power: (action: 'reboot' | 'poweroff') => post<{ ok: boolean; action: string; scheduled: boolean }>('/api/system/power', { action }),

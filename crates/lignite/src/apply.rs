@@ -6,11 +6,11 @@
 //! A change that cuts off the administrator therefore heals itself.
 
 use crate::sys::{now, Sys};
-use crate::{nic, s3, vpn};
+use crate::{nic, plugins, s3, vpn};
 use anyhow::{anyhow, bail, Context, Result};
 use lignite_core::config::Config;
 use lignite_core::render::{self, Runtime, Subsystem};
-use lignite_core::{has_errors, validate, Issue};
+use lignite_core::{has_errors, validate, Issue, Resolved};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -135,12 +135,15 @@ pub fn stage(sys: &Sys, cfg: &Config) -> Result<u64> {
 /// Validates, saves and activates `cfg`. With `confirm_secs`, the change is
 /// rolled back unless [`confirm`] is called in time.
 pub fn apply(sys: &Sys, cfg: &Config, confirm_secs: Option<u64>) -> Result<Outcome> {
-    let issues = validate(cfg);
+    // A plugin that is switched on and cannot be asked is an error here, so
+    // nothing below ever works from a configuration with part of it missing.
+    let resolved = plugins::resolve(sys, cfg);
+    let issues = validate(&resolved);
     if has_errors(&issues) {
         return Err(Invalid(issues).into());
     }
     let _guard = lock(sys)?;
-    precheck(sys, cfg)?;
+    precheck(sys, &resolved)?;
 
     let mut state = load_state(sys);
     // The very first activation can be undone too: its "previous generation"
@@ -148,7 +151,7 @@ pub fn apply(sys: &Sys, cfg: &Config, confirm_secs: Option<u64>) -> Result<Outco
     let previous = if state.applied { state.generation } else { Some(PRE_LIGNITE) };
     let generation = save_generation(sys, &state, cfg)?;
     let mut log = vec![];
-    let ok = activate(sys, cfg, &mut log);
+    let ok = activate(sys, &resolved, &mut log);
 
     state.generation = Some(generation);
     state.applied = true;
@@ -211,7 +214,7 @@ fn rollback_locked(sys: &Sys, expired: bool) -> Result<Outcome> {
     } else {
         format!("Restoring generation {target}.")
     }];
-    let ok = activate(sys, &cfg, &mut log);
+    let ok = activate(sys, &plugins::resolve(sys, &cfg), &mut log);
     state.generation = Some(generation);
     state.applied = true;
     state.pending = None;
@@ -225,18 +228,20 @@ fn rollback_locked(sys: &Sys, expired: bool) -> Result<Outcome> {
 pub fn reactivate(sys: &Sys) -> Result<Vec<String>> {
     let _guard = lock(sys)?;
     let cfg = load_config(sys)?;
-    let issues = validate(&cfg);
+    let resolved = plugins::resolve(sys, &cfg);
+    let issues = validate(&resolved);
     if has_errors(&issues) {
         return Err(Invalid(issues).into());
     }
     let mut log = vec![];
-    activate(sys, &cfg, &mut log);
+    activate(sys, &resolved, &mut log);
     Ok(log)
 }
 
 // ---- checks before anything is touched --------------------------------------
 
-fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
+fn precheck(sys: &Sys, cfg: &Resolved) -> Result<()> {
+    cfg.ext.ensure_complete().map_err(|e| anyhow!(e))?;
     if !sys.exec {
         return Ok(());
     }
@@ -255,10 +260,11 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
     // reason to refuse a configuration.
     ensure_vendor_list(sys);
     // Optional features bring their packages with them the first time they
-    // are used. The firewall names Tor's account, so that one has to be
-    // installed before the ruleset is even checked.
-    if cfg.tor.active() {
-        ensure_packages(sys, "tor", &["tor"])?;
+    // are used. A plugin's come first: the firewall may name an account its
+    // package creates, which has to exist before the ruleset is even checked.
+    for (_, package) in &cfg.ext.packages {
+        let names: Vec<&str> = package.packages.iter().map(String::as_str).collect();
+        ensure_packages(sys, &package.program, &names)?;
     }
     if cfg.samba.enabled && cfg.samba.shares.iter().any(|s| s.s3.is_some()) {
         ensure_packages(sys, "rclone", &["rclone", "fuse3"])?;
@@ -299,8 +305,7 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
     // Samba's settings name these files; they have to be there to be checked.
     crate::shares::placeholders(sys, cfg);
     sys.mkdir(CHECK_DIR, 0o700)?;
-    let checks: [(&str, &str, &str, &[&str]); 4] = [
-        ("tor", render::TORRC, "torrc", &["--verify-config", "--hush", "-f", "/run/lignite/check/torrc", "--DataDirectory", "/run/lignite/check/tor-data"]),
+    let checks: [(&str, &str, &str, &[&str]); 3] = [
         ("dnsmasq", render::DNSMASQ_CONF, "dnsmasq.conf", &["--test", "--conf-file=/run/lignite/check/dnsmasq.conf"]),
         ("unbound-checkconf", render::UNBOUND_CONF, "unbound.conf", &["/run/lignite/check/unbound.conf"]),
         ("testparm", render::SMB_CONF, "smb.conf", &["-s", "/run/lignite/check/smb.conf"]),
@@ -314,6 +319,21 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
         let out = sys.run(program, args);
         if !out.ok {
             bail!("{program} rejected the generated configuration: {}", out.reason());
+        }
+    }
+    // Plugins name the programs that check their own files.
+    for (id, check) in &cfg.ext.checks {
+        let Some(text) = content(&check.file) else { continue };
+        if !sys.has(&check.program) {
+            continue;
+        }
+        let name = format!("{id}-{}", check.file.rsplit('/').next().unwrap_or("file"));
+        let copy = format!("{CHECK_DIR}/{name}");
+        sys.write(&copy, text, 0o600)?;
+        let args: Vec<String> = check.args.iter().map(|a| a.replace("{file}", &copy).replace("{dir}", CHECK_DIR)).collect();
+        let out = sys.run(&check.program, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        if !out.ok {
+            bail!("{} rejected the configuration the {id} plugin generated: {}", check.program, out.reason());
         }
     }
     Ok(())
@@ -430,7 +450,13 @@ impl Run<'_> {
     }
 }
 
-fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
+fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
+    // With a switched-on plugin's part missing, what would be written could
+    // let out exactly what the plugin was there to hold. Leave things be.
+    if let Err(why) = cfg.ext.ensure_complete() {
+        log.push(format!("NOT activated: {why}. The router keeps running what it had."));
+        return false;
+    }
     let mut run = Run { sys, log, ok: true };
     ensure_runtime_files(sys);
     vpn::ensure_keys(sys, cfg, &mut |m| run.note(m));
@@ -439,6 +465,8 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
     backup_once(sys, render::RESOLV_CONF);
     let files = render::render(cfg, &Runtime::default());
     let mut changed: HashSet<Subsystem> = HashSet::new();
+    // Plugins whose own files changed: their services have to notice.
+    let mut changed_plugins: HashSet<&str> = HashSet::new();
     let mut unit_files_changed = false;
     // Key files are read at every login, so only a change to the SSH
     // server's own setting needs the server to re-read anything.
@@ -454,6 +482,7 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
         match sys.write(&f.path, &f.content, f.mode) {
             Ok(true) => {
                 changed.insert(f.subsystem);
+                changed_plugins.extend(f.plugin.as_deref());
                 sshd_setting_changed |= f.path == render::SSHD_DROPIN;
                 unit_files_changed |= f.path.starts_with("/etc/systemd/system/");
                 run.note(format!("wrote {}", f.path));
@@ -650,13 +679,19 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
     // 4. The full ruleset, now that devices exist.
     load_live_ruleset(sys, cfg, run.log);
 
-    // 5. Services. Tor comes first: when the router's own traffic depends on
-    //    it, nothing else on the router reaches the internet until it is up.
-    //    Its unit only exists once the package is installed.
-    if cfg.tor.active() || sys.has("tor") {
-        run.unit(render::TOR_UNIT, cfg.tor.active(), changed.contains(&Subsystem::Tor));
-    }
-    run.unit("unbound.service", cfg.tor.scope != lignite_core::config::TorScope::All, changed.contains(&Subsystem::Unbound));
+    // 5. Services. Those a plugin wants first come first: when the router's
+    //    own traffic depends on one (Tor), nothing else on the router
+    //    reaches the internet until it is up. A unit that only exists once
+    //    its package is installed is left alone until then.
+    let plugin_units = |run: &mut Run, first: bool| {
+        for (id, service) in cfg.ext.services.iter().filter(|(_, s)| s.first == first) {
+            if service.wanted || service.if_installed.as_deref().is_none_or(|program| sys.has(program)) {
+                run.unit(&service.unit, service.wanted, changed_plugins.contains(id.as_str()));
+            }
+        }
+    };
+    plugin_units(&mut run, true);
+    run.unit("unbound.service", cfg.ext.effects.dns_upstream.is_none(), changed.contains(&Subsystem::Unbound));
     run.unit("dnsmasq.service", true, changed.contains(&Subsystem::Dnsmasq));
     run.unit("nmbd.service", false, false);
     // Buckets are mounted before the file server offers them.
@@ -707,6 +742,7 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
         }
     }
     run.unit("suricata.service", cfg.ids.enabled, changed.contains(&Subsystem::Suricata));
+    plugin_units(&mut run, false);
     if sshd_setting_changed {
         reload_sshd(&mut run, !cfg.system.ssh_keys.is_empty(), !cfg.system.ssh_password_login);
     }
@@ -856,8 +892,16 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
             run.unit(&name, false, false);
         }
     }
-    for unit in ["suricata.service", "smbd.service", render::MINIDLNA_UNIT, lignite_core::ddns::DDCLIENT_UNIT, "dnsmasq.service", "unbound.service", render::TOR_UNIT] {
+    for unit in ["suricata.service", "smbd.service", render::MINIDLNA_UNIT, lignite_core::ddns::DDCLIENT_UNIT, "dnsmasq.service", "unbound.service"] {
         run.unit(unit, false, false);
+    }
+    // Whatever plugins had running goes too.
+    if let Some(cfg) = &cfg {
+        for (_, service) in &plugins::resolve(sys, cfg).ext.services {
+            if service.if_installed.as_deref().is_none_or(|program| sys.has(program)) {
+                run.unit(&service.unit, false, false);
+            }
+        }
     }
     let _ = sys.run("nft", &["delete", "table", "inet", "lignite"]);
     run.unit("nftables.service", false, false);
@@ -889,12 +933,10 @@ fn wait_for_interfaces(sys: &Sys, cfg: &Config) {
     }
 }
 
-fn load_live_ruleset(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
+fn load_live_ruleset(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
     let rt = Runtime {
         flow_devices: cfg.flow_candidates().into_iter().filter(|d| sys.exists(&format!("/sys/class/net/{d}"))).collect(),
-        portal_sessions: portal_sessions(sys).into_iter().collect(),
-        ..Runtime::default()
-    };
+        portal_sessions: portal_sessions(sys).into_iter().collect() };
     let out = sys.run_input("nft", &["-f", "-"], Some(&render::live_ruleset(cfg, &rt)));
     if !out.ok {
         log.push(format!("full ruleset not loaded ({}); the boot ruleset stays active, without flow offload", out.reason()));

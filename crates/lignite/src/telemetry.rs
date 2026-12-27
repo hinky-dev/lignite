@@ -216,7 +216,7 @@ fn parse_addresses(json: &str) -> HashMap<String, Vec<String>> {
     map
 }
 
-pub fn status(sys: &Sys, cfg: &Config, telemetry: &Telemetry) -> Status {
+pub fn status(sys: &Sys, cfg: &lignite_core::Resolved, telemetry: &Telemetry) -> Status {
     let demo = telemetry.demo;
     let zones = cfg.zones();
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
@@ -276,16 +276,18 @@ pub fn status(sys: &Sys, cfg: &Config, telemetry: &Telemetry) -> Status {
         })
         .collect();
 
-    let wanted = render::services(cfg);
+    // The core's services, then those the switched-on plugins want running.
+    let mut wanted: Vec<(String, bool)> = render::services(cfg).into_iter().map(|s| (s.unit.to_string(), s.wanted)).collect();
+    wanted.extend(cfg.ext.services.iter().filter(|(_, s)| s.wanted).map(|(_, s)| (s.unit.clone(), true)));
     let mut args = vec!["is-active"];
-    args.extend(wanted.iter().map(|s| s.unit));
+    args.extend(wanted.iter().map(|(unit, _)| unit.as_str()));
     let out = sys.run("systemctl", &args);
     let states: Vec<&str> = out.stdout.lines().collect();
     let services = wanted
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.unit != "nmbd.service")
-        .map(|(i, s)| ServiceStatus { unit: s.unit.to_string(), wanted: s.wanted, active: if out.skipped { s.wanted } else { states.get(i) == Some(&"active") } })
+        .filter(|(_, (unit, _))| unit != "nmbd.service")
+        .map(|(i, (unit, wanted))| ServiceStatus { unit: unit.clone(), wanted: *wanted, active: if out.skipped { *wanted } else { states.get(i) == Some(&"active") } })
         .collect();
 
     let leases = leases(sys, cfg, demo);

@@ -32,12 +32,12 @@ mod live;
 mod media;
 mod nic;
 mod oui;
+mod plugins;
 mod portal;
 mod s3;
 mod shares;
 mod sys;
 mod telemetry;
-mod tor;
 mod update;
 mod vpn;
 
@@ -193,6 +193,15 @@ enum Command {
         #[command(subcommand)]
         action: DdnsCommand,
     },
+    /// Plugins: which are installed, and switching one on or off.
+    Plugins {
+        #[command(subcommand)]
+        action: Option<PluginsCommand>,
+    },
+    /// Answer one plugin request from standard input. This is how Lignite
+    /// runs the plugins it ships with: as a separate program, like any other.
+    #[command(hide = true)]
+    PluginRun { id: String },
     /// Drives attached to the router: list them, unlock and mount them.
     Drives {
         /// Also take disk images attached as loop devices (`losetup`).
@@ -233,6 +242,20 @@ enum DrivesCommand {
     Leave { device: String },
     /// Start software RAID arrays whose drives are attached and that are not running.
     StartArrays,
+}
+
+#[derive(Subcommand)]
+enum PluginsCommand {
+    /// Show every plugin, whether it is on, and anything wrong with it.
+    List {
+        /// Print the list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch a plugin on. Nothing changes until `lignite apply`.
+    Enable { id: String },
+    /// Switch a plugin off. Nothing changes until `lignite apply`.
+    Disable { id: String },
 }
 
 #[derive(Subcommand)]
@@ -308,6 +331,10 @@ fn require_root(sys: &Sys) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // Plugin mode touches nothing: a request in, an answer out.
+    if let Command::PluginRun { id } = &cli.command {
+        return plugins::run_shipped(id);
+    }
     let demo = matches!(cli.command, Command::Daemon { demo: true, .. });
     let root = match (&cli.root, demo) {
         (Some(r), _) => Some(r.clone()),
@@ -341,7 +368,7 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(name) = std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()).filter(|h| lignite_core::net::valid_hostname(h)) {
                 cfg.system.hostname = name;
             }
-            let issues = validate(&cfg);
+            let issues = validate(&plugins::resolve(&sys, &cfg));
             print_issues(&issues);
             if has_errors(&issues) {
                 bail!("the starter configuration is not valid for these settings");
@@ -352,7 +379,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Check { file } => {
             let cfg = read_config(&sys, &file)?;
-            let issues = validate(&cfg);
+            let issues = validate(&plugins::resolve(&sys, &cfg));
             print_issues(&issues);
             if has_errors(&issues) {
                 bail!("configuration has errors");
@@ -362,12 +389,13 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Render { file, out } => {
             let cfg = read_config(&sys, &file)?;
-            let issues = validate(&cfg);
+            let resolved = plugins::resolve(&sys, &cfg);
+            let issues = validate(&resolved);
             print_issues(&issues);
             if has_errors(&issues) {
                 bail!("configuration has errors");
             }
-            let files = render::render(&cfg, &Runtime::default());
+            let files = render::render(&resolved, &Runtime::default());
             match out {
                 Some(dir) => {
                     let target = Sys::new(Some(dir.clone()), false);
@@ -426,7 +454,7 @@ fn run(cli: Cli) -> Result<()> {
                 out!("Waiting for confirmation: {} s left, then {back} returns.", p.deadline.saturating_sub(sys::now()));
             }
             if let Ok(cfg) = apply::load_config(&sys) {
-                print_issues(&validate(&cfg));
+                print_issues(&validate(&plugins::resolve(&sys, &cfg)));
                 for z in cfg.zones() {
                     out!("  {:<10} {:<16} {}", z.name, z.ifname, z.cidr.map(|c| format!("{}/{}", c.addr, c.prefix)).unwrap_or_else(|| "dhcp".into()));
                 }
@@ -539,6 +567,56 @@ fn run(cli: Cli) -> Result<()> {
             auth::set_password(&sys, &password)?;
             out!("Console password set.");
             Ok(())
+        }
+        Command::PluginRun { .. } => unreachable!("handled before anything else"),
+        Command::Plugins { action } => {
+            let cfg = apply::load_config(&sys)?;
+            match action.unwrap_or(PluginsCommand::List { json: false }) {
+                PluginsCommand::List { json } => {
+                    let listed = plugins::list(&sys, &cfg);
+                    if json {
+                        out!("{}", serde_json::to_string_pretty(&listed)?);
+                        return Ok(());
+                    }
+                    for p in listed["plugins"].as_array().into_iter().flatten() {
+                        let text = |key: &str| p[key].as_str().unwrap_or_default();
+                        let state = if !p["problem"].is_null() { "unusable" } else if p["enabled"] == true { "on" } else { "off" };
+                        out!("{:<16} {:<9} {:<8} {}", text("id"), state, if text("origin") == "shipped" { "shipped" } else { "local" }, text("summary"));
+                        if let Some(problem) = p["problem"].as_str() {
+                            out!("{:<16} cannot be used: {problem}", "");
+                        }
+                        if let Some(note) = p["note"].as_str() {
+                            out!("{:<16} {note}", "");
+                        }
+                    }
+                    out!("Plugins from elsewhere go in {}, one folder each.", lignite_core::plugin::PLUGIN_DIR);
+                    Ok(())
+                }
+                PluginsCommand::Enable { id } | PluginsCommand::Disable { id } if !plugins::discover(&sys).iter().any(|p| p.manifest.id == id) => {
+                    bail!("no plugin named {id} is installed; `lignite plugins` lists them")
+                }
+                on @ (PluginsCommand::Enable { .. } | PluginsCommand::Disable { .. }) => {
+                    require_root(&sys)?;
+                    let (id, enabled) = match on {
+                        PluginsCommand::Enable { id } => (id, true),
+                        PluginsCommand::Disable { id } => (id, false),
+                        PluginsCommand::List { .. } => unreachable!(),
+                    };
+                    if let Some(problem) = plugins::discover(&sys).into_iter().find(|p| p.manifest.id == id).and_then(|p| p.problem).filter(|_| enabled) {
+                        bail!("the {id} plugin cannot be used: {problem}");
+                    }
+                    let mut cfg = cfg;
+                    cfg.plugins.entry(id.clone()).or_default().enabled = enabled;
+                    let issues = validate(&plugins::resolve(&sys, &cfg));
+                    print_issues(&issues);
+                    if has_errors(&issues) {
+                        bail!("the configuration would have errors; nothing was changed");
+                    }
+                    let generation = apply::stage(&sys, &cfg)?;
+                    out!("The {id} plugin is switched {} in generation {generation}. Run `lignite apply` to put that into effect.", if enabled { "on" } else { "off" });
+                    Ok(())
+                }
+            }
         }
         Command::Ddns { action } => {
             let cfg = apply::load_config(&sys)?;

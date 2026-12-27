@@ -1,11 +1,13 @@
 // Application state shared by every page: the session, one draft Config, the
 // copy the router is running ("applied"), and the last observed Status.
 import { createMemo, createRoot, createSignal } from 'solid-js';
-import { api, ApiError, onUnauthorized, type Config, type Session, type Status, type UpdateInfo } from './api';
+import { api, ApiError, onUnauthorized, type Config, type PluginInfo, type PluginSummary, type Session, type Status, type UpdateInfo } from './api';
+import { dropFromPlugins, noSummary, renameInPlugins } from './plugins';
 import { zoneLayout, zonesOf } from './topology';
 
-export const pages = ['Overview', 'Firewall', 'Networks', 'DNS & blocking', 'VPN', 'Intrusion detection', 'File sharing', 'Drives', 'Guest portal', 'Tor', 'System'] as const;
-export type Page = (typeof pages)[number];
+/** The page being shown: one of the core's, by name, or a plugin's as `plugin:<id>`. */
+export type Page = string;
+export const pluginPage = (id: string): Page => `plugin:${id}`;
 
 export const [session, setSession] = createSignal<Session | null>(null);
 export const [draft, setDraft] = createSignal<Config | null>(null);
@@ -22,6 +24,16 @@ export const [notice, setNotice] = createSignal('');
 export const [page, setPage] = createSignal<Page>('Overview');
 export const [selectedZone, setSelectedZone] = createSignal<string | null>(null);
 export const [reviewOpen, setReviewOpen] = createSignal(false);
+/** Every plugin the router knows about. `enabled` there is what the router is running; the draft has its own say. */
+export const [plugins, setPlugins] = createSignal<PluginInfo[]>([]);
+/** What the plugins change about the draft, as the router last worked it out. */
+export const [pluginSummary, setPluginSummary] = createSignal<PluginSummary>(noSummary);
+/** What the switched-on plugins say about IPv6 for the draft, with their names. */
+export const ipv6Effects = () => {
+  const s = pluginSummary();
+  const name = (id: string | null | undefined) => (id ? plugins().find(p => p.id === id)?.name || id : null);
+  return { ...s.effects, ipv6OffBy: name(s.ipv6OffBy), noIpv6By: Object.fromEntries(Object.entries(s.noIpv6By || {}).map(([zone, id]) => [zone, name(id) || id])) };
+};
 /** What the router knows about newer Lignite releases. */
 export const [updateInfo, setUpdateInfo] = createSignal<UpdateInfo | null>(null);
 /** True while an update restarts the daemon; being signed out in that window is expected, not an error. */
@@ -80,6 +92,15 @@ export async function refreshUpdateInfo(refresh = false) {
   }
 }
 
+/** Ask the router which plugins it has. The navigation is built from the answer. */
+export async function refreshPlugins() {
+  try {
+    setPlugins((await api.plugins()).plugins);
+  } catch {
+    /* the live connection brings the list as soon as it can */
+  }
+}
+
 export async function refreshStatus() {
   if (!session()?.authenticated) return;
   try {
@@ -102,6 +123,7 @@ export async function boot() {
       await loadConfig(!!draft());
       void refreshStatus();
       void refreshUpdateInfo();
+      void refreshPlugins();
     }
   } catch (error) {
     setLoadError(message(error));
@@ -140,7 +162,7 @@ export function renameZone(config: Config, from: string, to: string) {
   config.samba.networks = config.samba.networks.map(swap);
   config.media.networks = config.media.networks.map(swap);
   config.portal.networks = config.portal.networks.map(swap);
-  config.tor.networks = config.tor.networks.map(swap);
+  renameInPlugins(config, plugins(), from, to);
   if (config.ipv6.order) config.ipv6.order = config.ipv6.order.map(swap);
 }
 
@@ -160,6 +182,6 @@ export function dropZone(config: Config, zone: string) {
   config.samba.networks = config.samba.networks.filter(keep);
   config.media.networks = config.media.networks.filter(keep);
   config.portal.networks = config.portal.networks.filter(keep);
-  config.tor.networks = config.tor.networks.filter(keep);
+  dropFromPlugins(config, plugins(), zone);
   if (config.ipv6.order) config.ipv6.order = config.ipv6.order.filter(keep);
 }

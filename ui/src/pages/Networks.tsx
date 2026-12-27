@@ -1,7 +1,7 @@
 import { createSignal, For, Show } from 'solid-js';
 import { ArrowDown, ArrowUp, Globe, Plus, Radar } from 'lucide-solid';
 import { api, type Device, type Network } from '../api';
-import { cfg, dropZone, layout, message, renameZone, status, toast, update, zoneReferences } from '../store';
+import { cfg, dropZone, ipv6Effects, layout, message, renameZone, status, toast, update, zoneReferences } from '../store';
 import { cidrContains, parseCidr, speed } from '../format';
 import { addressFrom, deviceStatus, nextSort, portsNote, sortDevices, webLink, type Sort, type SortKey } from '../devices';
 import { positionInRegion, validCidr, validIPv4 } from '../topology';
@@ -218,17 +218,17 @@ export default function Networks() {
       <section class="surface rule-surface">
         <div class="section-title"><div class="rule-title"><h2>IPv6</h2><span class="tiny-tag">{cfg().ipv6.enabled ? 'ON' : 'OFF'}</span></div><Toggle label="IPv6" checked={cfg().ipv6.enabled} onChange={v => update(c => { c.ipv6.enabled = v; })} /></div>
         <Show when={cfg().ipv6.enabled} fallback={<div class="table-footer"><span>Off: the router and its networks use IPv4 only. Turning it on asks your provider for IPv6 addresses and hands them on to your local networks.</span></div>}>
-          <Show when={cfg().tor.scope === 'all' || cfg().tor.routerTraffic === 'tor'}><div class="connection-warning ipv6-note">IPv6 stays off while everything, or the router's own traffic, goes through Tor. Tor carries no IPv6 here, so it would be a way around it.</div></Show>
+          <Show when={ipv6Effects().ipv6Off}><div class="connection-warning ipv6-note">{ipv6Effects().ipv6Off}</div></Show>
           <div class="table-scroll">
             <table>
               <thead><tr><th>NETWORK</th><th>IPV6</th><th>IN LINE FOR A BLOCK</th><th>ADDRESS NOW</th></tr></thead>
               <tbody>
                 <For each={cfg().networks}>
                   {n => {
-                    const part = () => ipv6Part(cfg(), n);
+                    const part = () => ipv6Part(cfg(), n, ipv6Effects());
                     const now = () => live(n.name)?.addresses6?.[0];
                     // Where this network stands when the provider's block is shared out; 0 when it has no place.
-                    const place = () => ipv6Order(cfg(), cfg().networks).indexOf(n.name) + 1;
+                    const place = () => ipv6Order(cfg(), cfg().networks, ipv6Effects()).indexOf(n.name) + 1;
                     return (
                       <tr>
                         <td><span class="rule-name">{n.name}</span></td>
@@ -236,7 +236,7 @@ export default function Networks() {
                         <td>
                           <Show when={place() > 0} fallback={<span class="muted-note">—</span>}>
                             <span class="rule-name">{ordinal(place())}</span>
-                            <Show when={place() > 1}><button class="text-button make-first" title={`Give ${n.name} the first block from the provider`} onClick={() => update(c => { c.ipv6.order = makeFirst(c, c.networks, n.name); })}>Make first</button></Show>
+                            <Show when={place() > 1}><button class="text-button make-first" title={`Give ${n.name} the first block from the provider`} onClick={() => update(c => { c.ipv6.order = makeFirst(c, c.networks, n.name, ipv6Effects()); })}>Make first</button></Show>
                           </Show>
                         </td>
                         <td>{now() ? <code>{now()}</code> : <span class="muted-note">{part().takes ? (n.kind === 'wan' ? 'Nothing from the provider yet' : 'No addresses to hand on yet') : '—'}</span>}</td>

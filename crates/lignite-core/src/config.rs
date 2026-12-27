@@ -7,20 +7,14 @@
 
 use crate::net::Cidr4;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 /// Plain-HTTP listener the captive portal redirects unauthenticated clients to.
 pub const PORTAL_PORT: u16 = 8480;
 /// Loopback port Unbound listens on; dnsmasq forwards to it.
 pub const UNBOUND_PORT: u16 = 5335;
-/// Tor's transparent-proxy listener; redirected TCP connections land here.
-pub const TOR_TRANS_PORT: u16 = 9040;
-/// Tor's DNS listener.
-pub const TOR_DNS_PORT: u16 = 9053;
-/// Loopback address where Tor answers DNS on port 53 for the router itself.
-pub const TOR_DNS_LOOPBACK: &str = "127.0.0.2";
-/// Addresses Tor hands out for names it must map itself (`.onion`).
-pub const TOR_VIRTUAL_NET: &str = "10.192.0.0/10";
 /// Where S3-backed shares are mounted; Samba serves them from here.
 pub const S3_MOUNT_ROOT: &str = "/srv/lignite/s3";
 /// Where files wait on the router's disk before they are uploaded.
@@ -29,7 +23,7 @@ pub const S3_CACHE_ROOT: &str = "/var/cache/lignite/s3";
 pub const ANY: &str = "Any";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", from = "ConfigWire")]
 pub struct Config {
     pub version: u32,
     pub system: System,
@@ -46,9 +40,103 @@ pub struct Config {
     pub samba: Samba,
     pub media: Media,
     pub portal: Portal,
-    pub tor: Tor,
     pub ipv6: Ipv6,
     pub ddns: Ddns,
+    /// Plugins by id: whether each is switched on, and its own settings.
+    /// Only the plugin itself knows what its settings mean.
+    pub plugins: BTreeMap<String, PluginState>,
+}
+
+/// One plugin's entry in the configuration.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginState {
+    pub enabled: bool,
+    pub settings: Value,
+}
+
+/// The configuration as it is read from a file or a request. Version 1 kept
+/// Tor's settings in a section of their own; they are carried over to the
+/// Tor plugin, which is switched on if Tor was in use, so a router that used
+/// Tor goes on using it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ConfigWire {
+    version: u32,
+    system: System,
+    networks: Vec<Network>,
+    hosts: Vec<Host>,
+    rules: Vec<Rule>,
+    firewall: FirewallOptions,
+    dns: Dns,
+    vpn: Vpn,
+    ids: Ids,
+    samba: Samba,
+    media: Media,
+    portal: Portal,
+    ipv6: Ipv6,
+    ddns: Ddns,
+    plugins: BTreeMap<String, PluginState>,
+    tor: Option<Value>,
+}
+
+impl Default for ConfigWire {
+    fn default() -> Self {
+        let c = Config::default();
+        Self {
+            version: c.version,
+            system: c.system,
+            networks: c.networks,
+            hosts: c.hosts,
+            rules: c.rules,
+            firewall: c.firewall,
+            dns: c.dns,
+            vpn: c.vpn,
+            ids: c.ids,
+            samba: c.samba,
+            media: c.media,
+            portal: c.portal,
+            ipv6: c.ipv6,
+            ddns: c.ddns,
+            plugins: c.plugins,
+            tor: None,
+        }
+    }
+}
+
+/// Whether a version 1 `tor` section had Tor doing anything.
+fn tor_was_in_use(tor: &Value) -> bool {
+    tor.get("scope").and_then(Value::as_str).is_some_and(|s| s != "off") || tor.get("routerTraffic").and_then(Value::as_str) == Some("tor")
+}
+
+impl From<ConfigWire> for Config {
+    fn from(w: ConfigWire) -> Self {
+        let mut plugins = w.plugins;
+        let mut version = w.version;
+        if version == 1 {
+            if let Some(tor) = w.tor.filter(tor_was_in_use) {
+                plugins.entry("tor".into()).or_insert(PluginState { enabled: true, settings: tor });
+            }
+            version = CONFIG_VERSION;
+        }
+        Self {
+            version,
+            system: w.system,
+            networks: w.networks,
+            hosts: w.hosts,
+            rules: w.rules,
+            firewall: w.firewall,
+            dns: w.dns,
+            vpn: w.vpn,
+            ids: w.ids,
+            samba: w.samba,
+            media: w.media,
+            portal: w.portal,
+            ipv6: w.ipv6,
+            ddns: w.ddns,
+            plugins,
+        }
+    }
 }
 
 impl Default for Config {
@@ -66,9 +154,9 @@ impl Default for Config {
             samba: Samba::default(),
             media: Media::default(),
             portal: Portal::default(),
-            tor: Tor::default(),
             ipv6: Ipv6::default(),
             ddns: Ddns::default(),
+            plugins: BTreeMap::new(),
         }
     }
 }
@@ -690,28 +778,6 @@ impl Default for Portal {
     }
 }
 
-/// Which networks have their traffic sent through Tor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TorScope {
-    Off,
-    /// Only the networks listed in `networks`.
-    Networks,
-    /// Every local network and VPN tunnel ("whole router").
-    All,
-}
-
-/// How the router's own traffic (updates, list downloads) leaves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RouterTraffic {
-    Direct,
-    Tor,
-}
-
-/// Routing through Tor. Tor carries TCP and DNS only, so everything else a
-/// Tor-routed network sends to the internet is refused rather than leaked.
-///
 /// IPv6. Off by default: with it on, devices on local networks get public
 /// addresses, so nothing but the firewall stands between them and the internet.
 ///
@@ -730,50 +796,6 @@ pub struct Ipv6 {
     /// provider that delegates a single /64, where only the first gets IPv6.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
-}
-
-/// `scope: all` together with `routerTraffic: tor` is "paranoid" mode: nothing
-/// leaves the router for the internet except through Tor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Tor {
-    pub scope: TorScope,
-    /// Zones routed through Tor when `scope` is `networks`.
-    pub networks: Vec<String>,
-    pub router_traffic: RouterTraffic,
-    /// Keep time synchronisation (NTP, which is UDP and cannot use Tor) going
-    /// out directly when the router's own traffic uses Tor. Tor stops working
-    /// when the clock drifts.
-    pub direct_ntp: bool,
-}
-
-impl Default for Tor {
-    fn default() -> Self {
-        Self { scope: TorScope::Off, networks: vec![], router_traffic: RouterTraffic::Direct, direct_ntp: true }
-    }
-}
-
-impl Tor {
-    /// The Tor service is needed at all.
-    pub fn active(&self) -> bool {
-        self.scope != TorScope::Off || self.router_traffic == RouterTraffic::Tor
-    }
-
-    /// Whole router plus the router's own traffic.
-    pub fn paranoid(&self) -> bool {
-        self.scope == TorScope::All && self.router_traffic == RouterTraffic::Tor
-    }
-
-    /// Short name of the current arrangement, for status displays.
-    pub fn mode(&self) -> &'static str {
-        match (self.scope, self.router_traffic) {
-            (TorScope::Off, RouterTraffic::Direct) => "off",
-            (TorScope::Off, RouterTraffic::Tor) => "router-traffic",
-            (TorScope::Networks, _) => "networks",
-            (TorScope::All, RouterTraffic::Direct) => "router",
-            (TorScope::All, RouterTraffic::Tor) => "paranoid",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -823,45 +845,6 @@ impl Config {
             dhcp: false,
         }));
         out
-    }
-
-    /// Zones whose traffic is sent through Tor.
-    pub fn tor_zones(&self) -> Vec<Zone> {
-        self.zones()
-            .into_iter()
-            .filter(|z| z.kind != ZoneKind::Wan)
-            .filter(|z| match self.tor.scope {
-                TorScope::Off => false,
-                TorScope::Networks => self.tor.networks.contains(&z.name),
-                TorScope::All => true,
-            })
-            .collect()
-    }
-
-    /// Whether IPv6 is really in use. Sending everything through Tor rules
-    /// it out: Tor carries no IPv6 here, so it would be a way around Tor.
-    pub fn ipv6_active(&self) -> bool {
-        self.ipv6.enabled && self.tor.scope != TorScope::All && self.tor.router_traffic != RouterTraffic::Tor
-    }
-
-    /// The local networks that get IPv6, in the order their subnets are
-    /// numbered. Networks behind Tor or the captive portal never do: both
-    /// work by IPv4 address, and IPv6 would be a way around them.
-    pub fn ipv6_networks(&self) -> Vec<&Network> {
-        if !self.ipv6_active() {
-            return vec![];
-        }
-        let tor: Vec<String> = self.tor_zones().into_iter().map(|z| z.name).collect();
-        let mut takers: Vec<&Network> = self
-            .networks
-            .iter()
-            .filter(|n| n.kind == NetworkKind::Lan && n.ipv6)
-            .filter(|n| !tor.contains(&n.name) && !(self.portal.enabled && self.portal.networks.contains(&n.name)))
-            .collect();
-        // Named networks first, in the order named; the sort is stable, so
-        // the rest keep the order of the list.
-        takers.sort_by_key(|n| self.ipv6.order.iter().position(|name| name == &n.name).unwrap_or(usize::MAX));
-        takers
     }
 
     pub fn zone(&self, name: &str) -> Option<Zone> {

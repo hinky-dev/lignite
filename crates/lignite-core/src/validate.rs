@@ -2,17 +2,18 @@
 
 use crate::config::*;
 use crate::net::*;
-use serde::Serialize;
+use crate::plugin::Resolved;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
     Warning,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Issue {
     pub severity: Severity,
     pub path: String,
@@ -47,7 +48,10 @@ pub fn has_errors(issues: &[Issue]) -> bool {
 /// without the administrator noticing.
 const RESERVED_TCP: &[u16] = &[53, PORTAL_PORT];
 
-pub fn validate(cfg: &Config) -> Vec<Issue> {
+/// Checks a configuration together with what its plugins answered for it.
+/// Their own errors and warnings are part of the result.
+pub fn validate(resolved: &Resolved) -> Vec<Issue> {
+    let cfg = resolved.cfg;
     let mut r = Report::default();
 
     if cfg.version != CONFIG_VERSION {
@@ -67,10 +71,10 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
     ids(cfg, &zone_names, &mut r);
     samba(cfg, &zones, &mut r);
     media(cfg, &zones, &mut r);
-    ddns(cfg, &zones, &mut r);
+    ddns(resolved, &zones, &mut r);
     portal(cfg, &zones, &mut r);
-    tor(cfg, &zones, &mut r);
-    ipv6(cfg, &zones, &mut r);
+    plugins(resolved, &mut r);
+    ipv6(resolved, &zones, &mut r);
 
     r.0
 }
@@ -536,7 +540,7 @@ fn samba(cfg: &Config, zones: &[Zone], r: &mut Report) {
             r.error(format!("{p}.name"), "Share name must be unique: letters, digits, - and _ (max 32).");
         }
         if let Some(s3) = &sh.s3 {
-            s3_backing(cfg, s3, &p, r);
+            s3_backing(s3, &p, r);
         } else if !valid_path(&sh.path) || sh.path == "/" {
             r.error(format!("{p}.path"), "Path must be an absolute directory, such as /srv/share.");
         } else if ["/etc", "/boot", "/proc", "/sys", "/dev", "/run", "/root", "/var/lib/lignite", S3_MOUNT_ROOT, S3_CACHE_ROOT].iter().any(|d| sh.path == *d || sh.path.starts_with(&format!("{d}/"))) {
@@ -558,7 +562,8 @@ fn samba(cfg: &Config, zones: &[Zone], r: &mut Report) {
     }
 }
 
-fn ddns(cfg: &Config, zones: &[Zone], r: &mut Report) {
+fn ddns(resolved: &Resolved, zones: &[Zone], r: &mut Report) {
+    let cfg = resolved.cfg;
     use crate::ddns::{host_for, valid_login, valid_server};
     let d = &cfg.ddns;
     if d.enabled && d.entries.is_empty() {
@@ -569,9 +574,6 @@ fn ddns(cfg: &Config, zones: &[Zone], r: &mut Report) {
     }
     if d.entries.len() > 16 {
         r.error("ddns.entries", "At most 16 accounts.");
-    }
-    if d.enabled && cfg.tor.router_traffic == RouterTraffic::Tor {
-        r.warn("ddns.enabled", "Dynamic DNS publishes this router's real address under a name, and its updates leave through Tor like the rest of the router's own traffic. That may not be what sending the router's traffic through Tor was for.");
     }
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
@@ -606,7 +608,7 @@ fn ddns(cfg: &Config, zones: &[Zone], r: &mut Report) {
         }
         if e.ipv6 && e.provider == DdnsProvider::Noip {
             r.error(format!("{p}.ipv6"), "No-IP is only given the IPv4 address.");
-        } else if e.ipv6 && d.enabled && !cfg.ipv6_active() {
+        } else if e.ipv6 && d.enabled && !resolved.ipv6_active() {
             r.warn(format!("{p}.ipv6"), "IPv6 is not switched on, so there is no IPv6 address to publish for these names.");
         }
         for (j, h) in e.hostnames.iter().enumerate() {
@@ -677,7 +679,7 @@ fn media(cfg: &Config, zones: &[Zone], r: &mut Report) {
     }
 }
 
-fn s3_backing(cfg: &Config, s3: &S3Backing, p: &str, r: &mut Report) {
+fn s3_backing(s3: &S3Backing, p: &str, r: &mut Report) {
     // General purpose bucket names: 3–63 of lowercase letters, digits, dots
     // and hyphens, starting and ending with a letter or digit.
     let b = s3.bucket.as_bytes();
@@ -716,9 +718,6 @@ fn s3_backing(cfg: &Config, s3: &S3Backing, p: &str, r: &mut Report) {
     } else if s3.upload_delay_secs > 60 {
         r.warn(format!("{p}.s3.uploadDelaySecs"), "Until a file has been uploaded it exists only on the router. A long delay widens that window.");
     }
-    if cfg.tor.router_traffic == RouterTraffic::Tor {
-        r.warn(format!("{p}.s3"), "The router's own traffic goes through Tor, so transfers to and from this bucket will be very slow.");
-    }
 }
 
 fn portal(cfg: &Config, zones: &[Zone], r: &mut Report) {
@@ -747,7 +746,8 @@ fn portal(cfg: &Config, zones: &[Zone], r: &mut Report) {
     }
 }
 
-fn ipv6(cfg: &Config, zones: &[Zone], r: &mut Report) {
+fn ipv6(resolved: &Resolved, zones: &[Zone], r: &mut Report) {
+    let cfg = resolved.cfg;
     // The order is checked whether or not IPv6 is on, so a stale name never
     // sits in the configuration waiting for the day it is switched on.
     let mut named = HashSet::new();
@@ -763,16 +763,16 @@ fn ipv6(cfg: &Config, zones: &[Zone], r: &mut Report) {
     if !cfg.ipv6.enabled {
         return;
     }
-    if !cfg.ipv6_active() {
-        r.warn("ipv6.enabled", "IPv6 stays off while everything, or the router's own traffic, goes through Tor: Tor carries no IPv6 here, so it would be a way around it.");
+    if let Some(reason) = &resolved.ext.effects.ipv6_off {
+        r.warn("ipv6.enabled", reason.clone());
         return;
     }
     if !zones.iter().any(|z| z.kind == ZoneKind::Wan) {
         r.warn("ipv6.enabled", "IPv6 needs an upstream (WAN) network to get addresses from.");
     }
-    let takers: Vec<&str> = cfg.ipv6_networks().iter().map(|n| n.name.as_str()).collect();
+    let takers: Vec<&str> = resolved.ipv6_networks().iter().map(|n| n.name.as_str()).collect();
     if takers.is_empty() {
-        r.warn("ipv6.enabled", "No local network takes part in IPv6, so only the router itself would use it. Networks behind Tor or the guest portal never take part.");
+        r.warn("ipv6.enabled", "No local network takes part in IPv6, so only the router itself would use it. Networks behind the guest portal, or that a plugin polices by IPv4 address, never take part.");
     }
     if takers.len() > 1 {
         r.warn(
@@ -807,49 +807,28 @@ fn ipv6(cfg: &Config, zones: &[Zone], r: &mut Report) {
     }
 }
 
-fn tor(cfg: &Config, zones: &[Zone], r: &mut Report) {
-    let t = &cfg.tor;
-    for (i, z) in t.networks.iter().enumerate() {
-        match zones.iter().find(|x| &x.name == z) {
-            None => r.error(format!("tor.networks[{i}]"), format!("Unknown network {z}.")),
-            Some(x) if x.kind == ZoneKind::Wan => r.error(format!("tor.networks[{i}]"), "An upstream (WAN) network cannot be routed through Tor; choose local networks."),
-            _ => {}
-        }
+/// What the plugins said about this configuration, and entries that
+/// cannot belong to any plugin.
+fn plugins(resolved: &Resolved, r: &mut Report) {
+    for id in resolved.cfg.plugins.keys().filter(|id| !crate::plugin::valid_id(id)) {
+        r.error(format!("plugins.{id}"), "A plugin's name is a lowercase letter followed by lowercase letters, digits or dashes.");
     }
-    if t.scope == TorScope::Networks && t.networks.is_empty() {
-        r.error("tor.networks", "Choose at least one network to route through Tor, or pick another scope.");
-    }
-    if !t.active() {
-        return;
-    }
-    if !zones.iter().any(|z| z.kind == ZoneKind::Wan) {
-        r.error("tor", "Tor needs an upstream (WAN) network to reach the internet through.");
-    }
-    // Tor answers names it must map itself (.onion) with addresses from this
-    // range; a real network there would be shadowed.
-    let virt = Cidr4::parse(TOR_VIRTUAL_NET).expect("constant is valid");
-    for z in zones.iter().filter(|z| z.cidr.is_some_and(|c| c.overlaps(&virt))) {
-        r.error("tor", format!("Network {} overlaps {TOR_VIRTUAL_NET}, which Tor uses for .onion addresses. Move that network to another range.", z.name));
-    }
-    if t.router_traffic == RouterTraffic::Tor && !t.direct_ntp {
-        r.warn("tor.directNtp", "With time synchronisation blocked the clock will drift, and Tor stops working once it is off by more than a few minutes.");
-    }
-    if t.router_traffic == RouterTraffic::Tor {
-        r.warn("tor.routerTraffic", "The router's own downloads (updates, blocklists, detection rules) will go through Tor and be slow. If Tor cannot connect, they fail.");
-    }
-    let routed = cfg.tor_zones();
-    if !routed.is_empty() {
-        let names: Vec<&str> = routed.iter().map(|z| z.name.as_str()).collect();
-        r.warn("tor.scope", format!("On {}: only TCP and DNS reach the internet, through Tor. Calls, most games and other UDP traffic will not work there.", names.join(", ")));
-    }
-    if cfg.ids.enabled && !routed.is_empty() {
-        r.warn("ids", "Traffic sent through Tor is not inspected by intrusion detection on its way out.");
-    }
+    r.0.extend(resolved.ext.issues.iter().cloned());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::{Answer, Contributions, Effects};
+
+    /// These tests are about the core alone: no plugin takes part.
+    fn validate(cfg: &Config) -> Vec<Issue> {
+        super::validate(&Resolved::without_plugins(cfg))
+    }
+
+    fn ipv6_networks(cfg: &Config) -> Vec<&str> {
+        Resolved::without_plugins(cfg).ipv6_networks().iter().map(|n| n.name.as_str()).collect()
+    }
 
     fn errors(cfg: &Config) -> Vec<String> {
         validate(cfg).into_iter().filter(|i| i.severity == Severity::Error).map(|i| format!("{}: {}", i.path, i.message)).collect()
@@ -979,7 +958,7 @@ mod tests {
         assert_eq!(c.networks[2].ifname(), "enp1s0f1np1.20");
         assert_eq!(c.networks[3].ifname(), "vlan1000", "the dotted name would be 16 characters");
         assert_eq!(errors(&c), Vec::<String>::new());
-        let files = crate::render(&c, &crate::Runtime::default());
+        let files = crate::render(&Resolved::without_plugins(&c), &crate::Runtime::default());
         let get = |path: &str| files.iter().find(|f| f.path == path).map(|f| f.content.clone()).unwrap_or_else(|| panic!("{path} not rendered"));
         assert!(get("/etc/systemd/network/10-lignite-enp1s0f1np1.network").contains("VLAN=enp1s0f1np1.20\nVLAN=vlan1000\n"));
         assert!(get("/etc/systemd/network/10-lignite-vlan1000.netdev").contains("Name=vlan1000\nKind=vlan\n\n[VLAN]\nId=1000"));
@@ -1098,15 +1077,15 @@ mod tests {
         // Which network is first in line for the provider's block is the user's choice.
         let mut c = Config::demo();
         c.ipv6.enabled = true;
-        assert_eq!(c.ipv6_networks().iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["LAN", "Guest", "IoT"]);
+        assert_eq!(ipv6_networks(&c), ["LAN", "Guest", "IoT"]);
         c.ipv6.order = vec!["IoT".into()];
-        assert_eq!(c.ipv6_networks().iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["IoT", "LAN", "Guest"]);
+        assert_eq!(ipv6_networks(&c), ["IoT", "LAN", "Guest"]);
         assert!(warned(&c, "IoT gets IPv6 and LAN, Guest go without"));
         c.ipv6.order = vec!["Guest".into(), "IoT".into()];
-        assert_eq!(c.ipv6_networks().iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Guest", "IoT", "LAN"]);
+        assert_eq!(ipv6_networks(&c), ["Guest", "IoT", "LAN"]);
         // A named network that takes no part is simply passed over.
         c.networks.iter_mut().find(|n| n.name == "Guest").unwrap().ipv6 = false;
-        assert_eq!(c.ipv6_networks().iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["IoT", "LAN"]);
+        assert_eq!(ipv6_networks(&c), ["IoT", "LAN"]);
         assert_eq!(errors(&c), Vec::<String>::new());
         // Names that cannot be right are refused, with IPv6 on or off.
         c.ipv6.order = vec!["WAN".into(), "Nowhere".into(), "IoT".into(), "IoT".into()];
@@ -1119,7 +1098,7 @@ mod tests {
             assert_eq!(e.len(), 3, "{e:?}");
         }
 
-        // Switched on but ruled out by Tor: one warning saying so, and none of the others.
+        // Switched on but ruled out by a plugin: one warning giving its reason, and none of the others.
         let mut c = Config::demo();
         c.rules.insert(0, {
             let mut block = c.rules[0].clone();
@@ -1129,8 +1108,11 @@ mod tests {
             block
         });
         c.ipv6.enabled = true;
-        c.tor.scope = TorScope::All;
-        assert!(warned(&c, "IPv6 stays off while everything") && !warned(&c, "blocks by IPv4 address"));
+        let mut ext = Contributions::default();
+        ext.add(&c, "proxy", true, Answer { effects: Effects { ipv6_off: Some("IPv6 stays off while the proxy carries everything.".into()), ..Effects::default() }, ..Answer::default() });
+        let issues = super::validate(&Resolved { cfg: &c, ext });
+        assert!(issues.iter().any(|i| i.path == "ipv6.enabled" && i.message.contains("while the proxy carries everything")), "{issues:?}");
+        assert!(!issues.iter().any(|i| i.message.contains("blocks by IPv4 address")));
     }
 
     #[test]
@@ -1183,34 +1165,49 @@ mod tests {
     }
 
     #[test]
-    fn tor_settings() {
+    fn plugins_have_their_say() {
         let mut c = Config::demo();
-        assert_eq!((c.tor.mode(), c.tor.active(), c.tor.paranoid()), ("off", false, false));
+        let quiet = validate(&c).len();
+        // What a plugin reports is part of the result, errors included.
+        let mut ext = Contributions::default();
+        ext.add(&c, "tor", true, Answer { issues: vec![Issue { severity: Severity::Error, path: "plugins.tor.settings.networks".into(), message: "Choose at least one network.".into() }], ..Answer::default() });
+        let issues = super::validate(&Resolved { cfg: &c, ext });
+        assert_eq!(issues.len(), quiet + 1);
+        assert!(has_errors(&issues));
+        // A plugin that could not be asked stops everything.
+        let mut ext = Contributions::default();
+        ext.fail("tor", "its program did not answer");
+        assert!(has_errors(&super::validate(&Resolved { cfg: &c, ext })));
+        // An entry that cannot name a plugin is refused.
+        c.plugins.insert("../x".into(), PluginState::default());
+        assert!(errors(&c).iter().any(|e| e.starts_with("plugins.../x")));
+    }
 
-        c.tor.scope = TorScope::Networks;
-        assert!(errors(&c).iter().any(|e| e.starts_with("tor.networks")), "a scope of networks needs networks");
-        c.tor.networks = vec!["Guest".into()];
-        assert_eq!(errors(&c), Vec::<String>::new());
-        assert_eq!(c.tor_zones().iter().map(|z| z.name.as_str()).collect::<Vec<_>>(), ["Guest"]);
-        assert_eq!(c.tor.mode(), "networks");
-
-        c.tor.networks = vec!["WAN".into(), "Nowhere".into()];
-        let e = errors(&c);
-        assert!(e.iter().any(|m| m.contains("cannot be routed through Tor")) && e.iter().any(|m| m.contains("Unknown network Nowhere")), "{e:?}");
-
-        c.tor = Tor { scope: TorScope::All, networks: vec![], router_traffic: RouterTraffic::Tor, direct_ntp: true };
-        assert_eq!(errors(&c), Vec::<String>::new());
-        assert!(c.tor.paranoid() && c.tor.mode() == "paranoid");
-        assert_eq!(c.tor_zones().len(), 3, "every local network, never the WAN");
-
-        // A network inside Tor's virtual address range is refused.
-        c.networks[2].address = Some("10.200.0.1/24".into());
-        c.networks[2].dhcp = None;
-        assert!(errors(&c).iter().any(|m| m.contains("10.192.0.0/10")));
-
-        // Old configuration files without a tor section still load, with Tor off.
+    #[test]
+    fn version_one_files_carry_tor_over() {
+        // No tor section, or Tor not in use: no plugin entry at all.
         let old: Config = serde_json::from_str(r#"{"version":1,"networks":[]}"#).unwrap();
-        assert_eq!(old.tor, Tor::default());
+        assert!(old.plugins.is_empty() && old.version == CONFIG_VERSION);
+        let off: Config = serde_json::from_str(r#"{"version":1,"tor":{"scope":"off","networks":["Guest"],"routerTraffic":"direct","directNtp":true}}"#).unwrap();
+        assert!(off.plugins.is_empty());
+        // In use: switched on, settings unchanged.
+        for tor in [r#"{"scope":"networks","networks":["Guest"]}"#, r#"{"scope":"all"}"#, r#"{"scope":"off","routerTraffic":"tor"}"#] {
+            let c: Config = serde_json::from_str(&format!(r#"{{"version":1,"tor":{tor}}}"#)).unwrap();
+            let p = &c.plugins["tor"];
+            assert!(p.enabled && p.settings == serde_json::from_str::<serde_json::Value>(tor).unwrap(), "{tor}");
+            assert_eq!(errors(&c).iter().filter(|e| e.starts_with("version")).count(), 0);
+        }
+        // What is written back is version 2, without the old section, and reads back the same.
+        let c: Config = serde_json::from_str(r#"{"version":1,"tor":{"scope":"all"}}"#).unwrap();
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(text.contains(r#""version":2"#) && !text.contains(r#""tor":{"scope""#) && text.contains(r#""plugins":{"tor":{"enabled":true"#), "{text}");
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), c);
+        // A version 2 file's own entry wins over a stray old section.
+        let both: Config = serde_json::from_str(r#"{"version":2,"tor":{"scope":"all"},"plugins":{"tor":{"enabled":false,"settings":{}}}}"#).unwrap();
+        assert!(!both.plugins["tor"].enabled);
+        // Versions this Lignite does not know are refused.
+        let future: Config = serde_json::from_str(r#"{"version":3}"#).unwrap();
+        assert!(errors(&future).iter().any(|e| e.starts_with("version")));
     }
 
     #[test]

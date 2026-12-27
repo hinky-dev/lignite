@@ -137,10 +137,40 @@ and Windows Explorer.
 S3 stand-in and uses it like a network folder; it runs on every push and before
 every release.
 
+## Plugins
+
+Some of what Lignite does comes as plugins: one capability each, switched on
+under **System → Plugins**. A plugin that is on has its own page in the left
+navigation, in the place it names; one that is off takes no room there and
+runs nothing. Like every other change, switching one on or off is part of your
+draft and takes effect when you apply it.
+
+* **Tor ships with Lignite** as a plugin. A router that was already using Tor
+  keeps using it after an update: the plugin is switched on for it.
+* **Anyone can write one.** A plugin is a folder under
+  `/usr/local/lib/lignite/plugins/` holding a manifest and one compiled native
+  program; scripts are refused. No rebuild of Lignite is needed.
+  [docs/PLUGINS.md](docs/PLUGINS.md) describes the contract, and
+  [an example](crates/lignite/examples/plugin_hello.rs) is in the repository.
+* **A plugin is trusted as much as Lignite itself.** Its program runs as root
+  and nothing checks who wrote it. Only install plugins whose author you trust.
+* **A plugin never edits the firewall.** It asks for what it needs, such as a
+  port opened to a network, and Lignite writes the rules. What each plugin
+  asked for is listed on the Firewall page.
+* **A plugin that cannot be used stops the apply.** If one that is switched on
+  is missing, crashes or answers nonsense, nothing is applied until it is fixed
+  or switched off.
+
+From the command line: `lignite plugins` lists them, `lignite plugins enable
+ID` and `lignite plugins disable ID` change the stored configuration, and
+`lignite apply` puts that into effect.
+
 ## Tor
 
-**Tor** in the console sends traffic through the Tor network. Tor itself is
-Debian's `tor` package, installed the first time a configuration asks for it.
+**Tor** is a plugin that ships with Lignite: switch it on under System →
+Plugins and its page appears in the navigation. It sends traffic through the
+Tor network. Tor itself is Debian's `tor` package, installed the first time a
+configuration asks for it.
 
 | Option | Networks behind Tor | Router's own traffic |
 |---|---|---|
@@ -562,6 +592,7 @@ packages are updated the usual way with `apt`.
 | [install/install.sh](install/install.sh) | bootstrap installer |
 | [scripts/build-release.sh](scripts/build-release.sh) | builds the release files |
 | [docs/API.md](docs/API.md) | management API and config schema |
+| [docs/PLUGINS.md](docs/PLUGINS.md) | writing a plugin: the manifest, the conversation, firewall requests |
 
 The management daemon, API, apply engine and CLI are Rust. The console that
 runs in the browser is the SolidJS/Three.js mockup, kept as designed and wired

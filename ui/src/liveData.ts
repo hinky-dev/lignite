@@ -5,7 +5,7 @@ import { createLive, type SocketLike } from './live';
 type Answer<K extends keyof typeof api> = Awaited<ReturnType<(typeof api)[K]>>;
 /** Each live topic is the answer of one of the API's GET requests, under the same name. */
 export type LiveData = {
-  [K in 'status' | 'interfaces' | 'counters' | 'dnsStats' | 'alerts' | 'vpnStatus' | 'portalSessions' | 'accounts' | 's3Status' | 'ddnsStatus' | 'mediaStatus' | 'shareOwners' | 'devices' | 'torStatus' | 'drives' | 'updateProgress']: Answer<K>;
+  [K in 'status' | 'interfaces' | 'counters' | 'dnsStats' | 'alerts' | 'vpnStatus' | 'portalSessions' | 'accounts' | 's3Status' | 'ddnsStatus' | 'mediaStatus' | 'shareOwners' | 'devices' | 'plugins' | 'pluginStatus' | 'drives' | 'updateProgress']: Answer<K>;
 };
 export type LiveTopic = keyof LiveData;
 

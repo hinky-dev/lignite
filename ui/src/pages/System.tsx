@@ -5,6 +5,7 @@ import { applyState } from '../ApplyFlow';
 import { applied, cfg, logout, meta, pending, session, setDraft, status, toast, update } from '../store';
 import { bytes, duration } from '../format';
 import { download } from '../ui';
+import { carryOver } from '../plugins';
 import Power from './Power';
 import Software from './Software';
 import SshKeys from './SshKeys';
@@ -13,7 +14,7 @@ export function exportConfig() {
   download(`lignite-${cfg().system.hostname || 'router'}.json`, JSON.stringify(cfg(), null, 2));
 }
 
-const sections = ['system', 'networks', 'hosts', 'rules', 'firewall', 'dns', 'vpn', 'ids', 'samba', 'portal', 'tor'] as const;
+const sections = ['system', 'networks', 'hosts', 'rules', 'firewall', 'dns', 'vpn', 'ids', 'samba', 'portal', 'plugins'] as const;
 
 export default function System() {
   let picker!: HTMLInputElement;
@@ -28,7 +29,8 @@ export default function System() {
     if (!file) return;
     try {
       const data = JSON.parse(await file.text());
-      const config = (data && typeof data === 'object' && 'config' in data ? data.config : data) as Config;
+      // An export from before plugins keeps Tor's settings where they used to be.
+      const config = carryOver(data && typeof data === 'object' && 'config' in data ? data.config : data) as Config;
       if (!config || typeof config !== 'object' || !Array.isArray(config.networks) || !Array.isArray(config.rules)) throw new Error('This file is not a Lignite configuration.');
       const base = applied() || cfg();
       // Sections missing from an older or partial export keep their current values.

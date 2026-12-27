@@ -1,0 +1,14 @@
+{
+  "id": "hello",
+  "name": "Hello",
+  "summary": "An example plugin: writes a greeting to a file and opens a port to the networks you list.",
+  "version": "1.0.0",
+  "protocol": 1,
+  "program": "hello",
+  "nav": { "label": "Hello", "icon": "activity", "parent": "system", "after": "plugins" },
+  "heading": { "title": "Hello, router.", "tagline": "The smallest plugin that does something." },
+  "settings": { "greeting": "Hello from a plugin", "port": 8089, "networks": [] },
+  "zoneLists": ["networks"],
+  "statusSecs": 10,
+  "actions": [{ "id": "wave", "label": "Wave" }]
+}
