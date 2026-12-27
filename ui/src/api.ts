@@ -1,5 +1,6 @@
 // Types and a thin fetch wrapper for the Lignite management API (docs/API.md).
 import type { Volume } from './drives';
+import type { ShareOwner } from './shares';
 
 export type Issue = { severity: 'error' | 'warning'; path: string; message: string };
 
@@ -54,7 +55,8 @@ export type WgTunnel = { name: string; interface: string; address: string; liste
 /** A bucket, or a folder inside one, behind a share. The access key is stored on the router separately and is never part of the configuration. */
 export type S3Backing = { bucket: string; prefix: string; region: string; endpoint?: string; cacheGb: number; uploadDelaySecs: number };
 /** `path` is a folder on the router; it is unused when `s3` is set. */
-export type Share = { name: string; path: string; comment: string; readOnly: boolean; guest: boolean; users: string[]; s3?: S3Backing };
+/** `asOwner`: read and write files as whoever owns the share's folder, whichever account signed in. */
+export type Share = { name: string; path: string; comment: string; readOnly: boolean; guest: boolean; users: string[]; s3?: S3Backing; asOwner?: boolean };
 export type S3ShareStatus = {
   share: string; bucket: string; prefix: string; credentials: boolean; keyHint: string | null;
   mounted: boolean; state: string; bufferedBytes: number; waitingUploads: number;
@@ -278,6 +280,7 @@ export const api = {
   unmountDrive: (device: string) => post<{ ok: boolean; volume: Volume }>('/api/drives/unmount', { device }),
   leaveDrive: (device: string) => post<{ ok: boolean; volume: Volume }>('/api/drives/leave', { device }),
   startArrays: () => post<{ ok: boolean }>('/api/drives/arrays', {}),
+  shareOwners: () => get<{ owners: ShareOwner[] }>('/api/samba/owners'),
   mediaStatus: () => get<{ installed: boolean; active: boolean; folders: Array<{ path: string; state: 'ok' | 'missing' | 'unreadable' | 'unknown' }> }>('/api/media/status'),
   mediaRescan: () => post<{ ok: boolean }>('/api/media/rescan', {}),
   s3Status: () => get<{ shares: S3ShareStatus[] }>('/api/s3/status'),

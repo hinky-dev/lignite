@@ -178,6 +178,7 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/ddns/secret/delete", post(ddns_delete_secret))
         .route("/api/ddns/refresh", post(ddns_refresh))
         .route("/api/media/status", get(media_status))
+        .route("/api/samba/owners", get(share_owners))
         .route("/api/media/rescan", post(media_rescan))
         .route("/api/s3/credentials", post(s3_set_credentials))
         .route("/api/s3/credentials/delete", post(s3_delete_credentials))
@@ -451,7 +452,7 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
 /// The live topics a change made through `path` can alter.
 fn topics_touched(path: &str) -> Vec<&'static str> {
     let groups: [(&str, &[&'static str]); 9] = [
-        ("/api/drives/", &["drives"]),
+        ("/api/drives/", &["drives", "shareOwners"]),
         ("/api/devices/", &["devices"]),
         ("/api/portal/", &["portalSessions"]),
         ("/api/s3/", &["s3Status"]),
@@ -485,6 +486,7 @@ pub(crate) async fn topic(app: &Arc<App>, name: &str) -> Result<Value, (u16, Str
         "s3Status" => s3_status(state).await,
         "ddnsStatus" => ddns_status(state).await,
         "mediaStatus" => media_status(state).await,
+        "shareOwners" => share_owners(state).await,
         "devices" => get_devices(state).await,
         "torStatus" => tor_status(state).await,
         "drives" => get_drives(state).await,
@@ -1131,6 +1133,12 @@ async fn drives_mount(State(app): State<Arc<App>>, Json(body): Json<DriveMount>)
         let req = crate::drives::MountRequest { device: &body.device, destination: body.destination.as_deref(), passphrase: body.passphrase.as_deref(), read_only: body.read_only };
         let mut demo = a.drives.lock().unwrap();
         let volume = if a.demo { demo.mount(&req)? } else { crate::drives::mount(&a.sys, false, &req)? };
+        // A share on it that acts as its folder's owner can now see who that is.
+        if !a.demo && apply::load_state(&a.sys).applied {
+            if let Ok(cfg) = apply::load_config(&a.sys) {
+                crate::shares::refresh(&a.sys, &cfg);
+            }
+        }
         Ok(json!({ "ok": true, "volume": volume }))
     })
     .await?
@@ -1279,6 +1287,16 @@ async fn media_status(State(app): State<Arc<App>>) -> Api {
     blocking(&app, |a| -> Result<Value, ApiError> {
         let cfg = apply::load_config(&a.sys)?;
         Ok(json!(crate::media::status(&a.sys, &cfg, a.demo)))
+    })
+    .await?
+    .map(Json)
+}
+
+/// Who each share that acts as its folder's owner acts as.
+async fn share_owners(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        Ok(json!({ "owners": crate::shares::status(&a.sys, &cfg, a.demo) }))
     })
     .await?
     .map(Json)

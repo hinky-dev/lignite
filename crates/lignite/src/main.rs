@@ -34,6 +34,7 @@ mod nic;
 mod oui;
 mod portal;
 mod s3;
+mod shares;
 mod sys;
 mod telemetry;
 mod tor;
@@ -176,6 +177,16 @@ enum Command {
     SmbUser {
         #[command(subcommand)]
         action: SmbUser,
+    },
+    /// Show who each file share that acts as its folder's owner acts as.
+    ShareOwners {
+        /// Look at the folders again first, as happens when a configuration
+        /// is applied or a drive is mounted, and tell Samba if anything changed.
+        #[arg(long)]
+        refresh: bool,
+        /// Print the list as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Dynamic DNS: what was last published, and the stored passwords.
     Ddns {
@@ -570,6 +581,31 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::ShareOwners { refresh, json } => {
+            let cfg = apply::load_config(&sys)?;
+            if refresh {
+                require_root(&sys)?;
+                shares::refresh(&sys, &cfg);
+            }
+            let owners = shares::status(&sys, &cfg, false);
+            if json {
+                out!("{}", serde_json::to_string_pretty(&owners)?);
+                return Ok(());
+            }
+            if owners.is_empty() {
+                out!("No file share is set to act as its folder's owner.");
+            }
+            for o in &owners {
+                let who = match (o.state, &o.user) {
+                    (shares::State::Acting, Some(user)) => format!("acts as {user}{}{}", o.group.as_ref().map(|g| format!(", group {g}")).unwrap_or_default(), if o.present { "" } else { " (as last seen; the folder is not there now)" }),
+                    (shares::State::Root, _) => "its folder belongs to root, which no share acts as: it acts as whoever signs in".into(),
+                    (shares::State::Failed, _) => "no account could be made for its folder's owner: it acts as whoever signs in".into(),
+                    _ => "its folder is not there, so the owner is not known yet".into(),
+                };
+                out!("{:<20} {who}", o.share);
+            }
+            Ok(())
+        }
         Command::Drives { loops, action } => {
             match action.unwrap_or(DrivesCommand::List { json: false }) {
                 DrivesCommand::List { json } => {
@@ -599,6 +635,12 @@ fn run(cli: Cli) -> Result<()> {
                     };
                     let v = drives::mount(&sys, loops, &drives::MountRequest { device: &device, destination: destination.as_deref(), passphrase: passphrase.as_deref(), read_only: read_only.then_some(true) })?;
                     out!("Mounted {} at {}.", v.device, v.mountpoint.as_deref().unwrap_or("?"));
+                    // A share on it that acts as its folder's owner can now see who that is.
+                    if let Ok(cfg) = apply::load_config(&sys) {
+                        if apply::load_state(&sys).applied {
+                            shares::refresh(&sys, &cfg);
+                        }
+                    }
                 }
                 DrivesCommand::Unmount { device } => {
                     require_root(&sys)?;

@@ -4,7 +4,8 @@
 # device list and Wake-on-LAN test and the IPv6 firewall test. The SSH key
 # test needs a real SSH server; the attached drives test needs loop devices,
 # disk encryption and systemd to mount with; the router name test runs a real
-# dnsmasq between network namespaces.
+# dnsmasq between network namespaces, and the share owner test a real Samba
+# server, signing in to it and checking who owns what was saved.
 name: ci
 
 on:
@@ -132,3 +133,18 @@ jobs:
         run: cargo build --locked -p lignite
       - name: Router name test
         run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/dns.sh target/debug/lignite
+
+  shares-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends samba smbclient iproute2 python3
+          # The package starts a server with stock settings; the test runs one of its own.
+          sudo systemctl disable --now smbd.service nmbd.service || true
+      - name: Build lignite
+        run: cargo build --locked -p lignite
+      - name: Share owner test
+        run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/shares.sh target/debug/lignite

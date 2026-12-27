@@ -568,6 +568,44 @@ runs in the browser is the SolidJS/Three.js mockup, kept as designed and wired
 to the API; it is compiled to static files and embedded in the Rust binary, so
 the router runs no Node.js.
 
+## Sharing a drive from another computer
+
+Files on a drive carry the owners of the computer they came from: numbers,
+which on the router may belong to nobody or to someone else. Someone who
+signs in to a share on that drive is then refused folders that are not open
+to everyone.
+
+**File sharing → a share → Read and write files as the folder's owner**
+deals with that without touching the drive:
+
+* People still sign in with the share's accounts, and the share still
+  decides who gets in and whether they may write.
+* Once in, Samba reads and writes as whoever owns the share's folder. All of
+  it is reachable, and what is saved has the same owner as the rest, so the
+  drive is as it was when it goes back to its own computer.
+* The owner is looked up when a configuration is applied and when a drive is
+  mounted, and shown under the share. While the drive is away the share
+  keeps what it last saw.
+* An owner number with no account on the router gets one that cannot log in
+  (`lignite-u1000`), and a group number a group (`lignite-g964`).
+* It cannot be combined with access without a password: anyone on the
+  network would have the owner's rights. A folder owned by root is never
+  acted as. It does not apply to shares kept in S3.
+
+Everyone let into such a share has the owner's rights in it. Changing
+ownership or permissions on the drive itself is left to you: it rewrites
+every file and the drive comes back to its own computer changed.
+
+```
+lignite share-owners             who each such share acts as
+sudo lignite share-owners --refresh   look again now
+```
+
+`tests/sandbox/shares.sh` runs the real Samba server with the generated
+settings over a folder owned by numbers no account has: someone who signs in
+is refused without the setting, and with it reads everything and saves files
+that belong to the folder's owner.
+
 ## The router's own name
 
 The router has an address on every local network, and its name (`lignite`,
@@ -631,6 +669,7 @@ lignite smb-user add NAME      create a file-sharing account
 lignite s3-key set SHARE       store the access key of an S3-backed share
 lignite ddns status            what dynamic DNS last published for each name
 lignite ddns secret NAME       store (or --remove) the password or token of NAME's account
+lignite share-owners           who each share that acts as its folder's owner acts as
 lignite drives                 list attached drives; mount DEVICE [FOLDER], unmount DEVICE, start-arrays
 ```
 
@@ -719,6 +758,9 @@ adjust details on first boot. Known gaps:
   No-IP are generated from `ddclient` 3.11's documentation and have not been
   tried against the services. The address always comes from the upstream
   port: a router behind another router cannot publish its public address.
+* **Shares acting as their folder's owner** are tested against a real Samba
+  server, not yet on a router. Connections that are already open keep the
+  owner they started with until they reconnect.
 * **The router's name per network** is tested with a real dnsmasq between
   virtual networks, not yet on a router. It is IPv4 only: the name has no
   IPv6 address.

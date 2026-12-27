@@ -595,6 +595,12 @@ fn samba(cfg: &Config) -> String {
             let _ = writeln!(s, "\tvalid users = {}", sh.users.join(" "));
         }
         s.push_str("\tcreate mask = 0664\n\tdirectory mask = 0775\n");
+        if sh.as_owner && sh.s3.is_none() && !sh.guest {
+            // Who the owner is cannot be said here: it depends on what is in
+            // the folder, which may be a drive that is not attached yet. The
+            // daemon writes it to this file when it can see the folder.
+            let _ = writeln!(s, "\tinclude = {}", sh.owner_file());
+        }
     }
     s
 }
@@ -921,12 +927,28 @@ mod tests {
     }
 
     #[test]
+    fn a_share_acting_as_its_owner_reads_who_that_is_from_its_own_file() {
+        let share = |name: &str, guest: bool, as_owner: bool| Share { name: name.into(), path: format!("/mnt/drive/{name}"), comment: String::new(), read_only: false, guest, users: vec!["alice".into()], s3: None, as_owner };
+        let mut c = Config::demo();
+        c.samba.enabled = true;
+        c.samba.networks = vec!["LAN".into()];
+        c.samba.shares = vec![share("backups", false, true), share("plain", false, false), share("open", true, true)];
+        let files = render(&c, &Runtime::default());
+        let smb = get(&files, SMB_CONF);
+        // Who may sign in is unchanged; who the files are handled as comes from the file the daemon keeps.
+        assert!(smb.contains("[backups]\n\tpath = /mnt/drive/backups\n\tread only = no\n\tguest ok = no\n\tvalid users = alice\n\tcreate mask = 0664\n\tdirectory mask = 0775\n\tinclude = /var/lib/lignite/samba/owner-backups.conf\n"), "{smb}");
+        assert_eq!(smb.matches("include = ").count(), 1, "only the share that asks, and never a passwordless one: {smb}");
+        // The owner is never written with the rest of the settings: it is not known from the configuration.
+        assert!(!smb.contains("force user") && !files.iter().any(|f| f.path.starts_with(crate::config::SHARE_OWNER_DIR)));
+    }
+
+    #[test]
     fn s3_shares_and_discovery() {
         let mut c = Config::demo();
         c.samba.enabled = true;
         c.samba.networks = vec!["LAN".into(), "Guest".into()];
         c.samba.shares = vec![
-            Share { name: "media".into(), path: "/srv/media".into(), comment: String::new(), read_only: false, guest: false, users: vec![], s3: None },
+            Share { name: "media".into(), path: "/srv/media".into(), comment: String::new(), read_only: false, guest: false, users: vec![], s3: None, as_owner: false },
             Share {
                 name: "team".into(),
                 path: String::new(),
@@ -935,6 +957,7 @@ mod tests {
                 guest: false,
                 users: vec!["alice".into()],
                 s3: Some(S3Backing { bucket: "my-team-files".into(), prefix: "shared/office".into(), region: "eu-west-1".into(), endpoint: None, cache_gb: 25, upload_delay_secs: 5 }),
+                as_owner: false,
             },
         ];
         assert!(!crate::validate::has_errors(&crate::validate::validate(&c)));
@@ -970,7 +993,7 @@ mod tests {
         let mut c = Config::demo();
         c.samba.enabled = true;
         c.samba.networks = vec!["LAN".into()];
-        c.samba.shares = vec![Share { name: "media".into(), path: "/srv/media".into(), comment: "Films & music".into(), read_only: true, guest: true, users: vec![], s3: None }];
+        c.samba.shares = vec![Share { name: "media".into(), path: "/srv/media".into(), comment: "Films & music".into(), read_only: true, guest: true, users: vec![], s3: None, as_owner: false }];
         c.ids.enabled = true;
         c.ids.networks = vec!["LAN".into(), "IoT".into()];
         c.dns.mode = DnsMode::Forward;

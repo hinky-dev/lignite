@@ -116,6 +116,7 @@ A topic is the answer of one `GET` request, under these names:
 | `s3Status` | `/api/s3/status` |
 | `ddnsStatus` | `/api/ddns/status` |
 | `mediaStatus` | `/api/media/status` |
+| `shareOwners` | `/api/samba/owners` |
 | `devices` | `/api/devices` |
 | `torStatus` | `/api/tor/status` |
 | `drives` | `/api/drives` |
@@ -176,6 +177,18 @@ each account is stored apart from it on the router
 
 A stored secret that no account names is removed at the first apply more than
 a day after it was stored.
+
+## Shares that act as their folder's owner
+
+A share with `asOwner` checks who signs in as usual and then has Samba read
+and write as the owner of the share's folder. Who that is cannot be said from
+the configuration, so it is kept apart from it: one file per share under
+`/var/lib/lignite/samba`, which Samba's settings include, written when a
+configuration is applied and when a drive is mounted.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/samba/owners` | | `{owners: [{share, state, user, group, present}]}` — one entry per share with `asOwner`. `state`: `acting` (as `user` and `group`), `unknown` (the folder has never been there to look at), `root` (the folder is root's, which is never acted as) or `failed` (no account could be made for the owner's number); in the last three the share acts as whoever signs in. `present`: the folder is there now; when false, `user` and `group` are what it had when last seen. Also the live topic `shareOwners`. |
 
 ## Media server
 
@@ -369,6 +382,7 @@ type Config = {
           discovery: boolean;              // announce to Finder / Explorer
           shares: Array<{name: string; path: string; comment: string;
                          readOnly: boolean; guest: boolean; users: string[];
+                         asOwner?: boolean;      // act as the owner of the share's folder; not with guest or s3
                          s3?: {bucket: string; prefix: string; region: string;
                                endpoint?: string;      // non-AWS services only
                                cacheGb: number; uploadDelaySecs: number}}>};

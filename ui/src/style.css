@@ -218,3 +218,4 @@ span.rule-name{display:inline-block}
 .drive-note{display:inline-block;white-space:normal;min-width:170px;max-width:300px;line-height:1.6}.plain-list .text-button{display:inline;font-size:inherit;text-decoration:underline}
 .drive-cell small{white-space:normal;max-width:250px;line-height:1.5}
 .banner-actions{display:flex;gap:8px;margin-left:auto;flex-shrink:0;align-items:center}.banner-actions .button{margin-left:0}.banner>div:nth-child(2){flex:1;min-width:220px}
+.field-note{font-size:10px;line-height:1.6;color:#9aa38d;margin:-10px 0 14px 21px}.share-owner{font-family:inherit;white-space:normal;max-width:260px;line-height:1.5}.share-owner.amber{color:#b18536}

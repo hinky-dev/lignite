@@ -542,6 +542,11 @@ fn samba(cfg: &Config, zones: &[Zone], r: &mut Report) {
         } else if ["/etc", "/boot", "/proc", "/sys", "/dev", "/run", "/root", "/var/lib/lignite", S3_MOUNT_ROOT, S3_CACHE_ROOT].iter().any(|d| sh.path == *d || sh.path.starts_with(&format!("{d}/"))) {
             r.error(format!("{p}.path"), "This directory holds system files and cannot be shared.");
         }
+        if sh.as_owner && sh.s3.is_some() {
+            r.error(format!("{p}.asOwner"), "A share kept in S3 has no folder owner to act as. Switch this off.");
+        } else if sh.as_owner && sh.guest {
+            r.error(format!("{p}.asOwner"), "A share cannot both act as its folder's owner and let people in without a password: anyone on the network would have the owner's rights. Switch one of them off.");
+        }
         for u in &sh.users {
             if !valid_user(u) {
                 r.error(format!("{p}.users"), format!("{u} is not a valid account name."));
@@ -986,9 +991,30 @@ mod tests {
     }
 
     #[test]
+    fn a_share_acting_as_its_owner_must_ask_who_is_there() {
+        let share = |guest: bool, as_owner: bool| Share { name: "backups".into(), path: "/mnt/drive/backups".into(), comment: String::new(), read_only: false, guest, users: vec![], s3: None, as_owner };
+        let mut c = Config::demo();
+        c.samba.enabled = true;
+        c.samba.networks = vec!["LAN".into()];
+        c.samba.shares = vec![share(false, true)];
+        assert_eq!(errors(&c), Vec::<String>::new());
+        c.samba.shares = vec![share(true, false)];
+        assert_eq!(errors(&c), Vec::<String>::new());
+        // Both together would give anyone on the network the owner's rights.
+        c.samba.shares = vec![share(true, true)];
+        let found = errors(&c);
+        assert!(found.len() == 1 && found[0].starts_with("samba.shares[0].asOwner: ") && found[0].contains("without a password"), "{found:?}");
+        // The setting is absent from a configuration that does not use it, and absent means off.
+        assert!(!serde_json::to_string(&share(false, false)).unwrap().contains("asOwner"));
+        assert!(serde_json::to_string(&share(false, true)).unwrap().contains(r#""asOwner":true"#));
+        let old: Share = serde_json::from_str(r#"{"name":"media","path":"/srv/media"}"#).unwrap();
+        assert!(!old.as_owner);
+    }
+
+    #[test]
     fn s3_shares() {
         let s3 = |bucket: &str, prefix: &str| S3Backing { bucket: bucket.into(), prefix: prefix.into(), region: "us-east-1".into(), endpoint: None, cache_gb: 10, upload_delay_secs: 5 };
-        let share = |b: S3Backing| Share { name: "team".into(), path: String::new(), comment: String::new(), read_only: false, guest: false, users: vec![], s3: Some(b) };
+        let share = |b: S3Backing| Share { name: "team".into(), path: String::new(), comment: String::new(), read_only: false, guest: false, users: vec![], s3: Some(b), as_owner: false };
         let mut c = Config::demo();
         c.samba.enabled = true;
         c.samba.networks = vec!["LAN".into()];
@@ -1205,7 +1231,7 @@ mod tests {
         c.rules[0].id = "x\" accept comment \"".into();
         c.rules[1].port = "443; accept".into();
         c.dns.blocking.deny = vec!["evil.com\nserver=1.2.3.4".into()];
-        c.samba.shares = vec![Share { name: "a]\n[b".into(), path: "/srv/x\npath=/etc".into(), comment: String::new(), read_only: false, guest: false, users: vec!["root;".into()], s3: None }];
+        c.samba.shares = vec![Share { name: "a]\n[b".into(), path: "/srv/x\npath=/etc".into(), comment: String::new(), read_only: false, guest: false, users: vec!["root;".into()], s3: None, as_owner: false }];
         let e = errors(&c);
         for needle in ["networks[1].interface", "rules[0].id", "rules[1].port", "dns.blocking.deny[0]", "samba.shares[0].name", "samba.shares[0].path", "samba.shares[0].users"] {
             assert!(e.iter().any(|m| m.starts_with(needle)), "missing {needle} in {e:?}");

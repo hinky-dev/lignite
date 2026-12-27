@@ -296,6 +296,8 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
         }
     }
     ensure_runtime_files(sys);
+    // Samba's settings name these files; they have to be there to be checked.
+    crate::shares::placeholders(sys, cfg);
     sys.mkdir(CHECK_DIR, 0o700)?;
     let checks: [(&str, &str, &str, &[&str]); 4] = [
         ("tor", render::TORRC, "torrc", &["--verify-config", "--hush", "-f", "/run/lignite/check/torrc", "--DataDirectory", "/run/lignite/check/tor-data"]),
@@ -462,6 +464,12 @@ fn activate(sys: &Sys, cfg: &Config, log: &mut Vec<String>) -> bool {
                 run.note(format!("could not write {}: {e}", f.path));
             }
         }
+    }
+    // Who shares that act as their folder's owner act as: known only by
+    // looking at the folders, so not among the files above.
+    if crate::shares::sync(sys, cfg) {
+        changed.insert(Subsystem::Samba);
+        run.note("updated who file shares act as");
     }
     let wanted: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
     let mut stale_devices = vec![];

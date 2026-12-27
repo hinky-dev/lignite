@@ -593,6 +593,24 @@ pub struct Share {
     /// When set, the share's files live in this bucket, not on the router.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3: Option<S3Backing>,
+    /// Read and write files as whoever owns the share's folder, whichever
+    /// account signed in. For a drive from another computer, whose files
+    /// belong to accounts the router may not have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_owner: bool,
+}
+
+/// Where the router keeps, for each share that acts as its folder's owner,
+/// who that is. Samba reads the share's file from here; the daemon writes it
+/// when a configuration is applied and when a drive is mounted, because the
+/// owner is only known while the folder is there.
+pub const SHARE_OWNER_DIR: &str = "/var/lib/lignite/samba";
+
+impl Share {
+    /// The file that says who this share acts as.
+    pub fn owner_file(&self) -> String {
+        format!("{SHARE_OWNER_DIR}/owner-{}.conf", self.name)
+    }
 }
 
 /// An S3 bucket (or a folder inside one) behind a share. The access key is

@@ -5,6 +5,7 @@ import { applied, cfg, message, toast, update, zones } from '../store';
 import { folderProblem, folderStatus, kindLabels, serverState, type MediaKind } from '../media';
 import { bytes } from '../format';
 import { s3Policy } from '../s3';
+import { ownerBlocked, ownerNote } from '../shares';
 import { Modal, Setting, Toggle, useLive, ZoneChecks } from '../ui';
 
 type Editing = { index: number | null; share: Share; users: string; keyId: string; secret: string; busy: string; keyNote: string; keyError: string };
@@ -19,6 +20,9 @@ export default function Sharing() {
   const samba = () => cfg().samba;
   const media = () => cfg().media;
   const mediaLive = useLive('mediaStatus');
+  const owners = useLive('shareOwners');
+  /** What to say under a share that acts as its folder's owner. */
+  const ownerLine = (share: Share) => ownerNote(!!applied()?.samba.enabled && !!applied()?.samba.shares.some(a => a.name === share.name && a.asOwner && a.path === share.path), owners.data()?.owners.find(o => o.share === share.name));
   const [folder, setFolder] = createSignal<{ path: string; kind: MediaKind }>({ path: '', kind: 'all' });
   const [folderError, setFolderError] = createSignal('');
   const [rescanning, setRescanning] = createSignal(false);
@@ -143,7 +147,7 @@ export default function Sharing() {
                     <td><button class="rule-name" onClick={() => open(i)}>{s().name}</button><small class="host-address">{s().comment}</small></td>
                     <td><Show when={s().s3} fallback={<code>{s().path}</code>}><span class="zone-chip"><Cloud size={11} /> S3</span> <code>{where(s())}</code></Show></td>
                     <td><span class="zone-chip">{s().readOnly ? 'Read only' : 'Read & write'}</span></td>
-                    <td>{s().guest ? 'Anyone, no password' : s().users.length ? <For each={s().users}>{u => <span class="zone-chip spaced">{u}</span>}</For> : 'Any account'}</td>
+                    <td>{s().guest ? 'Anyone, no password' : s().users.length ? <For each={s().users}>{u => <span class="zone-chip spaced">{u}</span>}</For> : 'Any account'}<Show when={s().asOwner && !ownerBlocked(s())}><small class="host-address share-owner" classList={{ amber: ownerLine(s()).tone !== 'up' }}>{ownerLine(s()).text}</small></Show></td>
                     <td><Show when={s().s3} fallback={<span class="muted-note">On the router’s disk</span>}>{liveText(s())}<Show when={liveFor(s().name)?.bufferedBytes}><small class="host-address">{bytes(liveFor(s().name)!.bufferedBytes)} buffered on the router</small></Show></Show></td>
                     <td><button class="text-button" onClick={() => open(i)}>Edit</button></td>
                   </tr>
@@ -260,7 +264,13 @@ export default function Sharing() {
               <label>Description (optional)<input maxlength={80} value={state().share.comment} onInput={e => patch({ comment: e.currentTarget.value })} /></label>
               <label>Accounts allowed (comma separated, empty = any account)<input disabled={state().share.guest} placeholder="alice, bob" value={state().users} onInput={e => set({ users: e.currentTarget.value })} /></label>
               <label class="inspector-check"><input type="checkbox" checked={state().share.readOnly} onChange={e => patch({ readOnly: e.currentTarget.checked })} />Read only</label>
-              <label class="inspector-check"><input type="checkbox" checked={state().share.guest} onChange={e => patch({ guest: e.currentTarget.checked })} />Allow access without a password</label>
+              <label class="inspector-check"><input type="checkbox" checked={state().share.guest} onChange={e => patch(e.currentTarget.checked ? { guest: true, asOwner: undefined } : { guest: false })} />Allow access without a password</label>
+              <Show when={!state().share.s3}>
+                <label class="inspector-check"><input type="checkbox" checked={!!state().share.asOwner && !state().share.guest} disabled={state().share.guest} onChange={e => patch({ asOwner: e.currentTarget.checked || undefined })} />Read and write files as the folder’s owner</label>
+                <p class="field-note">{state().share.guest
+                  ? ownerBlocked(state().share)
+                  : 'For a drive from another computer, whose files belong to accounts this router does not have. People still sign in with the accounts above; once in, everyone reads and writes as whoever owns the share’s folder, so all of it is reachable and new files match the rest. Nothing on the drive is changed.'}</p>
+              </Show>
               <Show when={state().share.guest && !state().share.readOnly}><div class="connection-warning">Anyone on the allowed networks will be able to change or delete files in this {state().share.s3 ? 'bucket' : 'folder'}.</div></Show>
               <Show when={error()}><p class="connection-error" role="alert">{error()}</p></Show>
               <div class="modal-actions">

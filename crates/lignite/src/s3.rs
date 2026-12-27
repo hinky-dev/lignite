@@ -254,6 +254,7 @@ mod tests {
             guest: false,
             users: vec![],
             s3: Some(S3Backing { bucket: "my-team-files".into(), prefix: "shared".into(), region: "eu-west-1".into(), endpoint: endpoint.map(str::to_string), cache_gb: 10, upload_delay_secs: 5 }),
+            as_owner: false,
         }
     }
 
