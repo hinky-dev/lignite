@@ -51,11 +51,18 @@ pub fn folder_state(sys: &Sys, path: &str) -> FolderState {
     if !real.is_dir() {
         return FolderState::Missing;
     }
-    if !sys.exec || !sys.run("getent", &["passwd", ACCOUNT]).ok {
+    if !sys.exec {
+        return FolderState::Unknown;
+    }
+    let group = sys.run("id", &["-g", ACCOUNT]);
+    if !group.ok {
         return FolderState::Unknown;
     }
     let real = real.to_string_lossy();
-    if sys.run("runuser", &["-u", ACCOUNT, "--", "test", "-r", &real, "-a", "-x", &real]).ok {
+    // `setpriv`, not `runuser`: this is asked every few seconds while the
+    // page is open, and `runuser` opens a login session each time, which
+    // writes two lines to the system's log.
+    if sys.run("setpriv", &["--reuid", ACCOUNT, "--regid", group.stdout.trim(), "--init-groups", "--", "test", "-r", &real, "-a", "-x", &real]).ok {
         FolderState::Ok
     } else {
         FolderState::Unreadable
