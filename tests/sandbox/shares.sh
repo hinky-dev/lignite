@@ -38,7 +38,7 @@ skip() { echo "skipped: $1"; annotate error "shares sandbox" "skipped: $1"; [ "$
 PATH="$PATH:/usr/sbin:/sbin"
 if [ "${SANDBOX_STAGE:-}" != "inside" ]; then
   [ "$(id -u)" -eq 0 ] || skip "it needs root: Samba changes who it acts as, and accounts are made"
-  for tool in smbd smbclient smbpasswd testparm smbcontrol useradd groupadd getent ip python3 unshare; do command -v "$tool" >/dev/null || skip "$tool is not installed"; done
+  for tool in smbd smbclient smbpasswd testparm smbcontrol useradd groupadd getent ip python3 unshare setsid pkill; do command -v "$tool" >/dev/null || skip "$tool is not installed"; done
   # A network of its own, so the server's port is free whatever runs here.
   SANDBOX_STAGE=inside exec unshare -n bash "$0" "$LIGNITE"
 fi
@@ -54,9 +54,8 @@ install -m 0755 "$LIGNITE" "$WORK/lignite"; LIGNITE="$WORK/lignite"
 
 cleanup() {
   local status=$?
-  [ -n "$SMBD" ] && kill "$SMBD" 2>/dev/null
-  for u in "$PERSON" "lignite-u$U1" "lignite-u$U2"; do getent passwd "$u" >/dev/null && userdel "$u" 2>/dev/null; done
-  for g in "lignite-g$G1" "lignite-g$G2"; do getent group "$g" >/dev/null && groupdel "$g" 2>/dev/null; done
+  # The report first: stopping the server is the one thing here that has
+  # taken the script down with it.
   if [ -s "$REPORT" ]; then
     annotate notice "shares sandbox results" "$(sed "s/$SECRET/(hidden)/g" "$REPORT" | head -c 3500)"
     [ "$status" -ne 0 ] && annotate error "shares sandbox failures" "$(grep -E 'FAIL|rror' "$REPORT" | sed "s/$SECRET/(hidden)/g" || echo "exited with status $status before any check failed")"
@@ -64,7 +63,11 @@ cleanup() {
   else
     annotate error "shares sandbox" "no results were produced (exit status $status)"
   fi
+  [ -n "$SMBD" ] && { kill "$SMBD" 2>/dev/null; pkill -s "$SMBD" 2>/dev/null; }
+  for u in "$PERSON" "lignite-u$U1" "lignite-u$U2"; do getent passwd "$u" >/dev/null && userdel "$u" 2>/dev/null; done
+  for g in "lignite-g$G1" "lignite-g$G2"; do getent group "$g" >/dev/null && groupdel "$g" 2>/dev/null; done
   rm -rf "$WORK"
+  exit "$status"
 }
 trap cleanup EXIT
 exec > >(tee -a "$REPORT") 2>&1
@@ -135,7 +138,9 @@ testparm -s "$CONF" > "$WORK/testparm.txt" 2>&1
 check "Samba accepts the settings, and reads the owner from the share's file" sh -c "sed -n '/^\[backups\]/,/^\[plain\]/p' '$WORK/testparm.txt' | grep -q 'force user = lignite-u$U1'"
 refute "the other share is given no owner" sh -c "sed -n '/^\[plain\]/,\$p' '$WORK/testparm.txt' | grep -q 'force user'"
 printf '%s\n%s\n' "$SECRET" "$SECRET" | smbpasswd -c "$CONF" -s -a "$PERSON" > "$WORK/smbpasswd.txt" 2>&1
-smbd --foreground --no-process-group -s "$CONF" -l "$WORK/log" > "$WORK/smbd.out" 2>&1 & SMBD=$!
+# In a session of its own: when Samba stops it signals its whole process
+# group, which would otherwise be this script.
+setsid smbd --foreground -s "$CONF" -l "$WORK/log" > "$WORK/smbd.out" 2>&1 & SMBD=$!
 for _ in $(seq 1 50); do timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/445' 2>/dev/null && break; sleep 0.2; done
 check "the file server is running" timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/445'
 
