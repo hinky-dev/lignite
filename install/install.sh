@@ -57,6 +57,7 @@ PACKAGES=(
   wireguard-tools     # VPN
   tor                 # optional routing through the Tor network
   rclone fuse3        # optional file shares backed by S3
+  cryptsetup-bin      # unlocking encrypted (LUKS) drives that are plugged in
   avahi-daemon wsdd2  # optional: announce file shares to Finder and Explorer
   ethtool irqbalance conntrack iproute2 tcpdump   # NIC tuning and diagnostics
   ieee-data                                       # who makes which network cards, for the Devices list

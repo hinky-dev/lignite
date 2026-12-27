@@ -25,6 +25,7 @@ mod auth;
 mod daemon;
 mod ddns;
 mod devices;
+mod drives;
 mod dnsblock;
 mod fetch;
 mod media;
@@ -180,6 +181,43 @@ enum Command {
         #[command(subcommand)]
         action: DdnsCommand,
     },
+    /// Drives attached to the router: list them, unlock and mount them.
+    Drives {
+        /// Also take disk images attached as loop devices (`losetup`).
+        #[arg(long, global = true)]
+        loops: bool,
+        #[command(subcommand)]
+        action: Option<DrivesCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DrivesCommand {
+    /// Show every attached drive: whether it is encrypted, its filesystem,
+    /// and where it is mounted. This is what `lignite drives` alone does.
+    List {
+        /// Print the list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mount a drive, unlocking it first when it is encrypted. The passphrase
+    /// is prompted for, never taken from the command line.
+    Mount {
+        /// The drive, as `lignite drives` names it: /dev/sdb1, /dev/md127.
+        device: String,
+        /// A folder under /mnt, /media or /srv. The one used last time when left out.
+        destination: Option<String>,
+        /// Mount it so that nothing on it can be changed.
+        #[arg(long)]
+        read_only: bool,
+        /// Read the passphrase from standard input instead of prompting.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Unmount a drive, and lock it again if Lignite unlocked it.
+    Unmount { device: String },
+    /// Start software RAID arrays whose drives are attached and that are not running.
+    StartArrays,
 }
 
 #[derive(Subcommand)]
@@ -528,6 +566,51 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::Drives { loops, action } => {
+            match action.unwrap_or(DrivesCommand::List { json: false }) {
+                DrivesCommand::List { json } => {
+                    let volumes = drives::list(&sys, loops)?;
+                    if json {
+                        out!("{}", serde_json::to_string_pretty(&volumes)?);
+                        return Ok(());
+                    }
+                    if volumes.is_empty() {
+                        out!("No drives are attached besides the router's own.");
+                    }
+                    for v in &volumes {
+                        out!("{}", drive_line(v));
+                    }
+                }
+                DrivesCommand::Mount { device, destination, read_only, stdin } => {
+                    require_root(&sys)?;
+                    let locked = drives::list(&sys, loops)?.iter().any(|v| v.device == device && v.state == drives::State::Locked);
+                    let passphrase = match (locked, stdin) {
+                        (false, _) => None,
+                        (true, true) => {
+                            let mut line = String::new();
+                            std::io::stdin().lock().read_line(&mut line)?;
+                            Some(line.trim_end_matches(['\r', '\n']).to_string())
+                        }
+                        (true, false) => Some(rpassword::prompt_password(format!("Passphrase for {device}: "))?),
+                    };
+                    let v = drives::mount(&sys, loops, &drives::MountRequest { device: &device, destination: destination.as_deref(), passphrase: passphrase.as_deref(), read_only: read_only.then_some(true) })?;
+                    out!("Mounted {} at {}.", v.device, v.mountpoint.as_deref().unwrap_or("?"));
+                }
+                DrivesCommand::Unmount { device } => {
+                    require_root(&sys)?;
+                    let v = drives::unmount(&sys, loops, &device)?;
+                    out!("{}", if v.state == drives::State::Locked { "Unmounted and locked." } else { "Unmounted." });
+                }
+                DrivesCommand::StartArrays => {
+                    require_root(&sys)?;
+                    drives::start_arrays(&sys)?;
+                    for v in drives::list(&sys, loops)?.iter().filter(|v| v.raid.is_some()) {
+                        out!("{}", drive_line(v));
+                    }
+                }
+            }
+            Ok(())
+        }
         Command::Blocklists => {
             require_root(&sys)?;
             let cfg = apply::load_config(&sys)?;
@@ -716,6 +799,33 @@ fn wait_for_confirmation(sys: &Sys, seconds: u64) -> Result<()> {
 }
 
 /// A span of seconds in the largest unit that fits: `45 s`, `3 h`, `12 d`.
+/// One drive as `lignite drives` prints it.
+fn drive_line(v: &drives::Volume) -> String {
+    use drives::State;
+    let size = match v.size {
+        n if n >= 1_000_000_000_000 => format!("{:.1} TB", n as f64 / 1e12),
+        n if n >= 1_000_000_000 => format!("{:.0} GB", n as f64 / 1e9),
+        n => format!("{:.0} MB", n as f64 / 1e6),
+    };
+    let encryption = match (&v.encryption, v.unlocked) {
+        (Some(kind), true) => format!("{kind}, unlocked"),
+        (Some(kind), false) => format!("{kind}, locked"),
+        (None, _) => "not encrypted".into(),
+    };
+    let state = match v.state {
+        State::Mounted => format!("mounted at {}", v.mountpoint.as_deref().unwrap_or("?")),
+        State::Ready | State::Locked => match &v.remembered {
+            Some(r) => format!("not mounted (last at {})", r.path),
+            None => "not mounted".into(),
+        },
+        State::Stopped | State::Unsupported | State::Blank => v.note.clone().unwrap_or_default(),
+    };
+    let mut on: Vec<String> = v.disks.iter().map(|d| format!("{} {}", d.name, d.model).trim().to_string()).collect();
+    on.dedup();
+    let raid = v.raid.as_deref().map(|r| format!("{r}, ")).unwrap_or_default();
+    format!("{:<24} {:>8}  {:<18} {:<8} {state}  [{raid}{}]", v.device, size, encryption, v.filesystem.as_deref().unwrap_or("-"), on.join(" + "))
+}
+
 fn ago(seconds: u64) -> String {
     match seconds {
         0..=119 => format!("{seconds} s"),

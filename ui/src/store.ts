@@ -4,7 +4,7 @@ import { createMemo, createRoot, createSignal } from 'solid-js';
 import { api, ApiError, onUnauthorized, type Config, type Session, type Status, type UpdateInfo } from './api';
 import { zoneLayout, zonesOf } from './topology';
 
-export const pages = ['Overview', 'Firewall', 'Networks', 'DNS & blocking', 'VPN', 'Intrusion detection', 'File sharing', 'Guest portal', 'Tor', 'System'] as const;
+export const pages = ['Overview', 'Firewall', 'Networks', 'DNS & blocking', 'VPN', 'Intrusion detection', 'File sharing', 'Drives', 'Guest portal', 'Tor', 'System'] as const;
 export type Page = (typeof pages)[number];
 
 export const [session, setSession] = createSignal<Session | null>(null);

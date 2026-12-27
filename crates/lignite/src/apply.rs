@@ -321,7 +321,7 @@ fn precheck(sys: &Sys, cfg: &Config) -> Result<()> {
 /// there. Like every package Lignite drives, they come straight from Debian's
 /// archive. Anything a package starts by itself is configured and restarted,
 /// or stopped, later in the same apply.
-fn ensure_packages(sys: &Sys, program: &str, packages: &[&str]) -> Result<()> {
+pub(crate) fn ensure_packages(sys: &Sys, program: &str, packages: &[&str]) -> Result<()> {
     if sys.has(program) {
         return Ok(());
     }

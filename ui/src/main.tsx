@@ -1,6 +1,6 @@
 import { render } from 'solid-js/web';
 import { createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, type JSX } from 'solid-js';
-import { Activity, ArrowUpRight, Check, ChevronRight, CircleHelp, Download, EyeOff, FolderOpen, Globe, KeyRound, LayoutDashboard, LogOut, Network, Plus, RotateCcw, Settings, Shield, ShieldAlert, Terminal, TriangleAlert, VenetianMask, Wifi } from 'lucide-solid';
+import { Activity, ArrowUpRight, Check, ChevronRight, CircleHelp, Download, EyeOff, FolderOpen, Globe, HardDrive, KeyRound, LayoutDashboard, LogOut, Network, Plus, RotateCcw, Settings, Shield, ShieldAlert, Terminal, TriangleAlert, VenetianMask, Wifi } from 'lucide-solid';
 import { api, ApiError } from './api';
 import { ApplyBar, ConfirmDialog, ReviewDialog, applyState } from './ApplyFlow';
 import { Simulator, TraceResult, setSimOpen } from './Simulator';
@@ -13,6 +13,7 @@ import Dns from './pages/Dns';
 import Vpn from './pages/Vpn';
 import Ids from './pages/Ids';
 import Sharing from './pages/Sharing';
+import Drives from './pages/Drives';
 import Portal from './pages/Portal';
 import System, { exportConfig } from './pages/System';
 import Tor from './pages/Tor';
@@ -29,6 +30,7 @@ const headings: Record<Page, { title: string; tagline: string }> = {
   'VPN': { title: 'Home, from anywhere.', tagline: 'WireGuard tunnels for your devices and other sites.' },
   'Intrusion detection': { title: 'Eyes on the wire.', tagline: 'Suricata watches traffic for known threats.' },
   'File sharing': { title: 'Folders for the household.', tagline: 'SMB shares served from this router.' },
+  'Drives': { title: 'Plug in, unlock, mount.', tagline: 'External drives attached to this router, encrypted or not.' },
   'Guest portal': { title: 'A proper welcome.', tagline: 'Ask guests to accept your terms before they get online.' },
   'Tor': { title: 'Out of sight.', tagline: 'Send chosen networks, or everything, through the Tor network.' },
   'System': { title: 'The router itself.', tagline: 'Identity, management access, configuration files and software updates.' },
@@ -42,6 +44,7 @@ const workspaceNav: Array<{ page: Page; icon: () => JSX.Element }> = [
   { page: 'VPN', icon: () => <KeyRound size={18} /> },
   { page: 'Intrusion detection', icon: () => <ShieldAlert size={18} /> },
   { page: 'File sharing', icon: () => <FolderOpen size={18} /> },
+  { page: 'Drives', icon: () => <HardDrive size={18} /> },
   { page: 'Guest portal', icon: () => <Wifi size={18} /> },
   { page: 'Tor', icon: () => <VenetianMask size={18} /> },
 ];
@@ -157,6 +160,7 @@ function Console() {
             <Match when={page() === 'VPN'}><Vpn /></Match>
             <Match when={page() === 'Intrusion detection'}><Ids /></Match>
             <Match when={page() === 'File sharing'}><Sharing /></Match>
+            <Match when={page() === 'Drives'}><Drives /></Match>
             <Match when={page() === 'Guest portal'}><Portal /></Match>
             <Match when={page() === 'Tor'}><Tor /></Match>
             <Match when={page() === 'System'}><System /></Match>

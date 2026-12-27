@@ -136,6 +136,47 @@ a day after it was stored.
 | GET | `/api/media/status` | | `{installed, active, folders: [{path, state}]}` — `state`: `ok`, `missing`, `unreadable` (by the account `minidlna`) or `unknown` (not installed yet, or under `/home`, which the service cannot see) |
 | POST | `/api/media/rescan` | | `{ok}` or `409 {error}` — restarts MiniDLNA, which goes through every folder again |
 
+## Attached drives
+
+Drives plugged into the router, apart from the one it runs from. Nothing here
+is part of the configuration: mounting happens at once, and what is
+remembered (`/var/lib/lignite/drives.json`) is the folder each drive was
+mounted at, keyed by the drive's own identifier. A passphrase is used once
+and stored nowhere.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/drives` | | `{volumes: Volume[], roots: string[]}` — `roots`: the folders a drive may be mounted under |
+| POST | `/api/drives/mount` | `{device, destination?, passphrase?, readOnly?}` | `{ok, volume}` — unlocks first when the volume is locked. `destination` and `readOnly` default to what is remembered. Errors carry `{error, code}`: `404 gone` (no such drive), `409 refused` (already mounted, nothing mountable on it, destination outside `roots`, in use as a mount point, or a folder with files in it), `422 passphrase` (needed, or wrong), `500 failed` (the system said no; a volume unlocked by this request is locked again) |
+| POST | `/api/drives/unmount` | `{device}` | `{ok, volume}` — unmounts, and locks again what Lignite unlocked; also locks a volume that is unlocked and not mounted. `500 failed` while something has files open on it |
+| POST | `/api/drives/arrays` | | `{ok}` — starts software RAID arrays that are not running (`mdadm --assemble --scan`), installing `mdadm` from Debian first if needed |
+
+```ts
+type Volume = {
+  device: string;            // what to name in mount and unmount: /dev/sdb1, /dev/md127
+  name: string;              // its label, or the kernel's name
+  size: number;              // bytes
+  disks: {name: string; model: string; size: number; transport: string | null; removable: boolean}[];
+  encrypted: boolean;
+  encryption: string | null; // "LUKS1" | "LUKS2"
+  unlocked: boolean;
+  raid: string | null;       // "raid1", …; "member" for a drive whose array is not running
+  filesystem: string | null; // null while locked
+  label: string | null;
+  uuid: string | null;
+  mountpoint: string | null;
+  readOnly: boolean;
+  free: number | null;       // bytes, while mounted
+  state: "mounted" | "ready" | "locked" | "stopped" | "unsupported" | "blank";
+  note: string | null;       // why it cannot be mounted
+  remembered: {path: string; readOnly: boolean} | null;
+  suggested: string;         // a destination to offer when nothing is remembered
+};
+```
+
+Mounts are made with `systemd-mount` (`nosuid,nodev,noexec`; `umask=0000` on
+FAT, exFAT and NTFS) and do not survive a restart.
+
 ## Devices
 
 Machines on the local networks, merged by hardware (MAC) address from three

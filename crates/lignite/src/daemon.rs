@@ -47,6 +47,10 @@ pub struct App {
     vendors: Mutex<Option<Arc<crate::oui::Vendors>>>,
     /// When every machine was last looked at for web pages.
     ports_checked: Mutex<u64>,
+    /// Held while a drive is being unlocked, mounted or unmounted, so two
+    /// requests never work on drives at once. In demo mode it also holds the
+    /// invented drives.
+    drives: Mutex<crate::drives::Demo>,
     refreshing: Mutex<bool>,
     /// When releases were last checked, and the newest version found (or why not).
     update_check: Mutex<Option<(u64, Result<String, String>)>>,
@@ -111,6 +115,7 @@ pub async fn run(opts: Options) -> Result<()> {
         scanned: Mutex::new(0),
         vendors: Mutex::new(None),
         ports_checked: Mutex::new(0),
+        drives: Mutex::new(crate::drives::Demo::default()),
         refreshing: Mutex::new(false),
         update_check: Mutex::new(None),
         update_step: Mutex::new(None),
@@ -160,6 +165,10 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/devices/scan", post(devices_scan))
         .route("/api/devices/forget", post(devices_forget))
         .route("/api/devices/ports", post(devices_ports))
+        .route("/api/drives", get(get_drives))
+        .route("/api/drives/mount", post(drives_mount))
+        .route("/api/drives/unmount", post(drives_unmount))
+        .route("/api/drives/arrays", post(drives_arrays))
         .route("/api/tor/status", get(tor_status))
         .route("/api/tor/newnym", post(tor_newnym))
         .fallback(static_asset)
@@ -985,6 +994,81 @@ async fn devices_forget(State(app): State<Arc<App>>, Json(body): Json<ForgetBody
 }
 
 // ---- tor ----------------------------------------------------------------------------
+
+impl From<crate::drives::Problem> for ApiError {
+    fn from(p: crate::drives::Problem) -> Self {
+        use crate::drives::Problem;
+        let (status, code) = match &p {
+            Problem::NotFound(_) => (StatusCode::NOT_FOUND, "gone"),
+            Problem::Refused(_) => (StatusCode::CONFLICT, "refused"),
+            Problem::Passphrase(_) => (StatusCode::UNPROCESSABLE_ENTITY, "passphrase"),
+            Problem::Failed(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed"),
+        };
+        Self(status, json!({ "error": p.message(), "code": code }))
+    }
+}
+
+/// The drives attached to the router, besides its own.
+async fn get_drives(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let volumes = if a.demo { a.drives.lock().unwrap().list() } else { crate::drives::list(&a.sys, false)? };
+        Ok(json!({ "volumes": volumes, "roots": crate::drives::ROOTS }))
+    })
+    .await?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveMount {
+    device: String,
+    #[serde(default)]
+    destination: Option<String>,
+    /// Handed to `cryptsetup` and kept nowhere.
+    #[serde(default)]
+    passphrase: Option<String>,
+    #[serde(default)]
+    read_only: Option<bool>,
+}
+
+async fn drives_mount(State(app): State<Arc<App>>, Json(body): Json<DriveMount>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let req = crate::drives::MountRequest { device: &body.device, destination: body.destination.as_deref(), passphrase: body.passphrase.as_deref(), read_only: body.read_only };
+        let mut demo = a.drives.lock().unwrap();
+        let volume = if a.demo { demo.mount(&req)? } else { crate::drives::mount(&a.sys, false, &req)? };
+        Ok(json!({ "ok": true, "volume": volume }))
+    })
+    .await?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct DriveName {
+    device: String,
+}
+
+async fn drives_unmount(State(app): State<Arc<App>>, Json(body): Json<DriveName>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let mut demo = a.drives.lock().unwrap();
+        let volume = if a.demo { demo.unmount(&body.device)? } else { crate::drives::unmount(&a.sys, false, &body.device)? };
+        Ok(json!({ "ok": true, "volume": volume }))
+    })
+    .await?
+    .map(Json)
+}
+
+/// Starts software RAID arrays that are not running.
+async fn drives_arrays(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let _one_at_a_time = a.drives.lock().unwrap();
+        if !a.demo {
+            crate::drives::start_arrays(&a.sys)?;
+        }
+        Ok(json!({ "ok": true }))
+    })
+    .await?
+    .map(Json)
+}
 
 async fn tor_status(State(app): State<Arc<App>>) -> Api {
     blocking(&app, |a| -> Result<Value, ApiError> {

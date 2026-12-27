@@ -1,4 +1,5 @@
 // Types and a thin fetch wrapper for the Lignite management API (docs/API.md).
+import type { Volume } from './drives';
 
 export type Issue = { severity: 'error' | 'warning'; path: string; message: string };
 
@@ -272,6 +273,10 @@ export const api = {
   ddnsSetSecret: (id: string, secret: string) => post<{ ok: boolean; restarted: boolean }>('/api/ddns/secret', { id, secret }),
   ddnsDeleteSecret: (id: string) => post<{ ok: boolean; removed: boolean }>('/api/ddns/secret/delete', { id }),
   ddnsRefresh: () => post<{ ok: boolean }>('/api/ddns/refresh', {}),
+  drives: () => get<{ volumes: Volume[]; roots: string[] }>('/api/drives'),
+  mountDrive: (device: string, destination: string, passphrase?: string, readOnly?: boolean) => post<{ ok: boolean; volume: Volume }>('/api/drives/mount', { device, destination, passphrase, readOnly }),
+  unmountDrive: (device: string) => post<{ ok: boolean; volume: Volume }>('/api/drives/unmount', { device }),
+  startArrays: () => post<{ ok: boolean }>('/api/drives/arrays', {}),
   mediaStatus: () => get<{ installed: boolean; active: boolean; folders: Array<{ path: string; state: 'ok' | 'missing' | 'unreadable' | 'unknown' }> }>('/api/media/status'),
   mediaRescan: () => post<{ ok: boolean }>('/api/media/rescan', {}),
   s3Status: () => get<{ shares: S3ShareStatus[] }>('/api/s3/status'),

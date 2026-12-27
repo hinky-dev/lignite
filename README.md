@@ -22,6 +22,7 @@ configuration for the ones in Debian and tells them to reload.
 | Device list, Wake-on-LAN | the kernel's neighbour table (`iproute2`), `dnsmasq` leases, the IEEE vendor list (`ieee-data`) | merges and remembers the machines it sees, names their makers, finds their web pages, sends the wake signal |
 | Media server (DLNA) | `minidlna` | generates `minidlna.conf`, opens it on the chosen networks only |
 | Dynamic DNS | `ddclient` | generates `ddclient.conf`, keeps the passwords apart from the configuration |
+| Attached drives | `lsblk`, `cryptsetup` (LUKS), `mdadm`, `systemd-mount` | lists what is plugged in, unlocks and mounts it, remembers where each drive goes |
 | Captive portal | `nftables` set + redirect | serves the splash page, adds clients to the set |
 | Routing through Tor | `tor` (transparent proxy) + `nftables` redirects | generates `torrc` and the redirect and no-leak rules |
 
@@ -302,6 +303,61 @@ behind the generated firewall, plays a television asking who is there, and
 checks that it is answered on the local network and that neither the server
 nor its announcements can be reached or heard upstream.
 
+## Attached drives
+
+**Drives** lists every drive plugged into the router, apart from the one it
+runs from: what it is, whether it is encrypted, which filesystem is on it,
+and where it is mounted. A drive appears within a few seconds of being
+plugged in.
+
+* **Mount** asks for a folder under `/mnt`, `/media` or `/srv`, creates it if
+  needed, and remembers it for that drive. The next time, the folder is
+  already filled in. A folder that has files in it is refused, because
+  mounting over them would hide them.
+* **Encrypted drives** (LUKS1 and LUKS2, made with `cryptsetup`) ask for
+  their passphrase every time. It is handed to `cryptsetup` on its standard
+  input and kept nowhere: not in the configuration, not in what is
+  remembered, not in a log. Unmounting locks the drive again.
+* **RAID.** A hardware RAID enclosure appears as one drive. Two drives that
+  form a Linux software RAID array (`mdadm`) appear as one array, encrypted
+  or not; if the array is not running, **Start array** starts it (installing
+  `mdadm` from Debian the first time).
+* **Filesystems:** ext2/3/4, XFS, Btrfs, F2FS, FAT, exFAT and NTFS. Anything
+  else is named and left alone. Lignite never formats, repairs or changes a
+  drive.
+* Drives are mounted `nosuid,nodev,noexec`: nothing on one can run as a
+  program on the router. FAT, exFAT and NTFS keep no permissions, so every
+  account on the router may read and write them; who reaches them over the
+  network is decided by the file share.
+* To use a drive from other machines, point a file share or a media folder
+  at its folder.
+* **Nothing is mounted again by itself.** After a restart or after unplugging,
+  mount the drive again on the Drives page. Until then its folder is empty,
+  and what a file share writes there lands on the router's own disk.
+* Unmount before unplugging. Unmounting is refused while something has files
+  open on the drive. A drive pulled out while mounted is unmounted by the
+  system.
+
+```
+lignite drives                         list them
+sudo lignite drives mount /dev/sdb1 /mnt/archive
+sudo lignite drives mount /dev/sdb1    where it went last time
+sudo lignite drives unmount /dev/sdb1
+sudo lignite drives start-arrays
+```
+
+The mounting is done with `systemd-mount`, not `mount`: the Lignite service
+has its own view of the file system, and a mount made inside it would be
+invisible to Samba and everything else.
+
+`tests/sandbox/drives.sh` makes drives out of files (plain, LUKS2, FAT,
+blank, and two in an encrypted RAID 1 array) and has Lignite list, unlock,
+mount and unmount them for real, some of it from inside a service confined
+like the Lignite service. It checks what is refused, that a mount made from
+the confined service is there for the rest of the machine, that nothing on a
+drive can run, that a drive in use is not unmounted, and that the passphrase
+is written nowhere.
+
 ## Dynamic DNS
 
 **DNS & blocking → Dynamic DNS** keeps a name pointed at the router as your
@@ -525,6 +581,7 @@ lignite smb-user add NAME      create a file-sharing account
 lignite s3-key set SHARE       store the access key of an S3-backed share
 lignite ddns status            what dynamic DNS last published for each name
 lignite ddns secret NAME       store (or --remove) the password or token of NAME's account
+lignite drives                 list attached drives; mount DEVICE [FOLDER], unmount DEVICE, start-arrays
 ```
 
 `--root DIR` makes any command work on a scratch directory, and `--dry-run`
@@ -612,6 +669,12 @@ adjust details on first boot. Known gaps:
   No-IP are generated from `ddclient` 3.11's documentation and have not been
   tried against the services. The address always comes from the upstream
   port: a router behind another router cannot publish its public address.
+* **Attached drives** have run only in their test, on disk images, not yet
+  with a real drive on a router, and pulling a drive out while it is mounted
+  has not been tried. NTFS is mounted with the kernel's `ntfs3` driver and
+  has not been tried either. Drives are not mounted again after a
+  restart. LVM is not activated; logical volumes that are already active can
+  be mounted. Only arrays `mdadm` can assemble by itself are started.
 * **Web pages on devices** are looked for over IPv4 and on ten usual ports
   only; a device with its page elsewhere is not found. Vendor names need
   Debian's `ieee-data` package.
