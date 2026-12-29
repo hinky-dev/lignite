@@ -128,10 +128,24 @@ def run(client, server):
     open("/proc/sys/net/ipv4/ip_forward", "w").write("1")
     rules = """
 table ip sandbox {
-  chain prerouting { type nat hook prerouting priority -100; iifname "wan0" tcp dport 8443 dnat to %s:9000 }
-  chain postrouting { type nat hook postrouting priority 100; oifname "wan0" masquerade }
-  chain forward { type filter hook forward priority 0; ct state established,related accept; accept }
-  chain input { type filter hook input priority 0; ct state established,related accept; accept }
+  chain prerouting {
+    type nat hook prerouting priority -100;
+    iifname "wan0" tcp dport 8443 dnat to %s:9000
+  }
+  chain postrouting {
+    type nat hook postrouting priority 100;
+    oifname "wan0" masquerade
+  }
+  chain forward {
+    type filter hook forward priority 0;
+    ct state established,related accept
+    accept
+  }
+  chain input {
+    type filter hook input priority 0;
+    ct state established,related accept
+    accept
+  }
 }
 """ % CLIENT
     done = subprocess.run(["nft", "-f", "-"], input=rules, capture_output=True, text=True)
