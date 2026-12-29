@@ -619,6 +619,18 @@ It runs on every push and before every release.
 * **Light, dark or the system's choice.** The switch at the top right pins
   the console to a light or a dark theme, or lets it follow the system, which
   is the default; the choice is kept in the browser.
+* **System → Ports** shows the router's own case in 3D with its sockets on
+  it: USB, network and video. A socket with something in it has a plug
+  standing out of it; a blue insert marks USB 3 and a white one USB 2.0.
+  Click a socket for what is plugged in, the speed it is running at and the
+  speed the socket can do. A drive or network adapter held to USB 2.0 speed
+  in a slow socket is pointed out, with how many faster sockets are free.
+  The picture follows what is plugged in and pulled out as it happens. Where
+  a socket is on the case is rarely known (firmware often does not say, or
+  says the same of every socket), so sockets wait on a shelf in front of the
+  case until you say which face each is on; plug something in to see which
+  one it is. The case is a plain box for now. From a shell: `lignite ports`,
+  or `lignite ports --json`.
 * **Three colour schemes**, chosen under **System → Appearance** and kept in
   the browser as well. *Ember* is wine, cream, sand and two browns, after the
   coal the router is named for; *Glacier* is a teal on pale greys with a

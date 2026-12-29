@@ -7,6 +7,7 @@ import { SCHEME_INFO, SCHEMES } from '../schemes';
 import { bytes, duration } from '../format';
 import { download } from '../ui';
 import { carryOver } from '../plugins';
+import Ports from './Ports';
 import Power from './Power';
 import Software from './Software';
 import SshKeys from './SshKeys';
@@ -83,6 +84,7 @@ export default function System() {
         <div class="health-line"><span>Memory in use</span><b>{status() ? `${bytes((status()!.system.memTotalKb - status()!.system.memAvailableKb) * 1024)} of ${bytes(status()!.system.memTotalKb * 1024)}` : '—'}</b></div>
         <Show when={!session()?.demo}><div class="button-row"><button class="button" onClick={logout}><LogOut size={14} />Log out</button></div></Show>
       </section>
+      <Ports />
       <section class="surface span-2">
         <div class="section-title"><h2>Appearance</h2><span class="tiny-tag">THIS BROWSER</span></div>
         <div class="scheme-grid" role="radiogroup" aria-label="Colour scheme">

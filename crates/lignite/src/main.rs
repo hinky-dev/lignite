@@ -22,6 +22,7 @@ macro_rules! err {
 
 mod apply;
 mod auth;
+mod chassis;
 mod daemon;
 mod ddns;
 mod devices;
@@ -224,6 +225,13 @@ enum Command {
         /// What the DHCP server passes: the action, hardware address, address and name.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// The sockets on the router's case: USB, network and video, what is
+    /// plugged into each and how fast it can go.
+    Ports {
+        /// Print everything as JSON, as the console gets it.
+        #[arg(long)]
+        json: bool,
     },
     /// Drives attached to the router: list them, unlock and mount them.
     Drives {
@@ -633,6 +641,15 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !plugins::os::run_job(&sys, &kind) {
                 bail!("the package manager did not finish; see {}", plugins::os::LOG);
+            }
+            Ok(())
+        }
+        Command::Ports { json } => {
+            let ports = chassis::read(&sys, &chassis::Placements::load(&sys));
+            if json {
+                out!("{}", serde_json::to_string_pretty(&ports)?);
+            } else {
+                out!("{}", chassis::table(&ports).trim_end());
             }
             Ok(())
         }

@@ -50,6 +50,9 @@ pub struct App {
     vendors: Mutex<Option<Arc<crate::oui::Vendors>>>,
     /// When every machine was last looked at for web pages.
     ports_checked: Mutex<u64>,
+    /// Where the administrator has said the case's sockets are. Held while
+    /// that is being changed; in demo mode it is the only copy.
+    placements: Mutex<crate::chassis::Placements>,
     /// Held while a drive is being unlocked, mounted or unmounted, so two
     /// requests never work on drives at once. In demo mode it also holds the
     /// invented drives.
@@ -79,6 +82,7 @@ impl App {
             scanned: Mutex::new(0),
             vendors: Mutex::new(None),
             ports_checked: Mutex::new(0),
+            placements: Mutex::new(Default::default()),
             drives: Mutex::new(crate::drives::Demo::after_restart()),
             refreshing: Mutex::new(false),
             update_check: Mutex::new(None),
@@ -176,6 +180,8 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/update/progress", get(get_update_progress))
         .route("/api/system/power", post(post_power))
         .route("/api/system/accounts", get(get_accounts))
+        .route("/api/system/ports", get(get_system_ports))
+        .route("/api/system/ports/place", post(system_ports_place))
         .route("/api/s3/status", get(s3_status))
         .route("/api/ddns/status", get(ddns_status))
         .route("/api/ddns/secret", post(ddns_set_secret))
@@ -467,7 +473,8 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
 
 /// The live topics a change made through `path` can alter.
 fn topics_touched(path: &str) -> Vec<&'static str> {
-    let groups: [(&str, &[&'static str]); 9] = [
+    let groups: [(&str, &[&'static str]); 10] = [
+        ("/api/system/ports/", &["systemPorts"]),
         ("/api/drives/", &["drives", "shareOwners"]),
         ("/api/devices/", &["devices"]),
         ("/api/portal/", &["portalSessions"]),
@@ -508,6 +515,7 @@ pub(crate) async fn topic(app: &Arc<App>, name: &str) -> Result<Value, (u16, Str
         "plugins" => get_plugins(state).await,
         "pluginStatus" => plugin_statuses(state).await,
         "drives" => get_drives(state).await,
+        "systemPorts" => get_system_ports(state).await,
         "updateProgress" => Ok(get_update_progress(state).await),
         _ => Err(ApiError::new(StatusCode::NOT_FOUND, "There is no such topic.")),
     };
@@ -932,6 +940,54 @@ fn login_accounts(passwd: &str) -> Vec<Value> {
         .collect();
     accounts.sort_by_key(|(uid, name)| (*uid == 0, name.to_string()));
     accounts.into_iter().map(|(uid, name)| json!({ "name": name, "uid": uid })).collect()
+}
+
+/// The sockets on the router's case, as they are now.
+fn system_ports(a: &App) -> crate::chassis::Ports {
+    if a.demo {
+        crate::chassis::demo(&a.placements.lock().unwrap())
+    } else {
+        crate::chassis::read(&a.sys, &crate::chassis::Placements::load(&a.sys))
+    }
+}
+
+async fn get_system_ports(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| json!({ "ports": system_ports(a), "panels": crate::chassis::PANELS })).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct PlaceBody {
+    id: String,
+    /// The face of the case the socket is on, or nothing to forget it.
+    #[serde(default)]
+    panel: Option<String>,
+}
+
+/// Records which face of the case a socket is on.
+async fn system_ports_place(State(app): State<Arc<App>>, Json(body): Json<PlaceBody>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let bad = |message: &str| ApiError::new(StatusCode::BAD_REQUEST, message);
+        let panel = body.panel.as_deref().filter(|p| !p.is_empty());
+        if panel.is_some_and(|p| !crate::chassis::PANELS.contains(&p)) {
+            return Err(bad("A socket is on the front, back, left, right or top of the case."));
+        }
+        let ports = system_ports(a);
+        if !ports.has(&body.id) {
+            return Err(bad("This computer has no such socket."));
+        }
+        let mut held = a.placements.lock().unwrap();
+        if a.demo {
+            held.place(&ports.model, &body.id, panel);
+        } else {
+            let mut placed = crate::chassis::Placements::load(&a.sys);
+            placed.place(&ports.model, &body.id, panel);
+            placed.save(&a.sys).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save where the socket is: {e}")))?;
+            *held = placed;
+        }
+        Ok(json!({ "ok": true, "id": body.id, "panel": panel }))
+    })
+    .await?
+    .map(Json)
 }
 
 /// Restarts or powers off the whole machine, shortly after answering so the

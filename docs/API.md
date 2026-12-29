@@ -123,6 +123,7 @@ A topic is the answer of one `GET` request, under these names:
 | `plugins` | `/api/plugins` |
 | `pluginStatus` | `/api/plugins/status` |
 | `drives` | `/api/drives` |
+| `systemPorts` | `/api/system/ports` |
 | `updateProgress` | `/api/update/progress` |
 
 From the client:
@@ -141,7 +142,8 @@ From the router:
 | `{"closed": "unauthenticated"}` | The session ended; the connection closes after this. |
 
 A topic is worked out only while some connection watches it. `drives` is
-prompted by the kernel's block-device events, `status` by each traffic
+prompted by the kernel's block-device events, `systemPorts` by its USB,
+network-device and display events, `status` by each traffic
 sample, `history` by each half minute it completes, `updateProgress` by each
 step, and every topic by a successful
 `POST` that can change it. The others are looked at every 5 to 10 seconds
@@ -200,6 +202,35 @@ configuration is applied and when a drive is mounted.
 |---|---|---|---|
 | GET | `/api/media/status` | | `{installed, active, folders: [{path, state}]}` — `state`: `ok`, `missing`, `unreadable` (by the account `minidlna`) or `unknown` (not installed yet, or under `/home`, which the service cannot see) |
 | POST | `/api/media/rescan` | | `{ok}` or `409 {error}` — restarts MiniDLNA, which goes through every folder again |
+
+## The sockets on the router's case
+
+Read from what the kernel publishes under `/sys`; nothing is probed. A USB 3
+socket is two kernel ports (one on the controller's USB 2 hub, one on its
+USB 3 hub) and is one socket here. Ports the firmware marks as wired inside
+the case or as leading nowhere are not sockets. Where a socket is on the case
+comes from the administrator (`/var/lib/lignite/ports.json`, with the model
+it was said about), else from the firmware, unless most sockets share the
+firmware's answer, which is then taken to mean "not filled in".
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/system/ports` | | `{ports: {model, usb: UsbSocket[], network: NetSocket[], video: VideoSocket[], internal: UsbDevice[]}, panels: string[]}` |
+| POST | `/api/system/ports/place` | `{id, panel}` | `{ok, id, panel}` — `panel` is one of `panels` (`front`, `back`, `left`, `right`, `top`), or `null` to forget. `400` for a socket this computer does not have |
+
+`UsbSocket`: `{id, ports: string[], maxMbps, panel, placedBy, device}` — `id`
+is the kernel's name for the socket's slower port (`usb1-port3`); `maxMbps`
+is the controller's limit, which is one figure for all its USB 3 ports;
+`placedBy` is `you`, `firmware` or `null`. `UsbDevice`: `{path, name, vendor,
+speedMbps, kind, interfaces: string[], behind: UsbDevice[], fasterElsewhere}`
+— `kind`: `hub`, `storage`, `network`, `wireless`, `camera`, `printer`,
+`keyboard`, `mouse`, `input`, `audio`, `other`; `behind` is what is plugged
+into a hub; `fasterElsewhere` marks a drive or network adapter running at
+USB 2 speed that reports a newer USB version. `NetSocket`: `{id: "net:<name>",
+name, driver, socket, card, speedMbps, up, enabled, panel, placedBy}` —
+`socket` is `rj45`, `sfp` or `null`; radios and USB adapters are not listed
+(an adapter is the `device` of its USB socket). `VideoSocket`: `{id:
+"video:<connector>", kind, connected, panel, placedBy}`.
 
 ## Attached drives
 

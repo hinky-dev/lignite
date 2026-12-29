@@ -1,5 +1,6 @@
 // Types and a thin fetch wrapper for the Lignite management API (docs/API.md).
 import type { Volume } from './drives';
+import type { Ports } from './ports';
 import type { ShareOwner } from './shares';
 
 import type { PluginInfo, PluginState, PluginSummary } from './plugins';
@@ -325,5 +326,7 @@ export const api = {
   pluginsResolve: (config: Config) => post<PluginSummary>('/api/plugins/resolve', { config }),
   /** Accounts on the router a person can log in to: ordinary ones first, root last. */
   accounts: () => get<{ accounts: Array<{ name: string; uid: number }> }>('/api/system/accounts'),
+  systemPorts: () => get<{ ports: Ports; panels: string[] }>('/api/system/ports'),
+  placeSocket: (id: string, panel: string | null) => post<{ ok: boolean }>('/api/system/ports/place', { id, panel }),
   power: (action: 'reboot' | 'poweroff') => post<{ ok: boolean; action: string; scheduled: boolean }>('/api/system/power', { action }),
 };

@@ -8,8 +8,9 @@
 //! Each topic that someone is watching has one task working it out, however
 //! many browser tabs are open; nobody watching, nothing is worked out. What
 //! wakes that task depends on where the data comes from:
-//!   - drives: the kernel's own events, relayed by `udevadm monitor`, so a
-//!     drive appears when it is plugged in;
+//!   - drives, and the sockets on the router's case: the kernel's own
+//!     events, relayed by `udevadm monitor`, so a drive or anything else
+//!     appears when it is plugged in;
 //!   - traffic: the daemon's existing sampling, which pokes the topic after
 //!     each sample; an update's progress: each step, as it starts;
 //!   - anything changed through the API: the request that changed it;
@@ -56,6 +57,9 @@ pub const TOPICS: &[(&str, u64)] = &[
     ("plugins", 30),
     ("pluginStatus", 5),
     ("drives", 5),
+    // The kernel says when something is plugged in or pulled out; a link
+    // coming up on a network socket is not such an event, hence the timer.
+    ("systemPorts", 5),
     // Poked at every step of an update; the page counts the seconds itself.
     ("updateProgress", 10),
 ];
@@ -127,8 +131,12 @@ impl Hub {
 /// Works a topic out whenever it is due or poked, and publishes the result
 /// when it differs from the last one.
 async fn produce(app: Arc<App>, name: &'static str, every: u64, topic: Arc<Topic>) {
-    let events = if name == "drives" { DriveEvents::start(&app, &topic) } else { None };
-    let every = Duration::from_secs(if events.is_some() { DRIVES_FALLBACK_SECS } else { every });
+    let events = match name {
+        "drives" => KernelEvents::start(&app, &topic, &["block"]),
+        "systemPorts" => KernelEvents::start(&app, &topic, &["usb", "net", "drm"]),
+        _ => None,
+    };
+    let every = Duration::from_secs(if events.is_some() && name == "drives" { DRIVES_FALLBACK_SECS } else { every });
     loop {
         let text = message(name, daemon::topic(&app, name).await);
         topic.latest.send_if_modified(|latest| {
@@ -162,17 +170,19 @@ async fn produce(app: Arc<App>, name: &'static str, every: u64, topic: Arc<Topic
     }
 }
 
-/// The kernel's reports of drives coming, going and changing, for as long as
-/// someone is looking at drives.
-struct DriveEvents(std::process::Child);
+/// The kernel's reports of hardware coming, going and changing (drives for
+/// one topic, what is plugged into the case's sockets for another), for as
+/// long as someone is looking at that topic.
+struct KernelEvents(std::process::Child);
 
-impl DriveEvents {
-    fn start(app: &App, topic: &Arc<Topic>) -> Option<Self> {
+impl KernelEvents {
+    fn start(app: &App, topic: &Arc<Topic>, subsystems: &[&str]) -> Option<Self> {
         if app.demo || !app.sys.exec {
             return None;
         }
         let mut child = std::process::Command::new("udevadm")
-            .args(["monitor", "--udev", "--subsystem-match=block"])
+            .args(["monitor", "--udev"])
+            .args(subsystems.iter().map(|s| format!("--subsystem-match={s}")))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -192,7 +202,7 @@ impl DriveEvents {
     }
 }
 
-impl Drop for DriveEvents {
+impl Drop for KernelEvents {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
