@@ -15,6 +15,9 @@
 #   - the passphrase is written nowhere, the destination is remembered, and
 #     the next mount needs no destination;
 #   - a drive in use is not unmounted, and unmounting locks an encrypted one;
+#   - a drive held by a service Lignite runs from it (file sharing) is let go
+#     by stopping that service for the moment of the unmount, and the service
+#     is running again afterwards;
 #   - a RAID array that is not running is said to be, and can be started;
 #   - a drive that came unmounted without being asked is told apart from one
 #     unmounted on purpose, which is what the console's reminder goes by.
@@ -56,6 +59,7 @@ LOOPS=()
 cleanup() {
   local status=$?
   [ -n "$HOLDER" ] && kill "$HOLDER" 2>/dev/null
+  [ -n "${STAND_IN:-}" ] && { systemctl stop smbd.service 2>/dev/null; rm -f /run/systemd/system/smbd.service; systemctl daemon-reload; }
   exec 9<&- 2>/dev/null
   for at in $(findmnt -rn -o TARGET | grep -F "$R/" | sort -r); do systemd-mount --quiet --umount "$at" 2>/dev/null || umount -l "$at" 2>/dev/null; done
   for m in /dev/mapper/lignite-* /dev/mapper/lgt-setup-*; do [ -e "$m" ] && cryptsetup close "$(basename "$m")" 2>/dev/null; done
@@ -190,6 +194,38 @@ refute "and locked" test -e "/dev/mapper/lignite-$LUKS_UUID"
 check "the list shows it locked, and where it went last" vol "$LUKS" 'v["state"]=="locked" and v["filesystem"] is None and v["remembered"]["path"]=="/mnt/vault"'
 check "the next mount asks only for the passphrase" sh -c "printf '%s\n' \"\$1\" | '$LIGNITE' --root '$R' drives --loops mount '$LUKS' --stdin && findmnt -n '$R/mnt/vault'" -- "$PASS"
 check "unmounting locks it again" sh -c "'$LIGNITE' --root '$R' drives --loops unmount '$LUKS' && ! test -e '/dev/mapper/lignite-$LUKS_UUID'"
+
+echo "== a drive that a service Lignite runs has files open on"
+if systemctl cat smbd.service >/dev/null 2>&1; then
+  echo "    note  this machine has a file sharing service of its own; this part is left out so as not to touch it"
+else
+  # A configuration with a share on the drive, and a stand-in for the file
+  # sharing service that sits in the drive's folder, as the real one does
+  # while someone is connected.
+  "$LIGNITE" --root "$R" init --wan lgt-wan0 --lan lgt-lan0 >/dev/null 2>&1
+  python3 -I - "$R/etc/lignite/config.json" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+c["samba"] = {"enabled": True, "workgroup": "HOME", "networks": ["LAN"], "discovery": False,
+              "shares": [{"name": "vault", "path": "/mnt/vault/shared", "comment": "", "readOnly": False, "guest": True, "users": []}]}
+json.dump(c, open(sys.argv[1], "w"))
+PY
+  printf '%s\n' "$PASS" | "$LIGNITE" --root "$R" drives --loops mount "$LUKS" --stdin >/dev/null 2>&1
+  mkdir -p /run/systemd/system
+  printf '[Unit]\nDescription=Stand-in for file sharing (Lignite drives test)\n[Service]\nWorkingDirectory=-%s\nExecStart=/bin/sleep 600\n' "$R/mnt/vault" > /run/systemd/system/smbd.service
+  STAND_IN=1
+  systemctl daemon-reload; systemctl start smbd.service
+  check "a service is running from the drive" sh -c "systemctl is-active --quiet smbd.service && findmnt -n '$R/mnt/vault'"
+  check "Lignite names it as serving a share on the drive" sh -c "'$LIGNITE' --root '$R' drives --loops list --json >/dev/null && '$LIGNITE' --root '$R' services | grep -q 'File sharing .*running .*smbd.service'"
+  "$LIGNITE" --root "$R" drives --loops unmount "$LUKS" > "$WORK/unmount-held.txt" 2>&1
+  check "the drive is unmounted all the same, and Lignite says what it stopped to do so" grep -q "File sharing had files open on it and was stopped for a moment" "$WORK/unmount-held.txt"
+  refute "the drive is gone" findmnt -n "$R/mnt/vault"
+  refute "and locked" test -e "/dev/mapper/lignite-$LUKS_UUID"
+  check "and the service is running again" systemctl is-active --quiet smbd.service
+  check "restarting it by name works, and nothing else can be named" sh -c "'$LIGNITE' --root '$R' services --restart smbd 2>&1 | grep -q 'File sharing was restarted' && ! '$LIGNITE' --root '$R' services --restart cron >/dev/null 2>&1"
+  systemctl stop smbd.service; rm -f /run/systemd/system/smbd.service; systemctl daemon-reload; STAND_IN=
+  [ -s "$WORK/unmount-held.txt" ] && [ "$FAILED" = 1 ] && sed 's/^/            /' "$WORK/unmount-held.txt"
+fi
 
 echo "== a FAT drive, read-only"
 check "it mounts read-only when asked" lignite mount "$FAT" /media/stick --read-only

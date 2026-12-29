@@ -469,3 +469,9 @@ tr.picked-row>td:first-child{box-shadow:inset 3px 0 0 var(--brand)}
 .traffic-credit{margin:0}
 .traffic-credit a{color:var(--link)}
 @media(max-width:1150px){.traffic-page .top-grid{grid-template-columns:1fr}}
+/* The services list on the System page, and the services named beside a drive. */
+.padded-note{margin:0 22px 12px}
+.services-table td:first-child small{display:block;max-width:560px;white-space:normal}
+.services-table td:nth-child(3){font-variant-numeric:tabular-nums;white-space:nowrap}
+.drive-users{display:block;margin-top:5px;max-width:420px;white-space:normal;line-height:1.5}
+.drive-users .text-button{margin-left:4px}

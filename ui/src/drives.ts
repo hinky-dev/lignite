@@ -1,5 +1,6 @@
 // What the Drives page says about a drive. No imports, so the tests can load it directly.
 
+import type { DriveUser } from './services';
 export type DriveState = 'mounted' | 'ready' | 'locked' | 'stopped' | 'unsupported' | 'blank';
 export type Disk = { name: string; model: string; size: number; transport: string | null; removable: boolean };
 export type Volume = {
@@ -18,6 +19,8 @@ export type Volume = {
   label: string | null;
   uuid: string | null;
   mountpoint: string | null;
+  /** The services that serve folders on it while it is mounted. */
+  users?: DriveUser[];
   readOnly: boolean;
   free: number | null;
   state: DriveState;

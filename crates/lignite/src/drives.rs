@@ -129,6 +129,11 @@ pub enum Problem {
 }
 
 impl Problem {
+    /// The drive could not be unmounted because something has files open on it.
+    pub fn in_use(&self) -> bool {
+        matches!(self, Problem::Failed(m) if m.contains("in use"))
+    }
+
     pub fn message(&self) -> &str {
         match self {
             Problem::NotFound(m) | Problem::Refused(m) | Problem::Passphrase(m) | Problem::Failed(m) => m,

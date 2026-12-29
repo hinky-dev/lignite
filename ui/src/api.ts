@@ -2,6 +2,7 @@
 import type { Volume } from './drives';
 import type { Ports } from './ports';
 import type { Summary, TrafficStatus } from './traffic';
+import type { Service } from './services';
 import type { ShareOwner } from './shares';
 
 import type { PluginInfo, PluginState, PluginSummary } from './plugins';
@@ -302,8 +303,10 @@ export const api = {
   ddnsDeleteSecret: (id: string) => post<{ ok: boolean; removed: boolean }>('/api/ddns/secret/delete', { id }),
   ddnsRefresh: () => post<{ ok: boolean }>('/api/ddns/refresh', {}),
   drives: () => get<{ volumes: Volume[]; roots: string[] }>('/api/drives'),
-  mountDrive: (device: string, destination: string, passphrase?: string, readOnly?: boolean) => post<{ ok: boolean; volume: Volume }>('/api/drives/mount', { device, destination, passphrase, readOnly }),
-  unmountDrive: (device: string) => post<{ ok: boolean; volume: Volume }>('/api/drives/unmount', { device }),
+  mountDrive: (device: string, destination: string, passphrase?: string, readOnly?: boolean) => post<{ ok: boolean; volume: Volume; restarted?: string[]; problems?: string[] }>('/api/drives/mount', { device, destination, passphrase, readOnly }),
+  unmountDrive: (device: string) => post<{ ok: boolean; volume: Volume; stopped?: string[] }>('/api/drives/unmount', { device }),
+  /** Restarts the services that serve folders on a mounted drive. */
+  restartDriveUsers: (device: string) => post<{ ok: boolean; restarted: string[]; problems: string[] }>('/api/drives/restart-users', { device }),
   leaveDrive: (device: string) => post<{ ok: boolean; volume: Volume }>('/api/drives/leave', { device }),
   startArrays: () => post<{ ok: boolean }>('/api/drives/arrays', {}),
   shareOwners: () => get<{ owners: ShareOwner[] }>('/api/samba/owners'),
@@ -334,6 +337,8 @@ export const api = {
   trafficStatus: () => get<TrafficStatus>('/api/traffic/status'),
   trafficClear: () => post<{ ok: boolean }>('/api/traffic/clear', {}),
   trafficTables: () => post<{ ok: boolean }>('/api/traffic/tables', {}),
+  services: () => get<{ services: Service[] }>('/api/system/services'),
+  restartService: (unit: string) => post<{ ok: boolean; unit: string; done: string }>('/api/system/services/restart', { unit }),
   systemPorts: () => get<{ ports: Ports; panels: string[] }>('/api/system/ports'),
   placeSocket: (id: string, panel: string | null) => post<{ ok: boolean }>('/api/system/ports/place', { id, panel }),
   power: (action: 'reboot' | 'poweroff') => post<{ ok: boolean; action: string; scheduled: boolean }>('/api/system/power', { action }),

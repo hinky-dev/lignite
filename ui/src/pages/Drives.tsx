@@ -5,6 +5,7 @@ import { message, setPage, toast } from '../store';
 import { actions, destinationProblem, encryptionText, filesystemText, hardware, raidName, startingPoint, type Volume } from '../drives';
 import { bytes } from '../format';
 import { Modal, useLive } from '../ui';
+import { afterMount, afterUnmount, usersSentence } from '../services';
 
 /** A drive whose mount dialog should open as soon as this page shows it: set by the reminder on other pages. */
 export const [mountRequest, setMountRequest] = createSignal<string | null>(null);
@@ -44,7 +45,8 @@ export default function Drives() {
     try {
       const done = await api.mountDrive(m.volume.device, destination, needsPassphrase(m.volume) ? m.passphrase : undefined, m.readOnly);
       setMounting(null);
-      toast(`${done.volume.name} is mounted at ${done.volume.mountpoint}.`);
+      toast(`${done.volume.name} is mounted at ${done.volume.mountpoint}.${afterMount(done.restarted)}`);
+      if (done.problems?.length) setProblem(done.problems.join(' '));
       await live.refresh();
     } catch (err) {
       // A wrong passphrase leaves the dialog open with the field emptied, ready for another try.
@@ -60,8 +62,19 @@ export default function Drives() {
         toast('Asked the router to start the array.');
       } else {
         const done = await api.unmountDrive(v.device);
-        toast(what === 'lock' || done.volume.state === 'locked' ? `${v.name} is ${what === 'lock' ? '' : 'unmounted and '}locked. It is safe to unplug.` : `${v.name} is unmounted. It is safe to unplug.`);
+        toast((what === 'lock' || done.volume.state === 'locked' ? `${v.name} is ${what === 'lock' ? '' : 'unmounted and '}locked. It is safe to unplug.` : `${v.name} is unmounted. It is safe to unplug.`) + afterUnmount(done.stopped));
       }
+      await live.refresh();
+    } catch (err) { setProblem(`${v.name}: ${message(err)}`); } finally { setBusy(''); }
+  }
+
+  /** Restarts what serves folders on a drive: for after it was moved, or when a share looks empty. */
+  async function restartUsers(v: Volume) {
+    setBusy(v.device); setProblem('');
+    try {
+      const done = await api.restartDriveUsers(v.device);
+      toast(`${done.restarted.join(' and ')} ${done.restarted.length === 1 ? 'was' : 'were'} restarted.`);
+      if (done.problems.length) setProblem(done.problems.join(' '));
       await live.refresh();
     } catch (err) { setProblem(`${v.name}: ${message(err)}`); } finally { setBusy(''); }
   }
@@ -94,6 +107,9 @@ export default function Drives() {
                         </>}>
                           <code>{v.mountpoint}</code>
                           <small class="host-address">{[v.free != null ? `${bytes(v.free)} free` : '', v.readOnly ? 'read-only' : ''].filter(Boolean).join(' · ')}</small>
+                          <Show when={v.users?.length}>
+                            <small class="host-address drive-users">{usersSentence(v.users!)} <button class="text-button" disabled={busy() === v.device} onClick={() => restartUsers(v)}>Restart {v.users!.length === 1 ? 'it' : 'them'}</button></small>
+                          </Show>
                         </Show>
                       </td>
                       <td class="row-actions">
@@ -123,7 +139,8 @@ export default function Drives() {
           <li><b>Mounting makes the drive a folder on the router.</b> To reach it from other machines, point a file share or a media folder at that folder on the <button class="text-button" onClick={() => setPage('File sharing')}>File sharing</button> page.</li>
           <li><b>The folder is remembered, the passphrase is not.</b> Next time the drive is offered the same folder. An encrypted drive asks for its passphrase every time; the router hands it to the drive’s encryption and keeps no copy.</li>
           <li><b>Drives are not mounted again by themselves.</b> After the router restarts, or after a drive has been unplugged, it stays unmounted until you mount it here, and every page of the console says so. Until then its folder is empty, and file shares pointed into it have nothing to serve.</li>
-          <li><b>Unmount before unplugging.</b> Unmounting finishes what is being written and locks an encrypted drive again. It is refused while a file share or the media server has files open on it.</li>
+          <li><b>Unmount before unplugging.</b> Unmounting finishes what is being written and locks an encrypted drive again. If file sharing or the media server has files open on it, they are stopped for the moment of the unmount and started again. It is refused while anything else on the router has files open on it.</li>
+          <li><b>What serves a drive starts afresh with it.</b> Mounting a drive restarts file sharing or the media server if they serve folders on it, so that they see the drive and not the empty folder that was there before. The same can be done by hand, here or under Services on the System page.</li>
           <li><b>Nothing on a drive can run on the router.</b> Drives are mounted so that programs on them cannot be started here. Drives formatted as FAT, exFAT or NTFS keep no permissions of their own, so who may read and write is decided by the file share.</li>
         </ul>
       </section>

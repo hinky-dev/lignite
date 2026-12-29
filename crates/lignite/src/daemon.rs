@@ -53,6 +53,9 @@ pub struct App {
     /// Where the administrator has said the case's sockets are. Held while
     /// that is being changed; in demo mode it is the only copy.
     placements: Mutex<crate::chassis::Placements>,
+    /// When the service started, and in demo mode what was "restarted" there and when.
+    started: u64,
+    demo_restarts: Mutex<std::collections::HashMap<String, u64>>,
     /// Held while a drive is being unlocked, mounted or unmounted, so two
     /// requests never work on drives at once. In demo mode it also holds the
     /// invented drives.
@@ -85,6 +88,8 @@ impl App {
             vendors: Mutex::new(None),
             ports_checked: Mutex::new(0),
             placements: Mutex::new(Default::default()),
+            started: now(),
+            demo_restarts: Mutex::new(Default::default()),
             drives: Mutex::new(crate::drives::Demo::after_restart()),
             refreshing: Mutex::new(false),
             update_check: Mutex::new(None),
@@ -183,6 +188,9 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/update/progress", get(get_update_progress))
         .route("/api/system/power", post(post_power))
         .route("/api/system/accounts", get(get_accounts))
+        .route("/api/system/services", get(get_services))
+        .route("/api/system/services/restart", post(services_restart))
+        .route("/api/drives/restart-users", post(drives_restart_users))
         .route("/api/system/ports", get(get_system_ports))
         .route("/api/system/ports/place", post(system_ports_place))
         .route("/api/s3/status", get(s3_status))
@@ -260,6 +268,13 @@ async fn startup(app: &Arc<App>) -> Result<()> {
             // The demo shows a week of invented connections, so its switch for recording them is on.
             let mut demo = Config::demo();
             demo.traffic.enabled = true;
+            // A share and a media folder on the demo's drive, so that mounting it shows what restarts.
+            demo.samba.enabled = true;
+            demo.samba.networks = vec!["LAN".into()];
+            demo.samba.shares = serde_json::from_value(json!([{ "name": "archive", "path": "/mnt/archive/shared", "comment": "", "readOnly": false, "guest": true, "users": [] }])).unwrap_or_default();
+            demo.media.enabled = true;
+            demo.media.networks = vec!["LAN".into()];
+            demo.media.folders = serde_json::from_value(json!([{ "path": "/mnt/archive/films", "kind": "video" }])).unwrap_or_default();
             apply::apply(sys, &demo, None).context("writing the demo configuration")?;
         }
         if !task.demo && !auth::password_is_set(sys) {
@@ -504,10 +519,11 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
 
 /// The live topics a change made through `path` can alter.
 fn topics_touched(path: &str) -> Vec<&'static str> {
-    let groups: [(&str, &[&'static str]); 11] = [
+    let groups: [(&str, &[&'static str]); 12] = [
+        ("/api/system/services/", &["services"]),
         ("/api/traffic/", &["trafficStatus"]),
         ("/api/system/ports/", &["systemPorts"]),
-        ("/api/drives/", &["drives", "shareOwners"]),
+        ("/api/drives/", &["drives", "shareOwners", "services"]),
         ("/api/devices/", &["devices"]),
         ("/api/portal/", &["portalSessions"]),
         ("/api/s3/", &["s3Status"]),
@@ -548,6 +564,7 @@ pub(crate) async fn topic(app: &Arc<App>, name: &str) -> Result<Value, (u16, Str
         "pluginStatus" => plugin_statuses(state).await,
         "drives" => get_drives(state).await,
         "systemPorts" => get_system_ports(state).await,
+        "services" => get_services(state).await,
         "trafficStatus" => traffic_status(state).await,
         "updateProgress" => Ok(get_update_progress(state).await),
         _ => Err(ApiError::new(StatusCode::NOT_FOUND, "There is no such topic.")),
@@ -1038,6 +1055,73 @@ async fn traffic_tables(State(app): State<Arc<App>>) -> Api {
     .map(Json)
 }
 
+/// The services Lignite runs on this router, with the state of each.
+async fn get_services(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        let services = if a.demo {
+            crate::services::demo(&lignite_core::plugin::Resolved::without_plugins(&cfg), a.started, &a.demo_restarts.lock().unwrap())
+        } else {
+            crate::services::list(&a.sys, &crate::plugins::resolve(&a.sys, &cfg))
+        };
+        Ok(json!({ "services": services }))
+    })
+    .await?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct UnitBody {
+    unit: String,
+}
+
+/// Restarts one of the services Lignite runs. Any other name is refused.
+async fn services_restart(State(app): State<Arc<App>>, Json(body): Json<UnitBody>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        if a.demo {
+            let resolved = lignite_core::plugin::Resolved::without_plugins(&cfg);
+            let Some(service) = crate::services::in_use(&resolved).into_iter().find(|m| m.unit == body.unit) else {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, "Lignite does not run a service of that name on this router."));
+            };
+            a.demo_restarts.lock().unwrap().insert(service.unit.clone(), now());
+            let did = if service.how == crate::services::How::ReloadFirewall { "reloaded" } else { "restarted" };
+            return Ok(json!({ "ok": true, "unit": service.unit, "done": format!("{} was {did} (in the demo, nothing really was).", service.name) }));
+        }
+        let resolved = crate::plugins::resolve(&a.sys, &cfg);
+        match crate::services::restart(&a.sys, &resolved, &body.unit) {
+            Ok(done) => Ok(json!({ "ok": true, "unit": body.unit, "done": done })),
+            Err(problem) if problem.contains("does not run a service of that name") => Err(ApiError::new(StatusCode::BAD_REQUEST, problem)),
+            Err(problem) => Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, problem)),
+        }
+    })
+    .await?
+    .map(Json)
+}
+
+/// Restarts the services that serve folders on a mounted drive.
+async fn drives_restart_users(State(app): State<Arc<App>>, Json(body): Json<DriveName>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let bad = |message: &str| ApiError::new(StatusCode::BAD_REQUEST, message);
+        let volumes = if a.demo { a.drives.lock().unwrap().list() } else { crate::drives::list(&a.sys, false)? };
+        let at = volumes.iter().find(|v| v.device == body.device).ok_or_else(|| bad("No such drive is attached."))?.mountpoint.clone().ok_or_else(|| bad("It is not mounted."))?;
+        let cfg = apply::load_config(&a.sys).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        if a.demo {
+            let users = crate::services::using(&lignite_core::plugin::Resolved::without_plugins(&cfg), &at);
+            let mut noted = a.demo_restarts.lock().unwrap();
+            let restarted: Vec<String> = users.into_iter().map(|u| { noted.insert(u.unit, now()); u.name }).collect();
+            return Ok(json!({ "ok": true, "restarted": restarted, "problems": [] }));
+        }
+        let (restarted, problems) = crate::services::restart_using(&a.sys, &crate::plugins::resolve(&a.sys, &cfg), &at);
+        if restarted.is_empty() && !problems.is_empty() {
+            return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, problems.join(" ")));
+        }
+        Ok(json!({ "ok": true, "restarted": restarted, "problems": problems }))
+    })
+    .await?
+    .map(Json)
+}
+
 /// The sockets on the router's case, as they are now.
 fn system_ports(a: &App) -> crate::chassis::Ports {
     if a.demo {
@@ -1320,6 +1404,21 @@ impl From<crate::drives::Problem> for ApiError {
 async fn get_drives(State(app): State<Arc<App>>) -> Api {
     blocking(&app, |a| -> Result<Value, ApiError> {
         let volumes = if a.demo { a.drives.lock().unwrap().list() } else { crate::drives::list(&a.sys, false)? };
+        // Beside each mounted drive: the services that serve folders on it.
+        let cfg = apply::load_config(&a.sys).ok();
+        let resolved = cfg.as_ref().map(|c| if a.demo { lignite_core::plugin::Resolved::without_plugins(c) } else { crate::plugins::resolve(&a.sys, c) });
+        let volumes: Vec<Value> = volumes
+            .iter()
+            .map(|v| {
+                let mut row = json!(v);
+                let users = match (&resolved, &v.mountpoint) {
+                    (Some(r), Some(at)) => crate::services::using(r, at),
+                    _ => vec![],
+                };
+                row["users"] = json!(users);
+                row
+            })
+            .collect();
         Ok(json!({ "volumes": volumes, "roots": crate::drives::ROOTS }))
     })
     .await?
@@ -1344,13 +1443,24 @@ async fn drives_mount(State(app): State<Arc<App>>, Json(body): Json<DriveMount>)
         let req = crate::drives::MountRequest { device: &body.device, destination: body.destination.as_deref(), passphrase: body.passphrase.as_deref(), read_only: body.read_only };
         let mut demo = a.drives.lock().unwrap();
         let volume = if a.demo { demo.mount(&req)? } else { crate::drives::mount(&a.sys, false, &req)? };
-        // A share on it that acts as its folder's owner can now see who that is.
-        if !a.demo && apply::load_state(&a.sys).applied {
-            if let Ok(cfg) = apply::load_config(&a.sys) {
+        // A share on it that acts as its folder's owner can now see who that is,
+        // and what serves folders on it starts afresh, to see the drive and not what was under it.
+        let (mut restarted, mut problems) = (vec![], vec![]);
+        if let Ok(cfg) = apply::load_config(&a.sys) {
+            let at = volume.mountpoint.clone().unwrap_or_default();
+            if a.demo {
+                let users = crate::services::using(&lignite_core::plugin::Resolved::without_plugins(&cfg), &at);
+                let mut noted = a.demo_restarts.lock().unwrap();
+                for user in users {
+                    noted.insert(user.unit, now());
+                    restarted.push(user.name);
+                }
+            } else if apply::load_state(&a.sys).applied {
                 crate::shares::refresh(&a.sys, &cfg);
+                (restarted, problems) = crate::services::restart_using(&a.sys, &crate::plugins::resolve(&a.sys, &cfg), &at);
             }
         }
-        Ok(json!({ "ok": true, "volume": volume }))
+        Ok(json!({ "ok": true, "volume": volume, "restarted": restarted, "problems": problems }))
     })
     .await?
     .map(Json)
@@ -1364,8 +1474,16 @@ struct DriveName {
 async fn drives_unmount(State(app): State<Arc<App>>, Json(body): Json<DriveName>) -> Api {
     blocking(&app, move |a| -> Result<Value, ApiError> {
         let mut demo = a.drives.lock().unwrap();
-        let volume = if a.demo { demo.unmount(&body.device)? } else { crate::drives::unmount(&a.sys, false, &body.device)? };
-        Ok(json!({ "ok": true, "volume": volume }))
+        // A drive that File sharing or the media server has files open on is let go by stopping them for a moment.
+        let (volume, stopped) = if a.demo {
+            (demo.unmount(&body.device)?, vec![])
+        } else {
+            match apply::load_config(&a.sys) {
+                Ok(cfg) => crate::services::unmount(&a.sys, &crate::plugins::resolve(&a.sys, &cfg), false, &body.device)?,
+                Err(_) => (crate::drives::unmount(&a.sys, false, &body.device)?, vec![]),
+            }
+        };
+        Ok(json!({ "ok": true, "volume": volume, "stopped": stopped }))
     })
     .await?
     .map(Json)

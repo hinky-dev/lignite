@@ -239,6 +239,27 @@ pub fn reactivate(sys: &Sys) -> Result<Vec<String>> {
     Ok(log)
 }
 
+/// Loads the firewall's rules again, complete with what is only known while
+/// running, as applying does. For the console's "reload" of the firewall.
+pub fn reload_firewall(sys: &Sys) -> Result<()> {
+    let _guard = lock(sys)?;
+    let cfg = load_config(sys)?;
+    let resolved = plugins::resolve(sys, &cfg);
+    let issues = validate(&resolved);
+    if has_errors(&issues) {
+        return Err(Invalid(issues).into());
+    }
+    if !sys.exec {
+        return Ok(());
+    }
+    let mut log = vec![];
+    if load_live_ruleset(sys, &resolved, &mut log) {
+        Ok(())
+    } else {
+        bail!("{}", log.join("; "))
+    }
+}
+
 // ---- checks before anything is touched --------------------------------------
 
 fn precheck(sys: &Sys, cfg: &Resolved) -> Result<()> {

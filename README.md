@@ -544,9 +544,17 @@ reports it, and the router tells the open page.
   reminder; a drive you unmounted yourself is never reminded about. Until it
   is mounted its folder is empty and belongs to root, so shares pointed into
   it show nothing and take no files.
-* Unmount before unplugging. Unmounting is refused while something has files
-  open on the drive. A drive pulled out while mounted is unmounted by the
-  system.
+* Unmount before unplugging. If file sharing or the media server has files
+  open on the drive, Lignite stops them for the moment of the unmount and
+  starts them again, and says so. Unmounting is still refused while anything
+  else on the router has files open on it. A drive pulled out while mounted
+  is unmounted by the system.
+* What serves folders on a drive starts afresh with it: mounting restarts
+  file sharing or the media server if a share or media folder is on the
+  drive, so that they see the drive and not the empty folder that was there
+  before. Beside a mounted drive the page names those services, with a
+  button to restart them by hand, for a drive that was moved to another
+  socket or a share that looks empty.
 
 ```
 lignite drives                         list them
@@ -566,8 +574,9 @@ blank, and two in an encrypted RAID 1 array) and has Lignite list, unlock,
 mount and unmount them for real, some of it from inside a service confined
 like the Lignite service. It checks what is refused, that a mount made from
 the confined service is there for the rest of the machine, that nothing on a
-drive can run, that a drive in use is not unmounted, and that the passphrase
-is written nowhere.
+drive can run, that a drive in use is not unmounted, that one held by the file
+sharing service is let go by stopping that service for a moment, and that
+the passphrase is written nowhere.
 
 ## Dynamic DNS
 
@@ -681,6 +690,17 @@ It runs on every push and before every release.
   the processor is in a deep idle state, which shows as `rx_missed_errors`
   in `ip -s link`.
 * **System → Power** restarts or powers off the router.
+* **System → Services** lists the services Lignite runs on this router and
+  has in use (the firewall, DNS and DHCP, the resolver, file sharing, the
+  media server, intrusion detection, plugins' services and so on), each with
+  whether it is running and for how long, and a button to restart it. A
+  service that has failed or stopped is named at the top. Where a restart
+  interrupts something (names stop resolving for a second, open files on
+  shares are closed) the console says what and asks first. The firewall is
+  reloaded, not restarted: its rules are loaded again in one step and
+  connections carry on. Only the services on the list can be restarted.
+  From a shell: `lignite services`, and `sudo lignite services --restart
+  smbd`.
 * **Light, dark or the system's choice.** The switch at the top right pins
   the console to a light or a dark theme, or lets it follow the system, which
   is the default; the choice is kept in the browser.
@@ -908,6 +928,8 @@ lignite apply [FILE]           activate, then wait for confirmation
 lignite confirm | rollback
 lignite update [--check]       update Lignite itself, or only look for a newer release
 lignite os [check|upgrade]     the operating system underneath, and its package updates
+lignite services [--restart UNIT]
+                               the services Lignite runs: state, running since; restart one
 lignite traffic [--hours N] [--device X]
                                the history of connections: busiest machines, countries, sites
 lignite passwd                 set the console password

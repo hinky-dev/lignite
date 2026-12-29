@@ -125,6 +125,7 @@ A topic is the answer of one `GET` request, under these names:
 | `drives` | `/api/drives` |
 | `systemPorts` | `/api/system/ports` |
 | `trafficStatus` | `/api/traffic/status` |
+| `services` | `/api/system/services` |
 | `updateProgress` | `/api/update/progress` |
 
 From the client:
@@ -232,6 +233,16 @@ remote, port, proto, dir, network, name, site, country, owner, ownerName,
 bytesOut, bytesIn}` — newest first, open connections before the rest;
 `port` is the port that was connected to and `proto` the IP protocol number.
 
+## Services
+
+The services Lignite runs on this router and has in use. Nothing else can be
+named.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/system/services` | | `{services: [{unit, name, what, state, since, caution, action}]}` — `state`: `running`, `starting`, `stopped`, `failed` or `missing` (the system has no such unit); `since`: when it last started, in seconds since 1970, while running; `caution`: what a restart interrupts, when that is worth asking about first; `action`: `restart`, or `reload` for the firewall |
+| POST | `/api/system/services/restart` | `{unit}` | `{ok, unit, done}` — `400` for a unit that is not on the list, `500 {error}` when the system could not restart it. The firewall's rules are loaded again as applying does it. Restarting `lignite.service` answers first and then ends the connection |
+
 ## The sockets on the router's case
 
 Read from what the kernel publishes under `/sys`; nothing is probed. A USB 3
@@ -271,9 +282,10 @@ and stored nowhere.
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/drives` | | `{volumes: Volume[], roots: string[]}` — `roots`: the folders a drive may be mounted under |
-| POST | `/api/drives/mount` | `{device, destination?, passphrase?, readOnly?}` | `{ok, volume}` — unlocks first when the volume is locked. `destination` and `readOnly` default to what is remembered. Errors carry `{error, code}`: `404 gone` (no such drive), `409 refused` (already mounted, nothing mountable on it, destination outside `roots`, in use as a mount point, or a folder with files in it), `422 passphrase` (needed, or wrong), `500 failed` (the system said no; a volume unlocked by this request is locked again) |
-| POST | `/api/drives/unmount` | `{device}` | `{ok, volume}` — unmounts, and locks again what Lignite unlocked; also locks a volume that is unlocked and not mounted. `500 failed` while something has files open on it |
+| GET | `/api/drives` | | `{volumes: Volume[], roots: string[]}` — `roots`: the folders a drive may be mounted under. A mounted volume's `users` are the services with a share or media folder on it: `[{unit, name, because: string[]}]` |
+| POST | `/api/drives/mount` | `{device, destination?, passphrase?, readOnly?}` | `{ok, volume, restarted: string[], problems: string[]}` — unlocks first when the volume is locked. `destination` and `readOnly` default to what is remembered. Errors carry `{error, code}`: `404 gone` (no such drive), `409 refused` (already mounted, nothing mountable on it, destination outside `roots`, in use as a mount point, or a folder with files in it), `422 passphrase` (needed, or wrong), `500 failed` (the system said no; a volume unlocked by this request is locked again) | The services that serve folders on it are restarted; `restarted` names them
+| POST | `/api/drives/unmount` | `{device}` | `{ok, volume, stopped: string[]}` — unmounts, and locks again what Lignite unlocked; also locks a volume that is unlocked and not mounted. When file sharing or the media server has files open on it they are stopped for the unmount and started again; `stopped` names them. `500 failed` while anything else has files open on it |
+| POST | `/api/drives/restart-users` | `{device}` | `{ok, restarted: string[], problems: string[]}` — restarts the services that serve folders on a mounted drive (`users` in its `Volume`) |
 | POST | `/api/drives/leave` | `{device}` | `{ok, volume}` — stops expecting the drive to be mounted (`remembered.mounted` becomes false), which ends the console's reminder. The folder stays remembered. |
 | POST | `/api/drives/arrays` | | `{ok}` — starts software RAID arrays that are not running (`mdadm --assemble --scan`), installing `mdadm` from Debian first if needed |
 

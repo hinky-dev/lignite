@@ -36,6 +36,7 @@ mod nic;
 mod oui;
 mod plugins;
 mod portal;
+mod services;
 mod s3;
 mod shares;
 mod sys;
@@ -242,6 +243,12 @@ enum Command {
         /// Print everything as JSON, as the console gets it.
         #[arg(long)]
         json: bool,
+    },
+    /// The services Lignite runs here: whether each is running and since when.
+    Services {
+        /// Restart this one (its unit name, as listed), then show the list.
+        #[arg(long)]
+        restart: Option<String>,
     },
     /// The sockets on the router's case: USB, network and video, what is
     /// plugged into each and how fast it can go.
@@ -709,6 +716,20 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Services { restart } => {
+            let cfg = apply::load_config(&sys)?;
+            let resolved = plugins::resolve(&sys, &cfg);
+            if let Some(unit) = restart {
+                require_root(&sys)?;
+                let unit = if unit.contains('.') { unit } else { format!("{unit}.service") };
+                match services::restart(&sys, &resolved, &unit) {
+                    Ok(done) => err!("{done}"),
+                    Err(problem) => bail!("{problem}"),
+                }
+            }
+            out!("{}", services::table(&services::list(&sys, &resolved), sys::now()).trim_end());
+            Ok(())
+        }
         Command::Ports { json } => {
             let ports = chassis::read(&sys, &chassis::Placements::load(&sys));
             if json {
@@ -907,17 +928,31 @@ fn run(cli: Cli) -> Result<()> {
                     };
                     let v = drives::mount(&sys, loops, &drives::MountRequest { device: &device, destination: destination.as_deref(), passphrase: passphrase.as_deref(), read_only: read_only.then_some(true) })?;
                     out!("Mounted {} at {}.", v.device, v.mountpoint.as_deref().unwrap_or("?"));
-                    // A share on it that acts as its folder's owner can now see who that is.
+                    // A share on it that acts as its folder's owner can now see who that is,
+                    // and what serves folders on it starts afresh, to see the drive and not what was under it.
                     if let Ok(cfg) = apply::load_config(&sys) {
                         if apply::load_state(&sys).applied {
                             shares::refresh(&sys, &cfg);
+                            let (restarted, problems) = services::restart_using(&sys, &plugins::resolve(&sys, &cfg), v.mountpoint.as_deref().unwrap_or(""));
+                            if !restarted.is_empty() {
+                                out!("Restarted {}, which {} folders on it.", restarted.join(" and "), if restarted.len() == 1 { "serves" } else { "serve" });
+                            }
+                            for problem in problems {
+                                err!("{problem}");
+                            }
                         }
                     }
                 }
                 DrivesCommand::Unmount { device } => {
                     require_root(&sys)?;
-                    let v = drives::unmount(&sys, loops, &device)?;
+                    let (v, stopped) = match apply::load_config(&sys) {
+                        Ok(cfg) => services::unmount(&sys, &plugins::resolve(&sys, &cfg), loops, &device)?,
+                        Err(_) => (drives::unmount(&sys, loops, &device)?, vec![]),
+                    };
                     out!("{}", if v.state == drives::State::Locked { "Unmounted and locked." } else { "Unmounted." });
+                    if !stopped.is_empty() {
+                        out!("{} had files open on it and {} stopped for a moment to let it go.", stopped.join(" and "), if stopped.len() == 1 { "was" } else { "were" });
+                    }
                 }
                 DrivesCommand::Leave { device } => {
                     require_root(&sys)?;
