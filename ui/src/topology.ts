@@ -14,9 +14,9 @@ export const starterHosts: Host[] = [
   { id: 'workstation', name: 'Workstation', address: '192.168.10.30', zone: 'LAN', mac: null, position: [6, 0.4, -3] },
 ];
 
-// The ring colours of the IceCube surface-array map, less the lime and red that mean allowed and blocked.
-// They are bright because the map they are drawn on is dark in either theme.
-const palette = ['#ff9700', '#9bc1fb', '#bb2eff', '#f1ff08', '#8f7cff', '#ff6f91'];
+// Sand, cream and a lightened wine from the console's own colours, with cooler ones between them so that
+// neighbours can be told apart. They are light because the map they are drawn on is dark in either theme.
+const palette = ['#dcab6b', '#7fc4e8', '#c4506a', '#ffffb3', '#b89ad6', '#6fb3a8'];
 export function zoneColor(index: number) {
   return palette[((index % palette.length) + palette.length) % palette.length];
 }

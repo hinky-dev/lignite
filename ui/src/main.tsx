@@ -114,7 +114,7 @@ function Login() {
   return (
     <div class="login-screen">
       <section class="modal login-card" aria-labelledby="login-title">
-        <div class="login-brand"><span class="brand-mark">◈</span> lignite</div>
+        <div class="login-brand"><span class="brand-mark">◈</span> <span class="brand-word">lignite</span></div>
         <h2 id="login-title">Sign in to {session()?.hostname || 'your router'}</h2>
         <p>Use the administrator password that was set when Lignite was installed.</p>
         <form onSubmit={submit}>
@@ -132,7 +132,7 @@ function Unreachable() {
   return (
     <div class="login-screen">
       <section class="modal login-card" role="alert">
-        <div class="login-brand"><span class="brand-mark">◈</span> lignite</div>
+        <div class="login-brand"><span class="brand-mark">◈</span> <span class="brand-word">lignite</span></div>
         <h2>Can’t reach the router</h2>
         <p>{loadError()}</p>
         <div class="modal-actions"><button class="button primary" onClick={boot}><RotateCcw size={14} />Try again</button></div>
@@ -206,7 +206,7 @@ function Console() {
   return (
     <div class="app">
       <aside class="sidebar">
-        <a class="brand" href="#" onClick={e => { e.preventDefault(); go('Overview'); }}><span class="brand-mark">◈</span> lignite</a>
+        <a class="brand" href="#" onClick={e => { e.preventDefault(); go('Overview'); }}><span class="brand-mark">◈</span> <span class="brand-word">lignite</span></a>
         <div class="workspace"><div class="device-icon"><Shield size={19} /></div><div><strong>{routerName()}</strong><small><i classList={{ amber: !meta().applied || !!confirming() }} /> {applyState()}</small></div><ChevronRight size={15} /></div>
         <div class="nav-label">WORKSPACE</div>
         <nav>{branch(nav().workspace)}</nav>

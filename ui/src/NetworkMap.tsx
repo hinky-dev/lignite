@@ -14,8 +14,8 @@ import { kindName } from './devices';
 /** A predicted connection to point out: the rule that decides it, or none for the default block. */
 export type Trace = { source: string; destination: string; rule?: string };
 
-// Lime and red from the same rings the network colours come from: allowed, and blocked.
-const ALLOW = '#60ff00', BLOCK = '#ff0000';
+// Allowed, and blocked: the two colours on the map that say something, kept apart from the networks' own.
+const ALLOW = '#8fe36b', BLOCK = '#ff3b30';
 
 /** The solid for a machine's shape, standing on the ground. */
 function solid(shape: NodeShape): THREE.BufferGeometry {
@@ -130,7 +130,7 @@ export default function NetworkMap(props: {
   const endpointAt = (x: number, y: number): string | undefined => pointerRay(x, y).intersectObjects(pickable)[0]?.object.userData.endpoint;
 
   onMount(() => {
-    scene = new THREE.Scene(); scene.background = new THREE.Color('#131218');
+    scene = new THREE.Scene(); scene.background = new THREE.Color('#15100c');
     camera = new THREE.PerspectiveCamera(42, 1, 0.1, 400); camera.position.set(0, 15, 17);
     try { renderer = new THREE.WebGLRenderer({ antialias: true }); } catch { setFailed(true); return; }
     const gl = renderer;
@@ -138,9 +138,9 @@ export default function NetworkMap(props: {
     gl.domElement.setAttribute('aria-label', 'Network map. Drag to orbit, scroll to zoom. Networks can also be selected with the buttons on the map; devices and rules are listed in the tables on this page.');
     controls = new OrbitControls(camera, gl.domElement); controls.enableDamping = true; controls.minDistance = 6; controls.maxPolarAngle = Math.PI / 2.3;
     controls.addEventListener('start', () => { moved = true; });
-    scene.add(new THREE.AmbientLight('#e4e2f0', 2.5));
+    scene.add(new THREE.AmbientLight('#f0e6d6', 2.5));
     const light = new THREE.DirectionalLight('#fff2d8', 3); light.position.set(3, 12, 5); scene.add(light);
-    const grid = new THREE.GridHelper(160, 160, '#2f2c3d', '#211f2b'); grid.position.y = -0.06; scene.add(grid);
+    const grid = new THREE.GridHelper(160, 160, '#33291f', '#231b14'); grid.position.y = -0.06; scene.add(grid);
     objects = new THREE.Group(); scene.add(objects);
 
     let framed = false;
@@ -234,12 +234,12 @@ export default function NetworkMap(props: {
 
     if (showAny()) {
       const lit = props.selected === 'zone:Any';
-      const ring = add(new THREE.Mesh(new THREE.RingGeometry(ANY_RADIUS - 0.22, ANY_RADIUS + 0.22, 64), new THREE.MeshBasicMaterial({ color: '#d3d1de', transparent: true, opacity: lit ? 0.5 : 0.16, side: THREE.DoubleSide, depthWrite: false })));
+      const ring = add(new THREE.Mesh(new THREE.RingGeometry(ANY_RADIUS - 0.22, ANY_RADIUS + 0.22, 64), new THREE.MeshBasicMaterial({ color: '#d9cdb8', transparent: true, opacity: lit ? 0.5 : 0.16, side: THREE.DoubleSide, depthWrite: false })));
       ring.rotation.x = -Math.PI / 2; ring.position.y = 0.02; ring.userData.endpoint = 'zone:Any'; pickable.push(ring);
     }
 
     // The router: the one machine every network meets at.
-    const router = add(new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 0.6, 6), new THREE.MeshStandardMaterial({ color: '#e8e7ef', metalness: 0.35, roughness: 0.45 })));
+    const router = add(new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 0.6, 6), new THREE.MeshStandardMaterial({ color: '#f3ead8', metalness: 0.35, roughness: 0.45 })));
     router.position.set(0, 0.33, 0); router.userData.hover = 'router'; hoverable.push(router);
 
     for (const n of props.nodes) {
@@ -250,7 +250,7 @@ export default function NetworkMap(props: {
       // Solid: online. A faint outline: seen before, not there now. Greyed: configured, never observed.
       const material = n.state === 'offline'
         ? new THREE.MeshStandardMaterial({ color, transparent: true, opacity: picked ? 0.5 : 0.2, depthWrite: false })
-        : new THREE.MeshStandardMaterial({ color: n.state === 'unseen' ? color.clone().lerp(new THREE.Color('#7d7b88'), 0.7) : color, emissive: picked ? '#3a2f66' : '#000000', roughness: 0.5 });
+        : new THREE.MeshStandardMaterial({ color: n.state === 'unseen' ? color.clone().lerp(new THREE.Color('#857a6c'), 0.7) : color, emissive: picked ? '#5a2a1c' : '#000000', roughness: 0.5 });
       const mesh = add(new THREE.Mesh(box, material));
       mesh.position.set(p[0], NODE_BASE + shape.h / 2, p[2]); mesh.userData.endpoint = n.id; mesh.userData.hover = n.id;
       if (picked) mesh.scale.setScalar(1.2);
@@ -260,7 +260,7 @@ export default function NetworkMap(props: {
         outline.position.copy(mesh.position); outline.scale.copy(mesh.scale);
       }
       if (picked) {
-        const mark = add(new THREE.Mesh(new THREE.RingGeometry(0.62, 0.7, 40), new THREE.MeshBasicMaterial({ color: '#ffffff', side: THREE.DoubleSide })));
+        const mark = add(new THREE.Mesh(new THREE.RingGeometry(0.62, 0.7, 40), new THREE.MeshBasicMaterial({ color: '#ffffb3', side: THREE.DoubleSide })));
         mark.rotation.x = -Math.PI / 2; mark.position.set(p[0], 0.03, p[2]);
       }
     }
