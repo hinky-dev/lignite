@@ -1,5 +1,7 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
-import { Activity, AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight, Ban, Globe, Network, RotateCcw, Shield, X } from 'lucide-solid';
+import { Activity, AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight, Ban, Cpu, Globe, MemoryStick, Network, RotateCcw, Shield, X } from 'lucide-solid';
+import Sparkline from '../Sparkline';
+import type { HourPoint } from '../api';
 import NetworkMap from '../NetworkMap';
 import { api } from '../api';
 import { shadowed } from '../policy';
@@ -11,7 +13,7 @@ import { setEditRequest } from './Firewall';
 import { setSimOpen, simResult } from '../Simulator';
 import { clock, duration, rate, rateText, speed } from '../format';
 import { useLive } from '../ui';
-import { loadMeter, memoryMeter, swapMeter, type Meter } from '../system';
+import { loadMeter, memoryMeter, memorySize, swapMeter, type Meter } from '../system';
 
 export default function Overview() {
   const [reset, setReset] = createSignal(0);
@@ -23,7 +25,24 @@ export default function Overview() {
     const list = (status()?.interfaces || []).filter(i => i.kind === 'wan');
     return { rx: list.reduce((n, i) => n + i.rxBps, 0), tx: list.reduce((n, i) => n + i.txBps, 0), up: list.some(i => i.up), count: list.length };
   });
-  const peak = (key: 'rxBps' | 'txBps') => Math.max(0, ...(status()?.history || []).map(h => h[key]));
+  // The last hour, one point per half minute, sent by the router as each half minute completes.
+  const history = useLive('history');
+  const hour = createMemo(() => {
+    const points = history.data()?.points || [], step = history.data()?.stepSecs || 30;
+    // A point stands for the half minute it closes, so the newest one sits at the right edge.
+    const series = (key: keyof HourPoint) => points.map(p => ({ t: p.time + step, v: p[key] }));
+    return { end: Date.now() / 1000, gap: step * 2.5, points, rx: series('rxBps'), tx: series('txBps'), load: series('load1'), memory: series('memUsedKb') };
+  });
+  const peak = (key: 'rxPeakBps' | 'txPeakBps') => Math.max(0, ...hour().points.map(p => p[key]));
+  const peakNote = (key: 'rxPeakBps' | 'txPeakBps') => (!status() ? 'Waiting for the router' : hour().points.length ? `Peak ${rateText(peak(key))} in the last hour` : 'The last hour is still being recorded');
+  const spark = (label: string, points: Array<{ t: number; v: number }>, format: (v: number) => string, max?: number) => <Sparkline label={label} points={points} end={hour().end} gap={hour().gap} format={format} max={max} />;
+  const system = () => status()?.system;
+  const load = () => (system() ? loadMeter(system()!.load1, system()!.cpuCount) : null);
+  const memory = () => (system() ? memoryMeter(system()!.memTotalKb, system()!.memAvailableKb) : null);
+  const swap = () => (system() ? swapMeter(system()!.swapTotalKb, system()!.swapFreeKb) : null);
+  const memoryUsed = () => memorySize(Math.max(0, (system()?.memTotalKb || 0) - (system()?.memAvailableKb || 0)));
+  /** A reading worth remarking on, said in words beside the figures. */
+  const remark = (m: Meter | null) => <Show when={m?.note}><small class={`meter-note ${m!.level}`}><AlertTriangle size={10} />{m!.note}</small></Show>;
   const leases = () => status()?.leases || [];
   const localCount = () => zones().filter(z => z.kind !== 'wan').length;
   const map = useMap();
@@ -56,26 +75,28 @@ export default function Overview() {
     for (const q of (dns.data()?.recent || []).filter(q => q.blocked)) out.push({ key: `d${q.time}${q.domain}${q.client}`, kind: 'block', title: q.domain, detail: `DNS query from ${q.client} blocked`, time: q.time, order: q.time });
     return out.sort((a, b) => b.order - a.order).slice(0, 6);
   });
-  // One named reading against its limit: name, bar, figure. The bar's colour
-  // follows the level, and a level worth remarking on is also said in words.
-  const meterRow = (name: string, m: Meter) => (
-    <div class="meter-row" title={`${name}: ${m.figure}${m.note ? ` · ${m.note}` : ''}`}>
-      <span class="meter-name">{name}</span>
-      <div class={`meter-track ${m.level}`} role="meter" aria-label={name} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(m.fraction * 100)} aria-valuetext={m.figure}><div class="meter-fill" style={{ width: `${Math.max(m.fraction > 0 ? 1.5 : 0, m.fraction * 100)}%` }} /></div>
-      <span class="meter-figure">{m.figure}<Show when={m.note}><small class={`meter-note ${m.level}`}><AlertTriangle size={10} />{m.note}</small></Show></span>
-    </div>
-  );
-  const metric = (title: string, value: string, unit: string, sub: string, icon: any) => (
-    <div class="metric"><div class="metric-title">{title}{icon}</div><div class="metric-number">{value}<span>{unit}</span></div><div class="metric-foot">{sub}</div></div>
+  const metric = (title: string, value: string, unit: string, sub: any, icon: any, graph?: any, hint?: string) => (
+    <div class="metric" title={hint}><div class="metric-title">{title}{icon}</div><div class="metric-number">{value}<span>{unit}</span></div><div class="metric-foot">{sub}</div>{graph}</div>
   );
 
   return (
     <>
       <section class="metrics">
-        {metric('WAN DOWNLOAD', status() ? rate(wan().rx).value : '—', status() ? rate(wan().rx).unit : '', status() ? `Peak ${rateText(peak('rxBps'))} in recent samples` : 'Waiting for the router', <ArrowDownLeft size={17} />)}
-        {metric('WAN UPLOAD', status() ? rate(wan().tx).value : '—', status() ? rate(wan().tx).unit : '', status() ? `Peak ${rateText(peak('txBps'))} in recent samples` : 'Waiting for the router', <ArrowUpRight size={17} />)}
+        {metric('WAN DOWNLOAD', status() ? rate(wan().rx).value : '—', status() ? rate(wan().rx).unit : '', peakNote('rxPeakBps'), <ArrowDownLeft size={17} />, spark('Download rate', hour().rx, rateText))}
+        {metric('WAN UPLOAD', status() ? rate(wan().tx).value : '—', status() ? rate(wan().tx).unit : '', peakNote('txPeakBps'), <ArrowUpRight size={17} />, spark('Upload rate', hour().tx, rateText))}
         {metric('CONNECTED DEVICES', status() ? String(leases().length) : '—', 'devices', `DHCP leases across ${localCount()} local network${localCount() === 1 ? '' : 's'}`, <Network size={17} />)}
         {metric('FIREWALL POLICY', String(rules().filter(r => r.enabled).length), 'rules', conflicts() ? `${conflicts()} shadowed rule${conflicts() > 1 ? 's need' : ' needs'} your attention` : 'No shadowed rules', <Shield size={17} />)}
+      </section>
+      <section class="metrics pair">
+        {metric('SYSTEM LOAD', system() ? system()!.load1.toFixed(2) : '—', system() ? `of ${system()!.cpuCount} ${system()!.cpuCount === 1 ? 'core' : 'cores'}` : '',
+          <>{system() ? `Last 5 minutes ${system()!.load5.toFixed(2)} · last 15 minutes ${system()!.load15.toFixed(2)}` : statusError() || 'Waiting for the router'}{remark(load())}</>,
+          <Cpu size={17} />, spark('System load', hour().load, v => v.toFixed(2)),
+          'Load is the number of tasks running or waiting to run: at the number of cores every core is busy, and above it work queues up.')}
+        {metric('MEMORY IN USE', system() ? memoryUsed().value : '—', system() ? `${memoryUsed().unit} of ${memorySize(system()!.memTotalKb).value} ${memorySize(system()!.memTotalKb).unit}` : '',
+          <>{!system() ? statusError() || 'Waiting for the router' : swap() ? `Swap ${swap()!.figure}` : 'No swap space is configured'}{remark(memory())}{remark(swap())}</>,
+          <MemoryStick size={17} />, // Drawn against all the memory there is, so the height of the line is how full it is.
+          spark('Memory in use', hour().memory, v => { const m = memorySize(v); return `${m.value} ${m.unit}`; }, system()?.memTotalKb),
+          'Memory in use leaves out what the system only holds as cache and can give back at once.')}
       </section>
       <div class="sample-note">
         <Show when={status()} fallback={<><span /> {statusError() || 'Loading live state…'}</>}>
@@ -135,27 +156,6 @@ export default function Overview() {
           </For>
           <Show when={!events().length}><div class="empty">{alerts.error() || dns.error() || 'Nothing to report. Intrusion alerts and blocked DNS queries appear here.'}</div></Show>
         </div>
-      </section>
-      <section class="surface system-surface">
-        <div class="section-title"><h2>System</h2><span class="tiny-tag">{status() ? `${status()!.system.cpuCount} ${status()!.system.cpuCount === 1 ? 'CORE' : 'CORES'} · UP ${duration(status()!.system.uptimeSecs).toUpperCase()}` : 'LOAD · MEMORY'}</span></div>
-        <Show when={status()} fallback={<span class="muted-note">{statusError() || 'Loading…'}</span>}>
-          <div class="meter-columns">
-            <div class="meter-list">
-              <h3>Load</h3>
-              {meterRow('Last minute', loadMeter(status()!.system.load1, status()!.system.cpuCount))}
-              {meterRow('Last 5 minutes', loadMeter(status()!.system.load5, status()!.system.cpuCount))}
-              {meterRow('Last 15 minutes', loadMeter(status()!.system.load15, status()!.system.cpuCount))}
-            </div>
-            <div class="meter-list">
-              <h3>Memory</h3>
-              {meterRow('In use', memoryMeter(status()!.system.memTotalKb, status()!.system.memAvailableKb))}
-              <Show when={swapMeter(status()!.system.swapTotalKb, status()!.system.swapFreeKb)} fallback={<p class="meter-aside">No swap space is configured.</p>}>
-                {swap => meterRow('Swap', swap())}
-              </Show>
-            </div>
-          </div>
-        </Show>
-        <p class="section-note">Load is the number of tasks running or waiting to run: at the number of cores every core is busy, and above it work queues up. Memory in use leaves out what the system only holds as cache and can give back at once.</p>
       </section>
       <section class="surface services-surface">
         <div class="section-title"><h2>Services</h2><span class="tiny-tag">SYSTEMD UNITS</span></div>

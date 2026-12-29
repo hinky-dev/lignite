@@ -160,6 +160,7 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/confirm", post(post_confirm))
         .route("/api/rollback", post(post_rollback))
         .route("/api/status", get(get_status))
+        .route("/api/history", get(get_history))
         .route("/api/interfaces", get(get_interfaces))
         .route("/api/firewall/counters", get(firewall_counters))
         .route("/api/firewall/ruleset", get(firewall_ruleset))
@@ -297,7 +298,10 @@ fn spawn_jobs(app: &Arc<App>) {
             let a = a.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let Ok(cfg) = apply::load_config(&a.sys) else { return };
-                a.telemetry.lock().unwrap().sample(&a.sys, &cfg);
+                if a.telemetry.lock().unwrap().sample(&a.sys, &cfg) {
+                    // Another half minute of the last hour is complete.
+                    a.live.poke("history");
+                }
                 let mut dns = a.dns.lock().unwrap();
                 if a.demo {
                     demo_queries(&mut dns);
@@ -488,6 +492,7 @@ pub(crate) async fn topic(app: &Arc<App>, name: &str) -> Result<Value, (u16, Str
     let state = State(app.clone());
     let answer = match name {
         "status" => get_status(state).await,
+        "history" => get_history(state).await,
         "interfaces" => get_interfaces(state).await,
         "counters" => firewall_counters(state).await,
         "dnsStats" => dns_stats(state).await,
@@ -655,6 +660,12 @@ async fn get_status(State(app): State<Arc<App>>) -> Api {
     })
     .await?
     .map(Json)
+}
+
+/// The last hour of traffic, load and memory, one point per half minute.
+async fn get_history(State(app): State<Arc<App>>) -> Api {
+    let points: Vec<telemetry::HourPoint> = app.telemetry.lock().unwrap().hour.points.iter().cloned().collect();
+    Ok(Json(json!({ "stepSecs": telemetry::HOUR_STEP_SECS, "points": points })))
 }
 
 async fn get_interfaces(State(app): State<Arc<App>>) -> Api {

@@ -262,3 +262,17 @@ button.rule-name:disabled{cursor:default}
 .kind-select:hover,.kind-select:focus-visible{border-color:#cfd8c6;background-color:#fff}
 .kind-select.unknown{color:#8e9886}
 .devices-setting{padding:4px 22px 6px;border-top:1px solid #edf0e7}
+/* Sparklines at the bottom of the metric cards, and the load and memory row under the traffic one. */
+.metrics.pair{grid-template-columns:repeat(2,1fr);margin-top:12px}
+.metric .meter-note{display:inline-flex;margin:0 0 0 10px;vertical-align:middle}
+.spark{position:relative;height:40px;margin-top:14px;touch-action:pan-y}
+.spark svg{display:block;width:100%;height:100%;overflow:visible}
+.spark-line{fill:none;stroke:#5c7563;stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round}
+.spark-area{fill:#6f9c82;opacity:.13;stroke:none}
+.spark-dot{position:absolute;width:6px;height:6px;margin:-3px 0 0 -3px;border-radius:50%;background:#5c7563;box-shadow:0 0 0 2px #fff;pointer-events:none}
+.spark-dot.picked{width:8px;height:8px;margin:-4px 0 0 -4px;background:#34452e}
+.spark-rule{position:absolute;top:0;bottom:0;width:1px;background:#c5cfbc;pointer-events:none}
+.spark-tip{position:absolute;bottom:calc(100% + 4px);transform:translateX(-50%);padding:4px 7px;border-radius:4px;background:#2f3b2e;color:#f1f5ea;font-size:9.5px;white-space:nowrap;pointer-events:none;font-variant-numeric:tabular-nums;z-index:5}
+.spark-tip.right{transform:translateX(-100%)}.spark-tip.left{transform:none}
+.spark-empty{display:flex;align-items:flex-end;height:100%;font-size:9px;color:#a0a794;border-bottom:1px dashed #dfe4d6;padding-bottom:5px}
+@media(max-width:760px){.metrics.pair{margin-top:10px}}

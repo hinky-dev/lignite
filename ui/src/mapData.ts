@@ -3,7 +3,7 @@
 import { createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import type { VpnStatus } from './api';
 import { live } from './liveData';
-import { hostFromNode, mapNodes } from './map';
+import { hostFromNode, mapNodes, sameNodes } from './map';
 import { cfg } from './store';
 import { useLive } from './ui';
 
@@ -16,7 +16,8 @@ export function useMap() {
     if (!tunnels()) { setVpn(null); return; }
     onCleanup(live.watch('vpnStatus', update => { if (update.data !== undefined) setVpn(() => update.data as VpnStatus); }));
   });
-  const nodes = createMemo(() => mapNodes(cfg(), devices.data()?.devices || [], vpn(), Date.now() / 1000));
+  // The router sends the device list whenever it changes. The map only takes a new list when it would look different.
+  const nodes = createMemo(() => mapNodes(cfg(), devices.data()?.devices || [], vpn(), Date.now() / 1000), undefined, { equals: sameNodes });
   /** Machines on the map that are not configured hosts yet, as the hosts they would become if a rule named them. */
   const candidates = createMemo(() => {
     const dhcp = cfg().networks.filter(n => n.dhcp).map(n => n.name);

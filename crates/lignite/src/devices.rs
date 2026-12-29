@@ -476,6 +476,12 @@ impl Tracker {
         let mut out: Vec<Device> = devices.into_values().collect();
         for d in &mut out {
             d.online = self.is_online(time, &d.mac, d.address.as_deref().and_then(parse_ipv4));
+            if d.online {
+                // A machine that is there is heard from all the time. Its last sign of life is
+                // given to the minute, so the list only reads differently when something changed
+                // and is not sent to the console anew every few seconds.
+                d.last_seen = d.last_seen.map(|t| t - t % 60);
+            }
             if let Some((ports, when)) = self.ports.get(&d.mac) {
                 d.ports = Some(ports.clone());
                 d.ports_checked = Some(*when);
@@ -558,12 +564,14 @@ impl Tracker {
     /// Invented machines for demo mode: the leases, one with a fixed address,
     /// and one that is asleep.
     fn demo(&mut self, time: u64, cfg: &Config, leases: &[Lease]) {
+        // A machine that is off was last seen at one moment, not a little later every time anyone looks.
+        let quiet = |t: u64| t - t % 3600;
         self.seen.clear();
         self.live.clear();
         for (i, lease) in leases.iter().enumerate() {
             let (Some(mac), Some(zone)) = (normalise_mac(&lease.mac), lease.zone.clone()) else { continue };
             let asleep = i == 1;
-            self.seen.insert(mac.clone(), Seen { address: lease.address.clone(), zone, hostname: lease.hostname.clone(), leased: true, first_seen: time - 86400, last_seen: if asleep { time - 5400 } else { time } });
+            self.seen.insert(mac.clone(), Seen { address: lease.address.clone(), zone, hostname: lease.hostname.clone(), leased: true, first_seen: time - 86400, last_seen: if asleep { quiet(time - 5400) } else { time } });
             if !asleep {
                 self.live.insert(mac, Nud::Reachable);
             }
@@ -572,7 +580,7 @@ impl Tracker {
             let at = |n: u32| Ipv4Addr::from(u32::from(c.network()) + n).to_string();
             self.seen.insert("02:00:5e:aa:00:10".into(), Seen { address: at(10), zone: zone.name.clone(), hostname: Some("nas".into()), leased: false, first_seen: time - 40 * 86400, last_seen: time });
             self.live.insert("02:00:5e:aa:00:10".into(), Nud::Reachable);
-            self.seen.insert("02:00:5e:aa:00:20".into(), Seen { address: at(20), zone: zone.name, hostname: Some("buildbox".into()), leased: false, first_seen: time - 40 * 86400, last_seen: time - 3 * 86400 });
+            self.seen.insert("02:00:5e:aa:00:20".into(), Seen { address: at(20), zone: zone.name, hostname: Some("buildbox".into()), leased: false, first_seen: time - 40 * 86400, last_seen: quiet(time - 3 * 86400) });
         }
         // What such machines would say about themselves, by the names the demo gives them.
         self.clues.clear();
@@ -939,7 +947,7 @@ mod tests {
         assert_eq!(list.len(), 4, "nothing from the WAN side, nothing without a hardware address");
         // Seen on the network with an address of its own choosing; the freshest of its two addresses wins.
         let d = by("aa:bb:cc:00:00:20");
-        assert_eq!((d.address.as_deref(), d.addressing, d.online, d.last_seen), (Some("192.168.11.20"), "static", true, Some(9_998)));
+        assert_eq!((d.address.as_deref(), d.addressing, d.online, d.last_seen), (Some("192.168.11.20"), "static", true, Some(9_960)), "an online machine's last sign of life is given to the minute");
         // Not confirmed for a while: known, not online; named after the host with that address.
         let d = by("aa:bb:cc:00:00:21");
         assert_eq!((d.name.as_deref(), d.online, d.last_seen), (Some("build-1"), false, Some(9_350)));
@@ -998,6 +1006,24 @@ mod tests {
         assert_eq!(t.list(10_000, &cfg, &[]).len(), 1);
         t.observe(10_000 + FORGET_SECS + 1, &zones, &[], &[]);
         assert!(t.list(10_000 + FORGET_SECS + 1, &cfg, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_list_in_which_nothing_happened_reads_the_same() {
+        // The console is only sent the list when it changes, so a machine that is simply
+        // still there must not make it read differently every few seconds.
+        let cfg = cfg();
+        let table = |confirmed: u64| format!(r#"[{{"dst":"192.168.11.20","dev":"lan0","lladdr":"aa:bb:cc:00:00:20","confirmed":{confirmed},"state":["REACHABLE"]}}]"#);
+        let at = |time: u64, confirmed: u64| {
+            let mut t = Tracker::default();
+            t.observe(time, &local_zones(&cfg), &parse_neighbours(&table(confirmed)), &[]);
+            serde_json::to_string(&t.list(time, &cfg, &[])).unwrap()
+        };
+        assert_eq!(at(12_010, 2), at(12_040, 1));
+        assert!(at(12_010, 2).contains(r#""online":true"#) && at(12_010, 2).contains(r#""lastSeen":12000"#));
+        // A minute on, or once it has gone, the list does say something new.
+        assert_ne!(at(12_010, 2), at(12_100, 2));
+        assert_ne!(at(12_010, 2), at(12_010, 400));
     }
 
     #[test]

@@ -39,6 +39,8 @@ use tokio::sync::{mpsc, watch, Notify};
 pub const TOPICS: &[(&str, u64)] = &[
     // Poked after every traffic sample; the timer only covers a stalled sampler.
     ("status", 10),
+    // Poked each time a half minute of it is complete.
+    ("history", 60),
     ("interfaces", 10),
     ("counters", 5),
     ("dnsStats", 5),

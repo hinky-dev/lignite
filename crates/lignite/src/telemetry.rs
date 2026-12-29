@@ -32,20 +32,105 @@ pub struct HistoryPoint {
     pub tx_bps: f64,
 }
 
+/// The length of one point of the last hour, and how many make the hour.
+pub const HOUR_STEP_SECS: u64 = 30;
+const HOUR_POINTS: usize = 120;
+
+/// What the router was doing over one half minute.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HourPoint {
+    /// When the half minute began, in Unix seconds.
+    pub time: u64,
+    /// Upstream traffic: the average rate, and the highest two-second rate.
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+    pub rx_peak_bps: f64,
+    pub tx_peak_bps: f64,
+    pub load1: f64,
+    pub mem_used_kb: u64,
+    pub swap_used_kb: u64,
+}
+
+/// One reading, as taken every couple of seconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reading {
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+    pub load1: f64,
+    pub mem_used_kb: u64,
+    pub swap_used_kb: u64,
+}
+
+/// The last hour, kept as one point per half minute. It lives in memory
+/// only: a restart of the service starts it afresh.
+#[derive(Default)]
+pub struct Hour {
+    pub points: VecDeque<HourPoint>,
+    /// The half minute being filled: its number, and the readings so far.
+    current: Option<(u64, Vec<Reading>)>,
+}
+
+impl Hour {
+    /// Takes in a reading. True when that finished a half minute, so there is a new point.
+    pub fn record(&mut self, time: u64, reading: Reading) -> bool {
+        let slot = time / HOUR_STEP_SECS;
+        let mut finished = false;
+        if let Some((filling, readings)) = self.current.take_if(|(filling, _)| *filling != slot) {
+            let n = readings.len().max(1) as f64;
+            let mean = |f: fn(&Reading) -> f64| readings.iter().map(f).sum::<f64>() / n;
+            let peak = |f: fn(&Reading) -> f64| readings.iter().map(f).fold(0.0, f64::max);
+            self.points.push_back(HourPoint {
+                time: filling * HOUR_STEP_SECS,
+                rx_bps: mean(|r| r.rx_bps),
+                tx_bps: mean(|r| r.tx_bps),
+                rx_peak_bps: peak(|r| r.rx_bps),
+                tx_peak_bps: peak(|r| r.tx_bps),
+                load1: mean(|r| r.load1),
+                mem_used_kb: mean(|r| r.mem_used_kb as f64) as u64,
+                swap_used_kb: mean(|r| r.swap_used_kb as f64) as u64,
+            });
+            finished = true;
+        }
+        // Points older than the hour go, also across a gap in which nothing was read.
+        let oldest = (slot * HOUR_STEP_SECS).saturating_sub(HOUR_POINTS as u64 * HOUR_STEP_SECS);
+        while self.points.front().is_some_and(|p| p.time < oldest) || self.points.len() > HOUR_POINTS {
+            self.points.pop_front();
+        }
+        self.current.get_or_insert_with(|| (slot, vec![])).1.push(reading);
+        finished
+    }
+}
+
 /// Interface byte counters sampled on a timer, turned into rates.
 pub struct Telemetry {
     demo: bool,
     last: Option<Instant>,
     samples: HashMap<String, Sample>,
     pub history: VecDeque<HistoryPoint>,
+    pub hour: Hour,
 }
 
 impl Telemetry {
     pub fn new(demo: bool) -> Self {
-        Self { demo, last: None, samples: HashMap::new(), history: VecDeque::new() }
+        let mut hour = Hour::default();
+        if demo {
+            // An invented hour, so the graphs have something to show off the router.
+            let mut rng = rand::thread_rng();
+            let (mem, load) = (used_memory(), load_averages(&std::fs::read_to_string("/proc/loadavg").unwrap_or_default())[0]);
+            let start = now() / HOUR_STEP_SECS * HOUR_STEP_SECS - HOUR_POINTS as u64 * HOUR_STEP_SECS;
+            let (mut rx, mut tx) = (9.0e7, 2.5e7);
+            for i in 0..HOUR_POINTS as u64 {
+                rx = (rx * rng.gen_range(0.8..1.25_f64)).clamp(1.5e7, 2.2e8);
+                tx = (tx * rng.gen_range(0.8..1.25_f64)).clamp(4.0e6, 7.0e7);
+                hour.points.push_back(HourPoint { time: start + i * HOUR_STEP_SECS, rx_bps: rx, tx_bps: tx, rx_peak_bps: rx * 1.3, tx_peak_bps: tx * 1.3, load1: (load * rng.gen_range(0.6..1.4)).max(0.02), mem_used_kb: (mem.0 as f64 * rng.gen_range(0.97..1.03)) as u64, swap_used_kb: mem.1 });
+            }
+        }
+        Self { demo, last: None, samples: HashMap::new(), history: VecDeque::new(), hour }
     }
 
-    pub fn sample(&mut self, sys: &Sys, cfg: &Config) {
+    /// Reads the counters. True when that completed a point of the last hour.
+    pub fn sample(&mut self, sys: &Sys, cfg: &Config) -> bool {
         let elapsed = self.last.map(|t| t.elapsed().as_secs_f64()).filter(|s| *s > 0.0);
         self.last = Some(Instant::now());
         let mut wan = (0.0, 0.0);
@@ -83,7 +168,17 @@ impl Telemetry {
             self.history.pop_front();
         }
         self.history.push_back(HistoryPoint { time: now(), rx_bps: wan.0, tx_bps: wan.1 });
+        let (mem_used_kb, swap_used_kb) = used_memory();
+        let load1 = load_averages(&std::fs::read_to_string("/proc/loadavg").unwrap_or_default())[0];
+        self.hour.record(now(), Reading { rx_bps: wan.0, tx_bps: wan.1, load1, mem_used_kb, swap_used_kb })
     }
+}
+
+/// Memory and swap in use, in kB: the total less what is still available.
+fn used_memory() -> (u64, u64) {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let value = |key: &str| proc_value(&meminfo, key);
+    (value("MemTotal:").saturating_sub(value("MemAvailable:")), value("SwapTotal:").saturating_sub(value("SwapFree:")))
 }
 
 #[derive(Serialize)]
@@ -321,7 +416,7 @@ pub fn leases(sys: &Sys, cfg: &Config, demo: bool) -> Vec<Lease> {
             let Some(c) = z.cidr else { continue };
             for n in 0..(3 - i.min(2)) {
                 let ip = std::net::Ipv4Addr::from(u32::from(c.network()) + 100 + n as u32);
-                leases.push(Lease { mac: format!("02:00:5e:{:02x}:00:{:02x}", i, n), address: ip.to_string(), hostname: Some(names[(i * 3 + n) % names.len()].to_string()), expires: now() + 3600 * (n as u64 + 1), zone: Some(z.name.clone()) });
+                leases.push(Lease { mac: format!("02:00:5e:{:02x}:00:{:02x}", i, n), address: ip.to_string(), hostname: Some(names[(i * 3 + n) % names.len()].to_string()), expires: now() / 3600 * 3600 + 3600 * (n as u64 + 2), zone: Some(z.name.clone()) });
             }
         }
     }
@@ -541,6 +636,36 @@ fn read_alerts(sys: &Sys, limit: usize) -> Vec<Alert> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_hour_is_kept_as_half_minutes() {
+        let reading = |rx: f64, load1: f64, mem: u64| Reading { rx_bps: rx, tx_bps: rx / 4.0, load1, mem_used_kb: mem, swap_used_kb: 10 };
+        let mut hour = Hour::default();
+        // Readings within one half minute make no point yet.
+        assert!(!hour.record(3000, reading(100.0, 1.0, 1000)));
+        assert!(!hour.record(3002, reading(300.0, 2.0, 3000)));
+        assert!(hour.points.is_empty());
+        // The first reading of the next half minute completes the one before: its average, and its peak.
+        assert!(hour.record(3030, reading(50.0, 0.5, 500)));
+        assert_eq!(hour.points.len(), 1);
+        assert_eq!(hour.points[0], HourPoint { time: 3000, rx_bps: 200.0, tx_bps: 50.0, rx_peak_bps: 300.0, tx_peak_bps: 75.0, load1: 1.5, mem_used_kb: 2000, swap_used_kb: 10 });
+        assert!(!hour.record(3040, reading(50.0, 0.5, 500)));
+        // An hour holds 120 of them; older ones go.
+        for i in 0..200 {
+            hour.record(3060 + i * 30, reading(i as f64, 0.1, 1));
+        }
+        assert_eq!(hour.points.len(), HOUR_POINTS);
+        assert_eq!(hour.points.back().unwrap().time, 3060 + 198 * 30);
+        assert!(hour.points.iter().zip(hour.points.iter().skip(1)).all(|(a, b)| b.time == a.time + HOUR_STEP_SECS));
+        let json = serde_json::to_value(&hour.points[0]).unwrap();
+        // After a gap in which nothing was read, what is older than the hour is gone, not shown as recent.
+        let last = 3060 + 199 * 30;
+        hour.record(last + 600, reading(1.0, 0.1, 1));
+        assert_eq!(hour.points.len(), HOUR_POINTS - 20 + 1, "ten minutes on, ten minutes' worth has gone");
+        assert!(hour.record(last + 600 + 4000, reading(1.0, 0.1, 1)));
+        assert!(hour.points.is_empty(), "more than an hour on, nothing of it is left");
+        assert!(json.get("rxPeakBps").is_some() && json.get("memUsedKb").is_some());
+    }
 
     #[test]
     fn writes_times_the_way_suricata_does() {

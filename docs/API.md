@@ -51,6 +51,7 @@ the API at all proves the change did not lock them out.
 | Method | Path | Response |
 |---|---|---|
 | GET | `/api/status` | see `Status` |
+| GET | `/api/history` | `{stepSecs, points: HourPoint[]}` — the last hour of upstream traffic, load and memory, one point per `stepSecs` (30); kept in memory, so it starts afresh with the service. `HourPoint`: `{time, rxBps, txBps, rxPeakBps, txPeakBps, load1, memUsedKb, swapUsedKb}`, where `time` is when its half minute began, the rates are its average and its highest two-second reading, and the rest are averages |
 | GET | `/api/interfaces` | `{interfaces:[{name, driver, mac, speedMbps, up, enabled}]}` — every hardware network port, used or not. `enabled` is false for a port no network uses (it is switched off, so `up` says nothing about its cable). VLANs and tunnels are not listed. |
 | GET | `/api/firewall/counters` | `{rules:{[ruleId]:{packets, bytes}}}` |
 | GET | `/api/firewall/ruleset` | `{text}` — the live `nft list table inet lignite` |
@@ -106,6 +107,7 @@ A topic is the answer of one `GET` request, under these names:
 | Topic | The same as |
 |---|---|
 | `status` | `/api/status` |
+| `history` | `/api/history` |
 | `interfaces` | `/api/interfaces` |
 | `counters` | `/api/firewall/counters` |
 | `dnsStats` | `/api/dns/stats` |
@@ -140,7 +142,8 @@ From the router:
 
 A topic is worked out only while some connection watches it. `drives` is
 prompted by the kernel's block-device events, `status` by each traffic
-sample, `updateProgress` by each step, and every topic by a successful
+sample, `history` by each half minute it completes, `updateProgress` by each
+step, and every topic by a successful
 `POST` that can change it. The others are looked at every 5 to 10 seconds
 (`accounts`: 60) while watched, and sent only when they differ.
 
@@ -266,7 +269,8 @@ type Device = {
   address: string | null;
   zone: string | null;         // the network it is on
   online: boolean;             // heard from within the last 90 s and not failing to answer
-  lastSeen: number | null;     // Unix seconds; null: never
+  lastSeen: number | null;     // Unix seconds; null: never. To the minute while it is online,
+                               // so the list does not change, and is not sent again, for that alone
   addressing: 'reserved' | 'dhcp' | 'static';  // static: it set the address itself
   leaseExpires: number | null; // null with 'dhcp': the lease has ended
   remembered: boolean;         // can be forgotten

@@ -102,6 +102,16 @@ export function mapNodes(config: Config, devices: Device[], vpn: VpnStatus | nul
 }
 
 /**
+ * Whether two lists of machines draw the same map. When a machine was last
+ * heard from only shows for one that is offline, so a list that differs in
+ * nothing else is the same picture and need not be drawn again.
+ */
+export function sameNodes(a: MapNode[], b: MapNode[]): boolean {
+  const shown = (list: MapNode[]) => JSON.stringify(list.map(n => (n.state === 'online' ? { ...n, lastSeen: null } : n)));
+  return a.length === b.length && shown(a) === shown(b);
+}
+
+/**
  * A machine that is not a configured host yet, as the host it would become if
  * a rule named it. Its address is reserved for it where the network hands out
  * addresses, so the rule keeps matching the same machine. Null without an address.

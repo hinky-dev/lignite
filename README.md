@@ -536,8 +536,14 @@ It runs on every push and before every release.
   the processor is in a deep idle state, which shows as `rx_missed_errors`
   in `ip -s link`.
 * **System → Power** restarts or powers off the router.
-* **Overview → System** shows the load averages of the last 1, 5 and 15
-  minutes against the number of processor cores, and memory and swap in use.
+* **Overview** has a card each for upstream download and upload, system load
+  and memory in use. Each shows the figure now and, underneath, a small graph
+  of the last hour, drawn from zero; hover over it to read the value at a
+  time. Load is given for the last 1, 5 and 15 minutes against the number of
+  processor cores; memory in use leaves out what the system only holds as
+  cache, and its graph is drawn against all the memory there is. The hour is
+  kept in the service's memory, one point per half minute, so it starts
+  afresh when the service restarts.
 
 ## Update
 

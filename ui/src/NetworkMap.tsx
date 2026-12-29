@@ -1,7 +1,7 @@
 // The network map: the one 3D view every page shares. An area is a network,
 // a shape is a machine, a line is a firewall rule. What goes where is worked
 // out in map.ts; this file only draws it and reports what was clicked.
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack } from 'solid-js';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ArrowRight } from 'lucide-solid';
@@ -55,6 +55,8 @@ export default function NetworkMap(props: {
   let objects: THREE.Group;
   let pickable: THREE.Object3D[] = [], hoverable: THREE.Object3D[] = [];
   let raf = 0, version = 0, lastView = '', lastDrawn = 0;
+  /** The administrator has moved the camera. From then on it is theirs: only the reset button moves it again. */
+  let moved = false;
   const [ready, setReady] = createSignal(false), [failed, setFailed] = createSignal(false), [dragging, setDragging] = createSignal(false);
   const [screen, setScreen] = createSignal<Record<string, Point>>({});
   const [hover, setHover] = createSignal<{ id: string; x: number; y: number } | null>(null);
@@ -134,6 +136,7 @@ export default function NetworkMap(props: {
     gl.setPixelRatio(Math.min(devicePixelRatio, 2)); canvasHost.appendChild(gl.domElement);
     gl.domElement.setAttribute('aria-label', 'Network map. Drag to orbit, scroll to zoom. Networks can also be selected with the buttons on the map; devices and rules are listed in the tables on this page.');
     controls = new OrbitControls(camera, gl.domElement); controls.enableDamping = true; controls.minDistance = 6; controls.maxPolarAngle = Math.PI / 2.3;
+    controls.addEventListener('start', () => { moved = true; });
     scene.add(new THREE.AmbientLight('#d7e6da', 2.5));
     const light = new THREE.DirectionalLight('#fff2d8', 3); light.position.set(3, 12, 5); scene.add(light);
     const grid = new THREE.GridHelper(160, 160, '#2b3b32', '#1f2f26'); grid.position.y = -0.06; scene.add(grid);
@@ -196,13 +199,20 @@ export default function NetworkMap(props: {
     tick();
   });
 
-  // Send the camera home on request, and whenever the ground the map covers changes.
+  // The camera is framed on the whole map when it first appears and when the
+  // reset button is pressed. While nobody has moved it, it also follows the map
+  // as the ground it covers grows or shrinks. It never moves for any other
+  // reason: the device list refreshes every few seconds, and a view someone
+  // has chosen has to stay where they put it.
   const extent = createMemo(() => JSON.stringify(layout().bounds));
-  createEffect(() => {
-    if (!ready()) return;
-    props.reset; extent();
-    goHome();
-  });
+  createEffect(on(() => [ready(), props.reset] as const, ([isReady]) => {
+    if (!isReady) return;
+    moved = false;
+    untrack(goHome);
+  }));
+  createEffect(on(extent, () => {
+    if (ready() && !moved) untrack(goHome);
+  }, { defer: true }));
 
   // Redraw whenever what is shown, or what is picked out, changes.
   createEffect(() => {

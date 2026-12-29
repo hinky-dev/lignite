@@ -121,6 +121,9 @@ export type StatusInterface = {
   txBps: number;
 };
 
+/** One half minute of the last hour: upstream traffic (average and highest rate), load, and memory in use. */
+export type HourPoint = { time: number; rxBps: number; txBps: number; rxPeakBps: number; txPeakBps: number; load1: number; memUsedKb: number; swapUsedKb: number };
+
 /** A machine on a local network: reserved in the configuration, holding a DHCP lease, or simply seen by the router. */
 export type Device = {
   mac: string; name: string | null; address: string | null; zone: string | null;
@@ -279,6 +282,8 @@ export const api = {
   dnsStats: () => get<DnsStats>('/api/dns/stats'),
   dnsRefresh: () => post<{ ok: boolean; entries: number; lists: Array<{ url: string; entries: number; error: string | null }> }>('/api/dns/refresh'),
   alerts: () => get<{ alerts: Alert[] }>('/api/ids/alerts'),
+  /** The last hour, one point per `stepSecs`. It starts afresh when the service restarts. */
+  history: () => get<{ stepSecs: number; points: HourPoint[] }>('/api/history'),
   vpnStatus: () => get<VpnStatus>('/api/vpn/status'),
   keypair: () => post<{ privateKey: string; publicKey: string }>('/api/vpn/keypair'),
   portalSessions: () => get<{ sessions: Array<{ address: string; secondsLeft: number }> }>('/api/portal/sessions'),

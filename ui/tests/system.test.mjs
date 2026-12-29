@@ -28,3 +28,12 @@ test('swap is only shown when the router has any', () => {
   assert.equal(swapMeter(4 * 1048576, 3 * 1048576).level, 'warning');
   assert.equal(swapMeter(4 * 1048576, 1 * 1048576).level, 'serious');
 });
+
+import { memorySize } from '../src/system.ts';
+
+test('an amount of memory is split into its figure and unit for a headline', () => {
+  assert.deepEqual(memorySize(3.4 * 1048576), { value: '3.4', unit: 'GB' });
+  assert.deepEqual(memorySize(31.2 * 1048576), { value: '31', unit: 'GB' });
+  assert.deepEqual(memorySize(512 * 1024), { value: '512', unit: 'MB' });
+  assert.deepEqual(memorySize(0), { value: '0', unit: 'MB' });
+});

@@ -15,6 +15,12 @@ const gb = (kb: number) => {
   const value = kb / 1048576;
   return value >= 10 ? `${value.toFixed(0)} GB` : value >= 1 ? `${value.toFixed(1)} GB` : `${Math.round(kb / 1024)} MB`;
 };
+/** An amount of memory as a figure and its unit, for a card's headline. */
+export function memorySize(kb: number): { value: string; unit: string } {
+  const [value, unit] = gb(kb).split(' ');
+  return { value, unit };
+}
+
 const clamp = (n: number) => Math.min(1, Math.max(0, Number.isFinite(n) ? n : 0));
 
 /**

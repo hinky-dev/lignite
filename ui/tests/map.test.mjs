@@ -196,3 +196,20 @@ test('each kind of device has its own shape, and a rule\'s line meets the top of
   const line=ruleLines([{id:'r',name:'r',source:'LAN',destination:'LAN',sourceHost:'nas',destinationHost:'device:aa:bb:cc:00:00:40',protocol:'Any',port:'Any',action:'Allow',enabled:true}],l)[0];
   assert.deepEqual([line.a[1],line.b[1]],[l.tops.nas,NODE_BASE+nodeShape('tv').h]);
 });
+
+import {sameNodes} from '../src/map.ts';
+
+test('a list that would draw the same map is not a new one',()=>{
+  const later=mapNodes(config(),devices.map(d=>d.online?{...d,lastSeen:now+5}:d),vpn,now+5);
+  assert.equal(sameNodes(nodes,later),true,'an online machine heard from again changes nothing on the map');
+  const change=edit=>mapNodes(config(),devices.map((d,i)=>i===2?{...d,...edit}:d),vpn,now);
+  assert.equal(sameNodes(nodes,change({online:false,lastSeen:now-60})),false,'going offline does');
+  assert.equal(sameNodes(nodes,change({kind:'tv'})),false,'so does a kind becoming known');
+  assert.equal(sameNodes(nodes,change({name:'studio'})),false);
+  assert.equal(sameNodes(nodes,change({zone:'Guest'})),false);
+  // When an offline machine was last seen is shown, so that counts.
+  const offline=mapNodes(config(),devices.map((d,i)=>i===3?{...d,lastSeen:now-9000}:d),vpn,now);
+  assert.equal(sameNodes(nodes,offline),false);
+  assert.equal(sameNodes(nodes,nodes.slice(1)),false);
+  assert.equal(sameNodes([],[]),true);
+});
