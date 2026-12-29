@@ -4,7 +4,7 @@
 
 use crate::apply::{self, Invalid};
 use crate::sys::{now, Sys};
-use crate::{auth, devices, dnsblock, plugins, portal, s3, telemetry, update, vpn};
+use crate::{auth, devices, dnsblock, identify, plugins, portal, s3, telemetry, update, vpn};
 use anyhow::{Context, Result};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, Path, Request, State};
@@ -42,9 +42,11 @@ pub struct App {
     pub portal_lock: Mutex<()>,
     /// Machines seen on the local networks, and when.
     pub devices: Mutex<devices::Tracker>,
+    /// The sockets that hear what machines announce, while that is wanted.
+    pub listening: Mutex<Option<identify::Listening>>,
     /// When a network was last scanned for machines.
     scanned: Mutex<u64>,
-    /// The makers of network cards, read from the OS's list when first needed.
+    /// The vendors of network cards, read from the OS's list when first needed.
     vendors: Mutex<Option<Arc<crate::oui::Vendors>>>,
     /// When every machine was last looked at for web pages.
     ports_checked: Mutex<u64>,
@@ -73,6 +75,7 @@ impl App {
             dns: Mutex::new(dnsblock::Stats::default()),
             portal_lock: Mutex::new(()),
             devices: Mutex::new(tracker),
+            listening: Mutex::new(None),
             scanned: Mutex::new(0),
             vendors: Mutex::new(None),
             ports_checked: Mutex::new(0),
@@ -187,6 +190,7 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/devices/wake", post(devices_wake))
         .route("/api/devices/scan", post(devices_scan))
         .route("/api/devices/forget", post(devices_forget))
+        .route("/api/devices/kind", post(devices_kind))
         .route("/api/devices/ports", post(devices_ports))
         .route("/api/drives", get(get_drives))
         .route("/api/drives/mount", post(drives_mount))
@@ -313,13 +317,18 @@ fn spawn_jobs(app: &Arc<App>) {
         let mut tick = tokio::time::interval(Duration::from_secs(devices::TICK_SECS));
         loop {
             tick.tick().await;
-            let a = a.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let Ok(cfg) = apply::load_config(&a.sys) else { return };
-                let leases = telemetry::leases(&a.sys, &cfg, a.demo);
-                devices::tick(&a.sys, &cfg, &leases, a.demo, &a.devices);
+            let b = a.clone();
+            let listen_on = tokio::task::spawn_blocking(move || {
+                let cfg = apply::load_config(&b.sys).ok()?;
+                let leases = telemetry::leases(&b.sys, &cfg, b.demo);
+                devices::tick(&b.sys, &cfg, &leases, b.demo, &b.devices);
+                // Announcements are only listened for on a real router that was told to.
+                (cfg.devices.identify && b.sys.exec && !b.demo).then(|| devices::local_zones(&cfg))
             })
-            .await;
+            .await
+            .ok()
+            .flatten();
+            identify::sync(&a, listen_on);
         }
     });
 
@@ -960,8 +969,10 @@ async fn get_devices(State(app): State<Arc<App>>) -> Api {
         let vendors = vendors(a);
         for (i, d) in list.iter_mut().enumerate() {
             d.vendor = if a.demo { Some(["Synology", "Apple", "Samsung", "Dell", "Private address", "HP", "Google", "Amazon"][i % 8].to_string()) } else { vendors.lookup(&d.mac) };
+            d.identify();
         }
-        Ok(json!({ "devices": list, "settled": settled, "vendorList": a.demo || vendors.len() > 0, "webPorts": devices::WEB_PORTS }))
+        let kinds: Vec<&str> = identify::KINDS.iter().map(|k| k.as_str()).collect();
+        Ok(json!({ "devices": list, "settled": settled, "vendorList": a.demo || vendors.len() > 0, "webPorts": devices::WEB_PORTS, "identify": cfg.devices.identify, "kinds": kinds }))
     })
     .await?
     .map(Json)
@@ -1016,6 +1027,10 @@ async fn devices_scan(State(app): State<Arc<App>>, Json(body): Json<ScanBody>) -
         let mut asked = 0;
         for zone in &plan.zones {
             asked += devices::scan(&a.sys, zone).map_err(|e| bad(format!("{e:#}")))?;
+        }
+        // While looking: have the machines that announce themselves say what they are.
+        if let Some(listening) = a.listening.lock().unwrap().as_ref() {
+            listening.ask();
         }
         if a.sys.exec {
             std::thread::sleep(Duration::from_millis(1500));
@@ -1082,6 +1097,33 @@ struct ForgetBody {
 
 /// Drops a machine the router remembers. One that is still on the network
 /// comes back the next time it is seen.
+#[derive(Deserialize)]
+struct KindBody {
+    mac: String,
+    /// One of the kinds `/api/devices` lists, or null to have it worked out again.
+    kind: Option<String>,
+}
+
+/// Says what a machine is. That overrides whatever the router works out, until it is taken back.
+async fn devices_kind(State(app): State<Arc<App>>, Json(body): Json<KindBody>) -> Api {
+    blocking(&app, move |a| -> Result<Value, ApiError> {
+        let bad = |message: &str| ApiError::new(StatusCode::BAD_REQUEST, message);
+        let mac = devices::normalise_mac(&body.mac).ok_or_else(|| bad("That is not the hardware (MAC) address of a machine."))?;
+        let kind = match body.kind.as_deref().filter(|k| !k.is_empty()) {
+            Some(k) => Some(identify::Kind::parse(k).ok_or_else(|| bad("That is not a kind of device Lignite knows."))?),
+            None => None,
+        };
+        let mut tracker = a.devices.lock().unwrap();
+        tracker.set_label(&mac, kind);
+        if !a.demo {
+            tracker.save(&a.sys, now())?;
+        }
+        Ok(json!({ "ok": true, "mac": mac, "kind": kind.map(|k| k.as_str()) }))
+    })
+    .await?
+    .map(Json)
+}
+
 async fn devices_forget(State(app): State<Arc<App>>, Json(body): Json<ForgetBody>) -> Api {
     blocking(&app, move |a| -> Result<Value, ApiError> {
         let mac = devices::normalise_mac(&body.mac).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "That is not the hardware (MAC) address of a machine."))?;

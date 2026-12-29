@@ -42,6 +42,7 @@ pub struct Config {
     pub portal: Portal,
     pub ipv6: Ipv6,
     pub ddns: Ddns,
+    pub devices: Devices,
     /// Plugins by id: whether each is switched on, and its own settings.
     /// Only the plugin itself knows what its settings mean.
     pub plugins: BTreeMap<String, PluginState>,
@@ -76,6 +77,7 @@ struct ConfigWire {
     portal: Portal,
     ipv6: Ipv6,
     ddns: Ddns,
+    devices: Devices,
     plugins: BTreeMap<String, PluginState>,
     tor: Option<Value>,
 }
@@ -98,6 +100,7 @@ impl Default for ConfigWire {
             portal: c.portal,
             ipv6: c.ipv6,
             ddns: c.ddns,
+            devices: c.devices,
             plugins: c.plugins,
             tor: None,
         }
@@ -134,6 +137,7 @@ impl From<ConfigWire> for Config {
             portal: w.portal,
             ipv6: w.ipv6,
             ddns: w.ddns,
+            devices: w.devices,
             plugins,
         }
     }
@@ -156,6 +160,7 @@ impl Default for Config {
             portal: Portal::default(),
             ipv6: Ipv6::default(),
             ddns: Ddns::default(),
+            devices: Devices::default(),
             plugins: BTreeMap::new(),
         }
     }
@@ -622,6 +627,17 @@ pub enum DdnsProvider {
 pub const MEDIA_PORT: u16 = 8200;
 /// MiniDLNA listens on at most this many interfaces.
 pub const MEDIA_MAX_NETWORKS: usize = 8;
+
+/// Telling the machines on the local networks apart.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Devices {
+    /// Work out what kind of thing each machine is from what it says about
+    /// itself: the details of its request for an address, and what it
+    /// announces on the network (Bonjour, UPnP). Nothing is probed. Off by
+    /// default, because the router has to let those announcements in.
+    pub identify: bool,
+}
 
 /// A DLNA media server (MiniDLNA): televisions, consoles and players on the
 /// chosen networks find it by themselves and play what is in its folders.

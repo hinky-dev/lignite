@@ -30,6 +30,8 @@ fn num_set(items: &[u16]) -> String {
 /// them, and a redirected network must not reach them directly either unless
 /// they are one of the router's own networks (which the forwarding rules
 /// then decide).
+/// Where Bonjour (mDNS) announcements are sent.
+const MDNS_GROUP: &str = "224.0.0.251";
 const NOT_INTERNET: &str = "{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }";
 
 fn plain_set<S: AsRef<str>>(items: &[S]) -> String {
@@ -257,6 +259,13 @@ pub fn render(resolved: &Resolved, rt: &Runtime) -> String {
                     Proto::Both => format!("meta l4proto {{ tcp, udp }} th dport {port}"),
                 };
                 let _ = writeln!(o, "\t\tiifname \"{ifn}\"{guard} {matched} accept comment \"{} {label}\"", z.name);
+            }
+            if cfg.devices.identify && z.kind == ZoneKind::Lan {
+                // What machines say about themselves, for telling them apart:
+                // Bonjour is only ever sent to its group address; UPnP also
+                // answers the router's own question directly.
+                let _ = writeln!(o, "\t\tiifname \"{ifn}\" ip daddr {MDNS_GROUP} udp dport 5353 accept comment \"{} device announcements\"", z.name);
+                let _ = writeln!(o, "\t\tiifname \"{ifn}\" udp dport 1900 accept comment \"{} device announcements\"", z.name);
             }
         }
         if z.management {
@@ -520,6 +529,22 @@ mod tests {
         c.ipv6.enabled = true;
         let t = with(&c, Answer { effects: Effects { no_ipv6_zones: vec!["IoT".into()], ..Effects::default() }, ..Answer::default() });
         assert!(t.contains("iifname { \"enp1s0f1.30\" } meta nfproto ipv6 meta l4proto != ipv6-icmp drop"), "{t}");
+    }
+
+    #[test]
+    fn announcements_are_let_in_only_when_devices_are_to_be_told_apart() {
+        let mut c = Config::demo();
+        let off = render(&c, &Runtime::default());
+        assert!(!off.contains("device announcements"));
+        c.devices.identify = true;
+        let on = render(&c, &Runtime::default());
+        // Every local network, and only what is sent to the Bonjour group or the UPnP port.
+        for ifn in ["enp1s0f1", "enp1s0f1.20", "enp1s0f1.30"] {
+            assert!(on.contains(&format!("iifname \"{ifn}\" ip daddr 224.0.0.251 udp dport 5353 accept")), "{on}");
+            assert!(on.contains(&format!("iifname \"{ifn}\" udp dport 1900 accept")), "{on}");
+        }
+        assert!(!on.contains("iifname \"enp1s0f0\" udp dport 1900") && !on.contains("iifname \"enp1s0f0\" ip daddr 224.0.0.251"), "never from upstream");
+        assert_eq!(on.matches("device announcements").count(), 6);
     }
 
     #[test]

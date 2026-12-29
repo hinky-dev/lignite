@@ -258,3 +258,7 @@ button.rule-name:disabled{cursor:default}
 @media(max-width:760px){.studio-map .network-map{height:460px}.scene-wrap.tall{height:360px}.map-legend .map-hint,.map-area-label small{display:none}}
 .network-panel{display:flex;flex-direction:column}
 .network-panel>.scene-wrap{flex:1 1 auto;min-height:340px}
+.kind-select{font:inherit;font-size:11px;padding:3px 20px 3px 6px;border:1px solid transparent;border-radius:4px;background-color:transparent;color:inherit;max-width:170px;cursor:pointer}
+.kind-select:hover,.kind-select:focus-visible{border-color:#cfd8c6;background-color:#fff}
+.kind-select.unknown{color:#8e9886}
+.devices-setting{padding:4px 22px 6px;border-top:1px solid #edf0e7}

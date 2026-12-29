@@ -151,6 +151,38 @@ def tcp_reply(frame, mac, flags, seq, ack):
     return frame[6:12] + mac_bytes(mac) + b"\x08\x00" + ip + body
 
 
+def udp_frame(source, to_mac, to_address, source_port, port, payload):
+    """A UDP datagram as a machine (address, hardware address) would put it on the wire."""
+    address, mac = source
+    datagram = struct.pack("!HHHH", source_port, port, 8 + len(payload), 0) + payload
+    ip = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(datagram), 0, 0, 255, 17, 0) + ip_bytes(address) + ip_bytes(to_address)
+    ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
+    return mac_bytes(to_mac) + mac_bytes(mac) + b"\x08\x00" + ip + datagram
+
+
+def bonjour(source, service, instance, text):
+    """A Bonjour announcement: one service, with one line of text about it."""
+    def name(dotted):
+        return b"".join(bytes([len(label)]) + label.encode() for label in dotted.split(".")) + b"\x00"
+    target = name(f"{instance}.{service}.local")
+    entry = bytes([len(text)]) + text.encode()
+    message = struct.pack("!HHHHHH", 0, 0x8400, 0, 2, 0, 0)
+    message += name(f"{service}.local") + struct.pack("!HHIH", 12, 1, 4500, len(target)) + target
+    message += target + struct.pack("!HHIH", 16, 0x8001, 4500, len(entry)) + entry
+    return udp_frame(source, "01:00:5e:00:00:fb", "224.0.0.251", 5353, 5353, message)
+
+
+def upnp(source, kind, location):
+    """A UPnP announcement of one device type, pointing at a description page."""
+    text = f"NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: {location}\r\nNT: urn:schemas-upnp-org:device:{kind}:1\r\nNTS: ssdp:alive\r\nSERVER: Linux/5.4 UPnP/1.0 Test/1.0\r\nUSN: uuid:1234::urn:schemas-upnp-org:device:{kind}:1\r\n\r\n"
+    return udp_frame(source, "01:00:5e:7f:ff:fa", "239.255.255.250", 50000, 1900, text.encode())
+
+
+def questions(frames):
+    """What the router asked the network at large: (group, port, payload) of each question."""
+    return [(u[0], u[1], u[2]) for u in map(udp, frames) if u and (u[0], u[1]) in (("224.0.0.251", 5353), ("239.255.255.250", 1900))]
+
+
 def connection_attempts(frames):
     """(address, port) of every new connection in the frames."""
     return [(t["to"], t["port"]) for t in map(tcp, frames) if t and t["flags"] == 0x02]
@@ -167,7 +199,7 @@ def arp_targets(frames):
 
 def leaked(frames):
     """Frames on the upstream side that this feature must never cause."""
-    probes = [u for u in map(udp, frames) if u and u[1] in (9, 33434)]
+    probes = [u for u in map(udp, frames) if u and u[1] in (9, 33434, 5353, 1900)]
     return probes or [t for t in arp_targets(frames) if t.startswith("192.168.50.")] or [c for c in connection_attempts(frames) if c[0].startswith("192.168.50.")]
 
 
@@ -228,6 +260,13 @@ def main():
     done = lignite("--dry-run", "init", "--wan", "wan0", "--lan", "lan0", "--lan-address", f"{ROUTER}/24")
     if done.returncode != 0:
         raise SystemExit(f"lignite init failed: {done.stderr}")
+    # Devices are to be told apart by what they say about themselves.
+    path = os.path.join(ROOT, "etc/lignite/config.json")
+    with open(path) as f:
+        config = json.load(f)
+    config["devices"] = {"identify": True}
+    with open(path, "w") as f:
+        json.dump(config, f)
     leases = os.path.join(ROOT, "var/lib/misc/dnsmasq.leases")
     os.makedirs(os.path.dirname(leases), exist_ok=True)
     with open(leases, "w") as f:
@@ -268,7 +307,7 @@ def main():
     lan.take()
     done = lignite("devices", "--web")
     lines = {line.split()[2]: line for line in done.stdout.splitlines() if len(line.split()) > 4}
-    check("devices --web shows the web pages it finds, and the maker", "web: 80,8080" in lines.get(DESK[1], "") and "Xensource" in lines.get(DESK[1], "") and "web: none" in lines.get(SLEEPER[1], "") and "Private address" in lines.get(SLEEPER[1], ""), done.stdout + done.stderr)
+    check("devices --web shows the web pages it finds, and the vendor", "web: 80,8080" in lines.get(DESK[1], "") and "Xensource" in lines.get(DESK[1], "") and "web: none" in lines.get(SLEEPER[1], "") and "Private address" in lines.get(SLEEPER[1], ""), done.stdout + done.stderr)
     check("and leaves a machine that is off alone", "web:" not in lines.get(LEASED[1], "web:") and not [c for c in connection_attempts(lan.take()) if c[0] == LEASED[0]], lines.get(LEASED[1], "(missing)"))
 
     print("== the console's view, through the running service")
@@ -300,7 +339,7 @@ def main():
         check("in a file only root can read", os.path.exists(store) and oct(os.stat(store).st_mode & 0o777) == "0o600")
 
         print("== looking for web pages on machines")
-        check("who made a network card is named from the OS list", (desk.get("vendor"), devices.get(SLEEPER[1], {}).get("vendor")) == ("Xensource", "Private address"), f"{desk.get('vendor')} / {devices.get(SLEEPER[1], {}).get('vendor')}")
+        check("the vendor of a network card is named from the OS list", (desk.get("vendor"), devices.get(SLEEPER[1], {}).get("vendor")) == ("Xensource", "Private address"), f"{desk.get('vendor')} / {devices.get(SLEEPER[1], {}).get('vendor')}")
         check("nothing is said about web pages before the router has looked", desk.get("ports") is None and "ports" in desk, json.dumps(desk))
         lan.take()
         status, body = console.call("/api/devices/ports", {})
@@ -319,6 +358,48 @@ def main():
         check("a bad address is refused", console.call("/api/devices/ports", {"mac": "not-a-mac"})[0] == 400)
         check("looking needs the console's request header", console.call("/api/devices/ports", {"mac": DESK[1]}, header=False)[0] == 403)
         check("looking needs a signed-in session", console.call("/api/devices/ports", {"mac": DESK[1]}, cookie=False)[0] == 401)
+
+        print("== telling devices apart by what they say")
+        kind = lambda mac: (lambda d: (d.get("kind"), d.get("kindFrom"), d.get("detail")))(console.devices().get(mac, {}))
+        lan.take()
+        # A look at the network ran a moment ago, so the router makes this one wait a few seconds.
+        status, body = wait_for(15, lambda: (lambda r: r if r[0] == 200 else None)(console.call("/api/devices/scan", {}))) or (0, {})
+        asked = questions(lan.take())
+        check("a scan also asks, once by Bonjour and once by UPnP, what is out there on the local network", status == 200 and sum(q[1] == 5353 and b"_services" in q[2] for q in asked) == 1 and sum(q[1] == 1900 and q[2].startswith(b"M-SEARCH") for q in asked) == 1, f"{status} {str(asked)[:300]}")
+        check("before anything is heard, a kind is at most a guess from the name", kind(DESK[1])[0] is None and kind(LEASED[1])[:2] == ("computer", "name"), f"{kind(DESK[1])} {kind(LEASED[1])}")
+        lan.take()
+        os.write(lan.fd, bonjour(DESK, "_ipp._tcp", "Office printer", "ty=Brother HL-L2350DW series"))
+        check("a machine that announces a printer by Bonjour is listed as one, with its model", bool(wait_for(10, lambda: kind(DESK[1]) == ("printer", "announcement", "Brother HL-L2350DW series"))), json.dumps(console.devices().get(DESK[1])))
+        check("and the list says what it heard", any("_ipp._tcp" in c for c in console.devices().get(DESK[1], {}).get("clues", [])))
+        os.write(lan.fd, upnp(SLEEPER, "MediaRenderer", f"http://{SLEEPER[0]}:49152/description.xml"))
+        check("a machine that announces a media player by UPnP is listed as a television", bool(wait_for(10, lambda: kind(SLEEPER[1])[:2] == ("tv", "announcement"))), json.dumps(console.devices().get(SLEEPER[1])))
+        time.sleep(1)
+        check("the router asks that machine for the description page it pointed to", (SLEEPER[0], 49152) in connection_attempts(lan.peek()), str(connection_attempts(lan.peek())))
+        # Announcements that point elsewhere, or come from elsewhere, are not followed and not believed.
+        os.write(lan.fd, upnp(DESK, "MediaServer", "http://192.168.50.99:8080/description.xml"))
+        os.write(lan.fd, upnp(DESK, "MediaServer", "http://203.0.113.1/description.xml"))
+        os.write(lan.fd, bonjour(("10.9.9.9", "52:54:00:00:00:99"), "_axis-video._tcp", "Stranger", "md=Camera"))
+        os.write(wan.fd, bonjour(("203.0.113.50", "52:54:00:00:00:98"), "_axis-video._tcp", "Outsider", "md=Camera"))
+        os.write(wan.fd, upnp(("203.0.113.50", "52:54:00:00:00:98"), "MediaRenderer", "http://203.0.113.50/description.xml"))
+        time.sleep(2)
+        attempts = connection_attempts(lan.take()) + connection_attempts(wan.peek())
+        elsewhere = [a for a in attempts if a[0] in ("192.168.50.99", "203.0.113.1", "203.0.113.50", "10.9.9.9") or (a[0] == DESK[0] and a[1] not in DESK_WEB + [443])]
+        check("a description page is only ever fetched from the machine that advertised it", not elsewhere, str(attempts))
+        devices = console.devices()
+        check("what strangers and the upstream side announce is not taken in", len(devices) == 3 and not any(d.get("kind") == "camera" for d in devices.values()) and kind(DESK[1])[0] == "printer", json.dumps({m: d.get("kind") for m, d in devices.items()}))
+        # What the DHCP server passes on about a request for an address.
+        noted = subprocess.run([LIGNITE, "--root", ROOT, "dhcp-event", "add", LEASED[1], LEASED[0], "laptop"], capture_output=True, text=True, env={**os.environ, "DNSMASQ_VENDOR_CLASS": "MSFT 5.0", "DNSMASQ_REQUESTED_OPTIONS": "1,3,6,15,31,33,43,44,46,47,119,121,249,252"})
+        check("the DHCP server's note of a request is taken quietly", noted.returncode == 0 and not noted.stdout and not noted.stderr, noted.stdout + noted.stderr)
+        check("and tells the kind and the system, more surely than the name did", bool(wait_for(25, lambda: kind(LEASED[1]) == ("computer", "request", "Windows"))), json.dumps(console.devices().get(LEASED[1])))
+        odd = subprocess.run([LIGNITE, "--root", ROOT, "dhcp-event", "tftp", "12", "/srv/file"], capture_output=True, text=True)
+        check("a call it does not understand does not upset the DHCP server", odd.returncode == 0 and subprocess.run([LIGNITE, "--root", ROOT, "dhcp-event"], capture_output=True).returncode == 0, odd.stderr)
+        # What the administrator says outranks all of it.
+        status, body = console.call("/api/devices/kind", {"mac": DESK[1].upper(), "kind": "storage"})
+        check("saying what a machine is overrides what was worked out", status == 200 and kind(DESK[1])[:2] == ("storage", "label") and console.devices()[DESK[1]].get("label") == "storage", f"{status} {body}")
+        check("and taking it back has the router work it out again", console.call("/api/devices/kind", {"mac": DESK[1], "kind": None})[0] == 200 and kind(DESK[1])[:2] == ("printer", "announcement"))
+        check("a kind Lignite does not know is refused", console.call("/api/devices/kind", {"mac": DESK[1], "kind": "toaster"})[0] == 400 and console.call("/api/devices/kind", {"mac": "nobody", "kind": "tv"})[0] == 400)
+        check("saying so needs the console's request header and a signed-in session", console.call("/api/devices/kind", {"mac": DESK[1], "kind": "tv"}, header=False)[0] == 403 and console.call("/api/devices/kind", {"mac": DESK[1], "kind": "tv"}, cookie=False)[0] == 401)
+        console.call("/api/devices/kind", {"mac": SLEEPER[1], "kind": "speaker"})
 
         print("== a machine goes to sleep and is woken")
         lan.asleep.add(SLEEPER[0])
@@ -361,13 +442,15 @@ def main():
     sh("ip", "neigh", "flush", "dev", "lan0")
     after = lignite("devices").stdout
     check("machines that are off are still listed, so they can be woken", DESK[1] in after and SLEEPER[1] in after and "last seen" in after and LEASED[1] not in after, after)
+    kinds = {line.split()[2]: line.split("kind: ")[1] for line in after.splitlines() if "kind: " in line}
+    check("what they said about themselves, and what was said about them, is remembered", kinds.get(DESK[1]) == "printer (announcement)" and kinds.get(SLEEPER[1]) == "speaker (label)", after)
     done = lignite("wake", "192.168.50.30")
     time.sleep(0.5)
     check("and can be woken by address", done.returncode == 0 and len(wake_signals(lan.take(), SLEEPER[1])) == 3, done.stdout + done.stderr)
 
     print("== the upstream side")
     upstream = wan.take()
-    check("no wake signal, probe or question about local addresses left on it", not leaked(upstream), str(leaked(upstream))[:300])
+    check("no wake signal, probe, announcement question or question about local addresses left on it", not leaked(upstream), str(leaked(upstream))[:300])
 
     print()
     print("devices sandbox: all checks passed" if not failed else "devices sandbox: FAILURES above")

@@ -8,12 +8,24 @@ import { ArrowRight } from 'lucide-solid';
 import { zoneColor, type ZoneInfo } from './topology';
 import type { Rule } from './policy';
 import { connectionCurve } from './topologyGeometry';
-import { ANY_RADIUS, NODE_TOP, areaCaption, areaLabelPoint, connectionEnds, mapLayout, nodeStatus, ruleDestination, ruleLines, ruleSource, ruleTouches, type MapNode, type Position } from './map';
+import { ANY_RADIUS, NODE_BASE, NODE_TOP, areaCaption, areaLabelPoint, connectionEnds, mapLayout, nodeShape, nodeStatus, ruleDestination, ruleLines, ruleSource, ruleTouches, type MapNode, type NodeShape } from './map';
+import { kindName } from './devices';
 
 /** A predicted connection to point out: the rule that decides it, or none for the default block. */
 export type Trace = { source: string; destination: string; rule?: string };
 
 const ALLOW = '#9bc588', BLOCK = '#dd877b';
+
+/** The solid for a machine's shape, standing on the ground. */
+function solid(shape: NodeShape): THREE.BufferGeometry {
+  switch (shape.form) {
+    case 'cylinder': return new THREE.CylinderGeometry(shape.w / 2, shape.w / 2, shape.h, 20);
+    case 'hexagon': return new THREE.CylinderGeometry(shape.w / 2, shape.w / 2, shape.h, 6);
+    case 'sphere': return new THREE.SphereGeometry(shape.w / 2, 16, 12);
+    case 'gem': return new THREE.OctahedronGeometry(shape.w / 2);
+    default: return new THREE.BoxGeometry(shape.w, shape.h, shape.d);
+  }
+}
 type Point = { x: number; y: number; visible: boolean };
 
 export default function NetworkMap(props: {
@@ -177,7 +189,7 @@ export default function NetworkMap(props: {
       for (const a of Object.values(l.areas)) project(`zone:${a.zone}`, areaLabelPoint(a));
       project('zone:Any', [0, 0, ANY_RADIUS]);
       project('router', [0, 1.05, 0]);
-      for (const n of labelled()) { const p = l.nodes[n.id]; if (p) project(n.id, [p[0], NODE_TOP + 0.25, p[2]]); }
+      for (const n of labelled()) { const p = l.nodes[n.id]; if (p) project(n.id, [p[0], (l.tops[n.id] ?? NODE_TOP) + 0.25, p[2]]); }
       for (const line of lines()) project(`rule:${line.rule.id}`, connectionCurve(line.a, line.b, line.lane).getPoint(0.5).toArray());
       setScreen(entries);
     }
@@ -223,13 +235,13 @@ export default function NetworkMap(props: {
       const p = l.nodes[n.id];
       if (!p) continue;
       const color = new THREE.Color(colorOf(n.zone)), picked = props.selected === n.id;
-      const box = new THREE.BoxGeometry(0.62, NODE_TOP - 0.06, 0.62);
+      const shape = nodeShape(n.type), box = solid(shape);
       // Solid: online. A faint outline: seen before, not there now. Greyed: configured, never observed.
       const material = n.state === 'offline'
         ? new THREE.MeshStandardMaterial({ color, transparent: true, opacity: picked ? 0.5 : 0.2, depthWrite: false })
         : new THREE.MeshStandardMaterial({ color: n.state === 'unseen' ? color.clone().lerp(new THREE.Color('#77837c'), 0.7) : color, emissive: picked ? '#3d5236' : '#000000', roughness: 0.5 });
       const mesh = add(new THREE.Mesh(box, material));
-      mesh.position.set(p[0], (NODE_TOP + 0.06) / 2, p[2]); mesh.userData.endpoint = n.id; mesh.userData.hover = n.id;
+      mesh.position.set(p[0], NODE_BASE + shape.h / 2, p[2]); mesh.userData.endpoint = n.id; mesh.userData.hover = n.id;
       if (picked) mesh.scale.setScalar(1.2);
       pickable.push(mesh); hoverable.push(mesh);
       if (n.state === 'offline') {
@@ -323,7 +335,7 @@ export default function NetworkMap(props: {
           {h => (
             <div class="map-tip" style={{ left: `${h().x}px`, top: `${h().y}px` }}>
               <Show when={hovered()} fallback={<><strong>{props.routerName}</strong><small>This router · every network meets here</small></>}>
-                {n => <><strong>{n().name}</strong><small>{[n().address, n().zone].filter(Boolean).join(' · ')}</small><small>{nodeStatus(n(), now())}</small><Show when={n().vendor}><small>{n().vendor}</small></Show></>}
+                {n => <><strong>{n().name}</strong><Show when={n().type || n().detail}><small>{[n().type ? kindName(n().type) : '', n().detail].filter(Boolean).join(' · ')}</small></Show><small>{[n().address, n().zone].filter(Boolean).join(' · ')}</small><small>{nodeStatus(n(), now())}</small><Show when={n().vendor}><small>{n().vendor}</small></Show></>}
               </Show>
             </div>
           )}

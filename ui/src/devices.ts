@@ -87,3 +87,28 @@ export function nextSort(current: Sort, key: SortKey): Sort {
   if (current?.key !== key) return { key, descending: false };
   return current.descending ? null : { key, descending: true };
 }
+
+/** The kinds of device the router tells apart, in the order they are offered. */
+export const KIND_NAMES: Record<string, string> = {
+  phone: 'Phone', tablet: 'Tablet', computer: 'Computer', tv: 'TV or streaming box', speaker: 'Speaker', printer: 'Printer',
+  console: 'Games console', storage: 'Network storage', camera: 'Camera', network: 'Network equipment', iot: 'Smart-home device', other: 'Something else',
+};
+
+export const kindName = (kind: string | null | undefined): string => (kind ? KIND_NAMES[kind] || kind : 'Not known');
+
+/** How sure the kind is, in words: what it rests on. */
+export function kindBasis(from: string | null | undefined): string {
+  switch (from) {
+    case 'label': return 'You said so';
+    case 'announcement': return 'It announces itself';
+    case 'request': return 'From how it asks for its address';
+    case 'name': return 'A guess from its name';
+    case 'vendor': return 'A guess from its vendor';
+    default: return '';
+  }
+}
+
+/** The line under a device's kind: its model or system, and what the kind rests on. */
+export function kindNote(device: { kind: string | null; kindFrom: string | null; detail: string | null }): string {
+  return [device.detail, device.kind ? kindBasis(device.kindFrom) : ''].filter(Boolean).join(' · ');
+}

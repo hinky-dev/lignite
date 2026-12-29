@@ -28,6 +28,7 @@ mod devices;
 mod drives;
 mod dnsblock;
 mod fetch;
+mod identify;
 mod live;
 mod media;
 mod nic;
@@ -202,6 +203,14 @@ enum Command {
     /// runs the plugins it ships with: as a separate program, like any other.
     #[command(hide = true)]
     PluginRun { id: String },
+    /// Take a note of one request for an address. The DHCP server runs this
+    /// for every request while devices are being told apart.
+    #[command(hide = true)]
+    DhcpEvent {
+        /// What the DHCP server passes: the action, hardware address, address and name.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Drives attached to the router: list them, unlock and mount them.
     Drives {
         /// Also take disk images attached as loop devices (`losetup`).
@@ -502,7 +511,9 @@ fn run(cli: Cli) -> Result<()> {
                 out!("No machines known yet.");
             }
             let vendors = oui::Vendors::load(&sys);
-            for d in list {
+            for mut d in list {
+                d.vendor = vendors.lookup(&d.mac);
+                d.identify();
                 let seen = match (d.online, d.last_seen) {
                     (true, _) => "online".to_string(),
                     (false, Some(t)) => format!("last seen {} ago", ago(sys::now().saturating_sub(t))),
@@ -513,14 +524,19 @@ fn run(cli: Cli) -> Result<()> {
                     Some(_) => "  web: none".to_string(),
                     None => String::new(),
                 };
+                // What it is, and what that rests on: a label, an announcement, its request, its name or its vendor.
+                let kind = match (d.kind, d.kind_from) {
+                    (Some(kind), Some(from)) => format!("  kind: {kind} ({from})"),
+                    _ => String::new(),
+                };
                 out!(
-                    "{:<20} {:<15} {:<17} {:<10} {:<8} {seen:<22} {}{pages}",
+                    "{:<20} {:<15} {:<17} {:<10} {:<8} {seen:<22} {}{pages}{kind}",
                     d.name.as_deref().unwrap_or("-"),
                     d.address.as_deref().unwrap_or("-"),
                     d.mac,
                     d.zone.as_deref().unwrap_or("-"),
                     d.addressing,
-                    vendors.lookup(&d.mac).unwrap_or_default()
+                    d.vendor.clone().unwrap_or_default()
                 );
             }
             Ok(())
@@ -569,6 +585,14 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::PluginRun { .. } => unreachable!("handled before anything else"),
+        Command::DhcpEvent { args } => {
+            // Whatever happens here, the DHCP server must not be held up or told of a failure.
+            let read = |name: &str| std::env::var(name).ok();
+            if let Some(note) = identify::dhcp_note(&args, read("DNSMASQ_VENDOR_CLASS").as_deref(), read("DNSMASQ_REQUESTED_OPTIONS").as_deref()) {
+                let _ = identify::leave_note(&sys, &note);
+            }
+            Ok(())
+        }
         Command::Plugins { action } => {
             let cfg = apply::load_config(&sys)?;
             match action.unwrap_or(PluginsCommand::List { json: false }) {

@@ -172,3 +172,27 @@ test('captions and status in words',()=>{
   assert.equal(nodeStatus(byId('peer:Roaming:kA='),now),'Connected');
   assert.equal(nodeStatus({...byId('peer:Roaming:kA='),state:'unseen'},now),'Never connected');
 });
+
+import {nodeShape,NODE_BASE} from '../src/map.ts';
+
+test('each kind of device has its own shape, and a rule\'s line meets the top of it',()=>{
+  const kinds=['phone','tablet','computer','tv','speaker','printer','console','storage','camera','network','iot'];
+  const shapes=kinds.map(k=>JSON.stringify(nodeShape(k)));
+  assert.equal(new Set(shapes).size,kinds.length,'no two kinds look the same');
+  const plain=JSON.stringify(nodeShape(null));
+  assert.ok(!shapes.includes(plain),'a known kind never looks like an unknown one');
+  assert.equal(JSON.stringify(nodeShape('other')),plain);
+  assert.equal(JSON.stringify(nodeShape('something new')),plain);
+  // Every shape fits in its cell, so neighbours never touch.
+  for(const k of [...kinds,null]){const s=nodeShape(k);assert.ok(s.w<CELL-.3&&s.d<CELL-.3&&s.h>0&&s.h<=.6,`${k}`)}
+  assert.equal(NODE_TOP,NODE_BASE+nodeShape(null).h);
+  // The device list's kind reaches the map, for found devices and for hosts alike.
+  const typed=mapNodes(config(),[device('aa:bb:cc:00:00:10','192.168.11.10','LAN',true,{kind:'storage',detail:'DS220+'}),device('aa:bb:cc:00:00:40','192.168.11.40','LAN',true,{kind:'tv'}),device('aa:bb:cc:00:00:41','192.168.11.41','LAN',true)],null,now);
+  const of=id=>typed.find(n=>n.id===id);
+  assert.deepEqual([of('nas').type,of('nas').detail,of('device:aa:bb:cc:00:00:40').type,of('device:aa:bb:cc:00:00:41').type,of('printer').type,of('peer:Roaming:kA=').type],['storage','DS220+','tv',null,null,null]);
+  const l=mapLayout(zones,typed);
+  assert.equal(l.tops.nas,NODE_BASE+nodeShape('storage').h);
+  assert.equal(l.tops['device:aa:bb:cc:00:00:41'],NODE_TOP);
+  const line=ruleLines([{id:'r',name:'r',source:'LAN',destination:'LAN',sourceHost:'nas',destinationHost:'device:aa:bb:cc:00:00:40',protocol:'Any',port:'Any',action:'Allow',enabled:true}],l)[0];
+  assert.deepEqual([line.a[1],line.b[1]],[l.tops.nas,NODE_BASE+nodeShape('tv').h]);
+});

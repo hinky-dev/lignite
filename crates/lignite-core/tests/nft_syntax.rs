@@ -82,6 +82,7 @@ fn everything_on() -> Config {
     c.samba.enabled = true;
     c.samba.networks = vec!["LAN".into()];
     c.media.enabled = true;
+    c.devices.identify = true;
     c.media.networks = vec!["LAN".into(), "IoT".into()];
     c.media.folders = vec![MediaFolder { path: "/srv/media".into(), kind: MediaKind::All }];
     c.vpn.wireguard = vec![WgTunnel { name: "VPN".into(), interface: "wg0".into(), address: "10.90.0.1/24".into(), listen_port: 51820, management: true, peers: vec![] }];

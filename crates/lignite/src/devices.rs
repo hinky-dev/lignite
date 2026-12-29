@@ -11,6 +11,7 @@
 //! Nothing here ever sends on an upstream (WAN) network: every socket is tied
 //! to the interface of a local network.
 
+use crate::identify::{self, Clues, Kind};
 use crate::sys::{now, Sys};
 use crate::telemetry::Lease;
 use anyhow::{anyhow, bail, Result};
@@ -29,6 +30,10 @@ const ONLINE_SECS: u64 = 90;
 /// Remembered machines are dropped after this long without a sign of life.
 const FORGET_SECS: u64 = 90 * 86400;
 const MAX_REMEMBERED: usize = 2000;
+/// What was heard from an address is kept this long, and for this many
+/// addresses, while the machine behind it is not known yet.
+const UNPLACED_SECS: u64 = 120;
+const MAX_UNPLACED: usize = 256;
 /// The store is rewritten at most this often for a new machine, and at most
 /// every `SAVE_SECS` for a changed last-seen time.
 const SAVE_NEW_SECS: u64 = 60;
@@ -145,6 +150,12 @@ struct Seen {
 #[derive(Default, Serialize, Deserialize)]
 struct Store {
     devices: BTreeMap<String, Seen>,
+    /// What each machine has said about itself.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    clues: BTreeMap<String, Clues>,
+    /// What the administrator said each machine is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    labels: BTreeMap<String, Kind>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -165,13 +176,40 @@ pub struct Device {
     pub lease_expires: Option<u64>,
     /// The router remembers it by itself, so it can be forgotten.
     pub remembered: bool,
-    /// Who made its network card, when the address says. Filled in by the
+    /// The vendor of its network card, when the address says. Filled in by the
     /// caller, which holds the list.
     pub vendor: Option<String>,
     /// Common web ports found open on it. `None`: not looked at yet.
     pub ports: Option<Vec<u16>>,
     /// When it was last looked at for open ports.
     pub ports_checked: Option<u64>,
+    /// What kind of thing it is (`phone`, `printer`, …), as far as can be told.
+    pub kind: Option<&'static str>,
+    /// What that rests on: `label` (the administrator said so), `announcement`,
+    /// `request` (how it asked for its address), `name` or `vendor`.
+    pub kind_from: Option<&'static str>,
+    /// Its model or operating system, when it has said.
+    pub detail: Option<String>,
+    /// What the administrator said it is.
+    pub label: Option<&'static str>,
+    /// What it has said about itself, in words.
+    pub clues: Vec<String>,
+    /// The same, as it was heard. Used to work out the fields above.
+    #[serde(skip)]
+    pub heard: Option<Clues>,
+}
+
+impl Device {
+    /// Works out what the machine is, once its name and vendor are filled in.
+    pub fn identify(&mut self) {
+        let heard = self.heard.take().unwrap_or_default();
+        let label = self.label.and_then(Kind::parse);
+        let id = identify::classify(&heard, label, self.name.as_deref(), self.vendor.as_deref());
+        self.kind = id.kind.map(Kind::as_str);
+        self.kind_from = id.from;
+        self.detail = id.detail;
+        self.clues = heard.in_words();
+    }
 }
 
 #[derive(Default)]
@@ -183,6 +221,11 @@ pub struct Tracker {
     /// Open web ports by machine, and when they were looked for. Not kept
     /// across restarts: it is a picture of a moment.
     ports: HashMap<String, (Vec<u16>, u64)>,
+    clues: BTreeMap<String, Clues>,
+    labels: BTreeMap<String, Kind>,
+    /// Heard from an address no machine is known at yet. Kept briefly, for
+    /// when the machine shows up in the neighbour table.
+    unplaced: HashMap<Ipv4Addr, (Clues, u64)>,
     dirty: bool,
     new_device: bool,
     saved_at: u64,
@@ -194,8 +237,10 @@ impl Tracker {
     pub fn load(sys: &Sys) -> Self {
         let store: Store = sys.read(STORE).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let seen = store.devices.into_iter().filter_map(|(mac, s)| Some((normalise_mac(&mac)?, s))).collect();
+        let clues = store.clues.into_iter().filter_map(|(mac, c)| Some((normalise_mac(&mac)?, c))).collect();
+        let labels = store.labels.into_iter().filter_map(|(mac, k)| Some((normalise_mac(&mac)?, k))).collect();
         // `saved_at` stays 0: the first new machine is written down at once.
-        Self { seen, ..Self::default() }
+        Self { seen, clues, labels, ..Self::default() }
     }
 
     /// Takes in a look at the neighbour table and the current leases.
@@ -275,7 +320,73 @@ impl Tracker {
                 self.dirty = true;
             }
         }
+        // What was heard from an address before its machine was known.
+        if !self.unplaced.is_empty() {
+            self.unplaced.retain(|_, (_, heard)| time.saturating_sub(*heard) <= UNPLACED_SECS);
+            let placed: Vec<(Ipv4Addr, String)> = self.unplaced.keys().filter_map(|a| Some((*a, self.mac_at(*a)?))).collect();
+            for (address, mac) in placed {
+                if let Some((clues, _)) = self.unplaced.remove(&address) {
+                    self.dirty |= self.clues.entry(mac).or_default().absorb(&clues);
+                }
+            }
+        }
         self.prune(time);
+    }
+
+    /// The machine last seen at an address.
+    fn mac_at(&self, address: Ipv4Addr) -> Option<String> {
+        let text = address.to_string();
+        self.seen.iter().filter(|(_, s)| s.address == text).max_by_key(|(_, s)| s.last_seen).map(|(mac, _)| mac.clone())
+    }
+
+    /// Takes in what a machine said about itself, by hardware address.
+    pub fn heard_from(&mut self, mac: &str, clues: &Clues) {
+        if !clues.is_empty() {
+            self.dirty |= self.clues.entry(mac.to_string()).or_default().absorb(clues);
+        }
+    }
+
+    /// The same for something heard on the network, where only the sender's
+    /// address is known. Returns the machine, when it is a known one.
+    pub fn heard_at(&mut self, time: u64, address: Ipv4Addr, clues: &Clues) -> Option<String> {
+        if clues.is_empty() {
+            return self.mac_at(address);
+        }
+        match self.mac_at(address) {
+            Some(mac) => {
+                self.heard_from(&mac, clues);
+                Some(mac)
+            }
+            None => {
+                if self.unplaced.len() < MAX_UNPLACED || self.unplaced.contains_key(&address) {
+                    let slot = self.unplaced.entry(address).or_insert_with(|| (Clues::default(), time));
+                    slot.0.absorb(clues);
+                    slot.1 = time;
+                }
+                None
+            }
+        }
+    }
+
+    /// Whether a machine's UPnP description page is due to be fetched, and
+    /// notes that it is being fetched now.
+    pub fn describe_due(&mut self, time: u64, mac: &str) -> bool {
+        let c = self.clues.entry(mac.to_string()).or_default();
+        let due = c.described == 0 || time.saturating_sub(c.described) >= identify::DESCRIBE_AGAIN_SECS;
+        if due {
+            c.described = time.max(1);
+            self.dirty = true;
+        }
+        due
+    }
+
+    /// Says what a machine is, or with `None` leaves it to be worked out.
+    pub fn set_label(&mut self, mac: &str, kind: Option<Kind>) {
+        match kind {
+            Some(k) => self.labels.insert(mac.to_string(), k),
+            None => self.labels.remove(mac),
+        };
+        self.new_device = true;
     }
 
     fn prune(&mut self, time: u64) {
@@ -287,6 +398,15 @@ impl Tracker {
             ages.sort_unstable();
             let limit = ages[MAX_REMEMBERED - 1];
             self.seen.retain(|_, s| age(s) <= limit);
+        }
+        // Clues go with the machine. A label is the administrator's and stays
+        // while the machine is known in any way; only their number is bounded.
+        if self.seen.len() != before {
+            let seen = &self.seen;
+            self.clues.retain(|mac, _| seen.contains_key(mac));
+        }
+        while self.labels.len() > MAX_REMEMBERED {
+            self.labels.pop_first();
         }
         self.dirty |= self.seen.len() != before;
     }
@@ -315,11 +435,17 @@ impl Tracker {
                     vendor: None,
                     ports: None,
                     ports_checked: None,
+                    kind: None,
+                    kind_from: None,
+                    detail: None,
+                    label: None,
+                    clues: vec![],
+                    heard: None,
                 };
                 (mac.clone(), device)
             })
             .collect();
-        let blank = |mac: &str| Device { mac: mac.to_string(), name: None, address: None, zone: None, online: false, last_seen: None, addressing: "static", lease_expires: None, remembered: false, vendor: None, ports: None, ports_checked: None };
+        let blank = |mac: &str| Device { mac: mac.to_string(), name: None, address: None, zone: None, online: false, last_seen: None, addressing: "static", lease_expires: None, remembered: false, vendor: None, ports: None, ports_checked: None, kind: None, kind_from: None, detail: None, label: None, clues: vec![], heard: None };
         for lease in leases {
             let Some(mac) = normalise_mac(&lease.mac) else { continue };
             let d = devices.entry(mac.clone()).or_insert_with(|| blank(&mac));
@@ -354,6 +480,8 @@ impl Tracker {
                 d.ports = Some(ports.clone());
                 d.ports_checked = Some(*when);
             }
+            d.heard = self.clues.get(&d.mac).cloned();
+            d.label = self.labels.get(&d.mac).map(|k| k.as_str());
         }
         out.sort_by_key(|d| {
             let zone = d.zone.as_deref().and_then(|z| order.get(z).copied()).unwrap_or(usize::MAX);
@@ -399,6 +527,7 @@ impl Tracker {
         let known = self.seen.remove(mac).is_some();
         self.live.remove(mac);
         self.ports.remove(mac);
+        self.dirty |= self.clues.remove(mac).is_some() | self.labels.remove(mac).is_some();
         self.dirty |= known;
         known
     }
@@ -409,7 +538,7 @@ impl Tracker {
     }
 
     pub fn save(&mut self, sys: &Sys, time: u64) -> Result<()> {
-        let store = Store { devices: self.seen.clone() };
+        let store = Store { devices: self.seen.clone(), clues: self.clues.iter().filter(|(_, c)| !c.is_empty()).map(|(m, c)| (m.clone(), c.clone())).collect(), labels: self.labels.clone() };
         sys.write(STORE, &serde_json::to_string_pretty(&store)?, 0o600)?;
         self.dirty = false;
         self.new_device = false;
@@ -445,6 +574,24 @@ impl Tracker {
             self.live.insert("02:00:5e:aa:00:10".into(), Nud::Reachable);
             self.seen.insert("02:00:5e:aa:00:20".into(), Seen { address: at(20), zone: zone.name, hostname: Some("buildbox".into()), leased: false, first_seen: time - 40 * 86400, last_seen: time - 3 * 86400 });
         }
+        // What such machines would say about themselves, by the names the demo gives them.
+        self.clues.clear();
+        if cfg.devices.identify {
+            let set = |list: &[&str]| list.iter().map(|s| s.to_string()).collect();
+            for (mac, s) in &self.seen {
+                let clues = match s.hostname.as_deref() {
+                    Some("laptop") => Clues { dhcp_options: Some("1,121,3,6,15,108,114,119,162,252,95,44,46".into()), ..Clues::default() },
+                    Some("phone") => Clues { dhcp_vendor: Some("android-dhcp-14".into()), dhcp_options: Some("1,3,6,15,26,28,51,58,59,43,114,108".into()), ..Clues::default() },
+                    Some("tv") => Clues { services: set(&["_googlecast._tcp"]), model: Some("Chromecast Ultra".into()), upnp_types: set(&["dial"]), ..Clues::default() },
+                    Some("printer") => Clues { services: set(&["_ipp._tcp", "_scanner._tcp"]), model: Some("HP OfficeJet Pro 9010".into()), ..Clues::default() },
+                    Some("thermostat") => Clues { services: set(&["_hap._tcp"]), ..Clues::default() },
+                    Some("tablet") => Clues { services: set(&["_companion-link._tcp"]), model: Some("iPad13,4".into()), ..Clues::default() },
+                    Some("nas") => Clues { services: set(&["_smb._tcp", "_adisk._tcp"]), upnp_types: set(&["MediaServer"]), upnp_name: Some("DiskStation".into()), upnp_vendor: Some("Synology".into()), upnp_model: Some("DS220+".into()), ..Clues::default() },
+                    _ => continue,
+                };
+                self.clues.insert(mac.clone(), clues);
+            }
+        }
     }
 }
 
@@ -459,6 +606,12 @@ pub fn tick(sys: &Sys, cfg: &Config, leases: &[Lease], demo: bool, tracker: &std
     let seen = neighbours(sys);
     let targets = {
         let mut t = tracker.lock().unwrap();
+        if cfg.devices.identify {
+            // What the DHCP server passed on since the last look.
+            for note in identify::take_notes(sys) {
+                t.heard_from(&note.mac, &note.clues());
+            }
+        }
         t.observe(time, &local_zones(cfg), &seen, leases);
         t.save_if_due(sys, time);
         if time <= t.watch_until { t.nudge_targets(time, cfg, leases) } else { vec![] }
@@ -845,6 +998,56 @@ mod tests {
         assert_eq!(t.list(10_000, &cfg, &[]).len(), 1);
         t.observe(10_000 + FORGET_SECS + 1, &zones, &[], &[]);
         assert!(t.list(10_000 + FORGET_SECS + 1, &cfg, &[]).is_empty());
+    }
+
+    #[test]
+    fn keeps_what_each_machine_says_about_itself() {
+        let dir = std::env::temp_dir().join(format!("lignite-clues-{}", std::process::id()));
+        let sys = Sys::new(Some(dir.clone()), false);
+        let cfg = cfg();
+        let zones = local_zones(&cfg);
+        let leases = [lease("aa:bb:cc:00:00:50", "192.168.11.150", "kitchen")];
+        let said = |services: &[&str]| Clues { services: services.iter().map(|s| s.to_string()).collect(), ..Clues::default() };
+        let mut t = Tracker::default();
+        // Heard before the machine is known: kept by address, and placed once it shows up.
+        assert_eq!(t.heard_at(10_000, "192.168.11.20".parse().unwrap(), &said(&["_ipp._tcp"])), None);
+        t.observe(10_000, &zones, &parse_neighbours(TABLE), &leases);
+        assert_eq!(t.heard_at(10_001, "192.168.11.20".parse().unwrap(), &said(&["_scanner._tcp"])).as_deref(), Some("aa:bb:cc:00:00:20"));
+        // The DHCP server's note comes by hardware address.
+        t.heard_from("aa:bb:cc:00:00:50", &Clues { dhcp_vendor: Some("android-dhcp-14".into()), ..Clues::default() });
+        let identified = |t: &Tracker| {
+            let mut list = t.list(10_002, &cfg, &leases);
+            list.iter_mut().for_each(Device::identify);
+            list
+        };
+        let list = identified(&t);
+        let by = |list: &[Device], mac: &str| list.iter().position(|d| d.mac == mac).unwrap();
+        let printer = &list[by(&list, "aa:bb:cc:00:00:20")];
+        assert_eq!((printer.kind, printer.kind_from, printer.clues.as_slice()), (Some("printer"), Some("announcement"), ["Bonjour: _ipp._tcp, _scanner._tcp".to_string()].as_slice()));
+        let phone = &list[by(&list, "aa:bb:cc:00:00:50")];
+        assert_eq!((phone.kind, phone.kind_from, phone.detail.as_deref(), phone.label), (Some("phone"), Some("request"), Some("Android"), None));
+        // What the administrator says wins, survives a restart, and can be taken back.
+        t.set_label("aa:bb:cc:00:00:50", Some(Kind::Tablet));
+        t.save(&sys, 10_003).unwrap();
+        let mut again = Tracker::load(&sys);
+        let list = identified(&again);
+        let tablet = &list[by(&list, "aa:bb:cc:00:00:50")];
+        assert_eq!((tablet.kind, tablet.kind_from, tablet.label, tablet.detail.as_deref()), (Some("tablet"), Some("label"), Some("tablet"), Some("Android")));
+        assert_eq!(list[by(&list, "aa:bb:cc:00:00:20")].kind, Some("printer"), "clues are remembered too");
+        again.set_label("aa:bb:cc:00:00:50", None);
+        assert_eq!(identified(&again)[by(&list, "aa:bb:cc:00:00:50")].kind_from, Some("request"));
+        // A description page is fetched once a day at most.
+        assert!(again.describe_due(20_000, "aa:bb:cc:00:00:20"));
+        assert!(!again.describe_due(20_500, "aa:bb:cc:00:00:20"));
+        assert!(again.describe_due(20_000 + 86_400, "aa:bb:cc:00:00:20"));
+        // Forgetting a machine forgets what it said; a stranger's words are not kept for long.
+        assert!(again.forget("aa:bb:cc:00:00:20"));
+        again.observe(10_004, &zones, &[], &leases);
+        assert!(identified(&again).iter().all(|d| d.mac != "aa:bb:cc:00:00:20"));
+        again.heard_at(30_000, "192.168.11.99".parse().unwrap(), &said(&["_hap._tcp"]));
+        again.observe(30_500, &zones, &[], &leases);
+        assert!(again.unplaced.is_empty());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

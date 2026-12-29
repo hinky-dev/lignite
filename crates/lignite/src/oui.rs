@@ -1,4 +1,4 @@
-//! Who made a network card, from the first half of its hardware address.
+//! The vendor of a network card, from the first half of its hardware address.
 //!
 //! The list is the IEEE's, as packaged by Debian (`ieee-data`, or `hwdata`);
 //! Lignite reads it and ships none of its own. Without the package there are
@@ -47,7 +47,7 @@ impl Vendors {
         self.0.len()
     }
 
-    /// The maker of the card with this address (`aa:bb:cc:dd:ee:ff`).
+    /// The vendor of the card with this address (`aa:bb:cc:dd:ee:ff`).
     ///
     /// Phones and laptops often invent an address per network to avoid being
     /// followed around. Those have a bit set that no manufacturer's block
@@ -99,7 +99,7 @@ mod tests {
     const LIST: &str = "OUI/MA-L                                                    Organization\ncompany_id                                                  Organization\n\n28-6F-B9   (hex)\t\tNokia Shanghai Bell Co., Ltd.\n286FB9     (base 16)\t\tNokia Shanghai Bell Co., Ltd.\n\t\t\t\tNo.388 Ning Qiao Road\n\n68-05-CA   (hex)\t\tIntel Corporate\n9C-EB-E8   (hex)\t\tBizLink (Kunshan) Co.,Ltd\n00-11-32   (hex)\t\tSynology Incorporated\n00-1B-21   (hex)\t\tINTEL CORPORATION\nF0-9F-C2   (hex)\t\tUbiquiti Inc\nZZ-11-22   (hex)\t\tNot a block\n00-11   (hex)\t\tToo short\n";
 
     #[test]
-    fn names_the_maker_of_a_card() {
+    fn names_the_vendor_of_a_card() {
         let v = Vendors::parse(LIST);
         assert_eq!(v.len(), 6, "only well-formed lines count");
         assert_eq!(v.lookup("68:05:ca:7d:5e:cb").as_deref(), Some("Intel Corporate"));

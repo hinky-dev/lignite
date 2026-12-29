@@ -25,6 +25,10 @@ export type MapNode = {
   /** Unix seconds; null when never seen or not known. */
   lastSeen: number | null;
   vendor: string | null;
+  /** What kind of thing it is (`phone`, `printer`, …), when the router can tell. It decides the shape. */
+  type: string | null;
+  /** Its model or operating system, when it has said. */
+  detail: string | null;
 };
 
 /** A handshake this recent means a VPN peer is connected (WireGuard renews about every two minutes while in use). */
@@ -69,14 +73,14 @@ export function mapNodes(config: Config, devices: Device[], vpn: VpnStatus | nul
     if (d) used.add(d);
     add({
       id: h.id, kind: 'host', host: h.id, mac: mac || d?.mac.toLowerCase() || null, name: h.name, address: h.address, zone: h.zone,
-      state: d ? (d.online ? 'online' : 'offline') : 'unseen', lastSeen: d?.lastSeen ?? null, vendor: d?.vendor ?? null,
+      state: d ? (d.online ? 'online' : 'offline') : 'unseen', lastSeen: d?.lastSeen ?? null, vendor: d?.vendor ?? null, type: d?.kind ?? null, detail: d?.detail ?? null,
     });
   }
 
   for (const d of devices) {
     if (used.has(d) || !d.zone) continue;
     const mac = d.mac.toLowerCase();
-    add({ id: `device:${mac}`, kind: 'device', host: null, mac, name: deviceName(d), address: d.address, zone: d.zone, state: d.online ? 'online' : 'offline', lastSeen: d.lastSeen, vendor: d.vendor });
+    add({ id: `device:${mac}`, kind: 'device', host: null, mac, name: deviceName(d), address: d.address, zone: d.zone, state: d.online ? 'online' : 'offline', lastSeen: d.lastSeen, vendor: d.vendor, type: d.kind ?? null, detail: d.detail ?? null });
   }
 
   for (const tunnel of config.vpn.wireguard) {
@@ -91,7 +95,7 @@ export function mapNodes(config: Config, devices: Device[], vpn: VpnStatus | nul
         if (host.state === 'unseen') { host.state = state; host.lastSeen = seen; }
         continue;
       }
-      add({ id: `peer:${tunnel.name}:${peer.publicKey}`, kind: 'peer', host: null, mac: null, name: peer.name || address || 'VPN peer', address, zone: tunnel.name, state, lastSeen: seen, vendor: null });
+      add({ id: `peer:${tunnel.name}:${peer.publicKey}`, kind: 'peer', host: null, mac: null, name: peer.name || address || 'VPN peer', address, zone: tunnel.name, state, lastSeen: seen, vendor: null, type: null, detail: null });
     }
   }
   return out;
@@ -136,8 +140,39 @@ export type MapLayout = {
   areas: Record<string, Area>;
   /** Where each machine stands, by node id. */
   nodes: Record<string, Position>;
+  /** How high each machine's shape reaches, which is where a rule's line meets it. */
+  tops: Record<string, number>;
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
 };
+
+/** A machine's shape on the map: its outline, and its width, height and depth. */
+export type NodeShape = { form: 'box' | 'cylinder' | 'sphere' | 'gem' | 'hexagon'; w: number; h: number; d: number };
+
+/** How far above the ground every shape starts. */
+export const NODE_BASE = 0.03;
+
+/**
+ * Each kind of device has a shape that looks a little like it: a phone is a
+ * thin upright slab, a television a wide thin one, a printer a low box, a
+ * speaker a cylinder. A machine of no known kind is a plain cube. Every shape
+ * fits in one cell of an area.
+ */
+export function nodeShape(type: string | null | undefined): NodeShape {
+  switch (type) {
+    case 'phone': return { form: 'box', w: 0.3, h: 0.54, d: 0.1 };
+    case 'tablet': return { form: 'box', w: 0.5, h: 0.6, d: 0.1 };
+    case 'computer': return { form: 'box', w: 0.66, h: 0.34, d: 0.5 };
+    case 'tv': return { form: 'box', w: 0.8, h: 0.46, d: 0.08 };
+    case 'speaker': return { form: 'cylinder', w: 0.4, h: 0.54, d: 0.4 };
+    case 'printer': return { form: 'box', w: 0.7, h: 0.28, d: 0.54 };
+    case 'console': return { form: 'box', w: 0.66, h: 0.16, d: 0.44 };
+    case 'storage': return { form: 'box', w: 0.36, h: 0.6, d: 0.56 };
+    case 'camera': return { form: 'sphere', w: 0.46, h: 0.46, d: 0.46 };
+    case 'network': return { form: 'hexagon', w: 0.62, h: 0.24, d: 0.62 };
+    case 'iot': return { form: 'gem', w: 0.5, h: 0.5, d: 0.5 };
+    default: return { form: 'box', w: 0.5, h: 0.5, d: 0.5 };
+  }
+}
 
 /** Distance between neighbouring machines. */
 export const CELL = 1.3;
@@ -192,6 +227,7 @@ export function mapLayout(zones: ZoneInfo[], nodes: MapNode[]): MapLayout {
   place(zones.filter(z => z.kind === 'lan'), 1);
 
   const positions: Record<string, Position> = {};
+  const tops: Record<string, number> = {};
   for (const [zone, list] of Object.entries(members)) {
     const a = areas[zone];
     const side = a.z < 0 ? -1 : 1;
@@ -203,6 +239,7 @@ export function mapLayout(zones: ZoneInfo[], nodes: MapNode[]): MapLayout {
       const x = a.x + ((i % a.columns) - (inRow - 1) / 2) * CELL;
       const z = centre + side * (row - (rows - 1) / 2) * CELL;
       positions[n.id] = [x, 0, z];
+      tops[n.id] = NODE_BASE + nodeShape(n.type).h;
     });
   }
 
@@ -211,7 +248,7 @@ export function mapLayout(zones: ZoneInfo[], nodes: MapNode[]): MapLayout {
     bounds.minX = Math.min(bounds.minX, a.x - a.w / 2); bounds.maxX = Math.max(bounds.maxX, a.x + a.w / 2);
     bounds.minZ = Math.min(bounds.minZ, a.z - a.d / 2); bounds.maxZ = Math.max(bounds.maxZ, a.z + a.d / 2);
   }
-  return { areas, nodes: positions, bounds };
+  return { areas, nodes: positions, tops, bounds };
 }
 
 /** Which area a point on the ground is in. */
@@ -226,8 +263,8 @@ export function areaLabelPoint(a: Area): Position {
 
 /** Height at which a rule's line meets the ground of an area. */
 const GROUND = 0.06;
-/** Height at which it meets the top of a machine. */
-export const NODE_TOP = 0.56;
+/** Height at which it meets the top of a machine of no known kind. */
+export const NODE_TOP = NODE_BASE + nodeShape(null).h;
 
 const edgeInset = 0.35;
 /** The point on an area's border nearest to `toward`; from inside the area, the middle of the edge facing the router. */
@@ -260,7 +297,7 @@ function centreOf(id: string, layout: MapLayout): Position | null {
 
 function endOf(id: string, toward: Position | null, layout: MapLayout): Position | null {
   const node = layout.nodes[id];
-  if (node) return [node[0], NODE_TOP, node[2]];
+  if (node) return [node[0], layout.tops[id] ?? NODE_TOP, node[2]];
   if (id === 'zone:Any') return anyEnd(toward);
   const a = id.startsWith('zone:') ? layout.areas[id.slice(5)] : undefined;
   return a ? areaEnd(a, toward) : null;

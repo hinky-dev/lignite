@@ -82,3 +82,20 @@ test('the web pages column says why it is empty', () => {
   assert.equal(portsNote({ online: true, ports: [] }), 'None found');
   assert.equal(portsNote({ online: true, ports: [80] }), '');
 });
+
+import { KIND_NAMES, kindBasis, kindName, kindNote } from '../src/devices.ts';
+
+test('a kind is named, and says what it rests on', () => {
+  assert.equal(kindName('tv'), 'TV or streaming box');
+  assert.equal(kindName(null), 'Not known');
+  assert.equal(kindName('toaster'), 'toaster', 'a kind from a newer router is shown as it came');
+  assert.deepEqual(Object.keys(KIND_NAMES), ['phone', 'tablet', 'computer', 'tv', 'speaker', 'printer', 'console', 'storage', 'camera', 'network', 'iot', 'other']);
+  assert.equal(kindBasis('label'), 'You said so');
+  assert.ok(kindBasis('name').startsWith('A guess') && kindBasis('vendor').startsWith('A guess'), 'the weak grounds are called guesses');
+  assert.equal(kindBasis(null), '');
+  assert.equal(kindNote({ kind: 'printer', kindFrom: 'announcement', detail: 'HP OfficeJet Pro 9010' }), 'HP OfficeJet Pro 9010 · It announces itself');
+  assert.equal(kindNote({ kind: 'storage', kindFrom: 'name', detail: null }), 'A guess from its name');
+  // A system or model can be known when the kind is not.
+  assert.equal(kindNote({ kind: null, kindFrom: null, detail: 'Linux' }), 'Linux');
+  assert.equal(kindNote({ kind: null, kindFrom: null, detail: null }), '');
+});

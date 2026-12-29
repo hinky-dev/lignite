@@ -94,6 +94,8 @@ export type Config = {
   plugins: Record<string, PluginState>;
   /** Off by default: with it on, devices on local networks get public addresses. */
   ipv6: { enabled: boolean; order?: string[] };
+  /** `identify`: work out what kind of thing each machine is from what it says about itself. */
+  devices?: { identify: boolean };
 };
 
 export type PendingConfirm = null | { secondsLeft: number; previousGeneration: number | null };
@@ -127,11 +129,21 @@ export type Device = {
   addressing: 'reserved' | 'dhcp' | 'static'; leaseExpires: number | null;
   /** The router remembers it by itself, so it can be forgotten. */
   remembered: boolean;
-  /** Who made its network card, or "Private address" for an address the device invented. */
+  /** The vendor of its network card, or "Private address" for an address the device invented. */
   vendor: string | null;
   /** Common web ports found open on it; null until the router has looked. */
   ports: number[] | null;
   portsChecked: number | null;
+  /** What kind of thing it is (`phone`, `printer`, …), as far as the router can tell. */
+  kind: string | null;
+  /** What that rests on: `label` (you said so), `announcement`, `request`, `name` or `vendor`. */
+  kindFrom: string | null;
+  /** Its model or operating system, when it has said. */
+  detail: string | null;
+  /** What you said it is. */
+  label: string | null;
+  /** What it has said about itself, in words. */
+  clues: string[];
 };
 export type Lease = { mac: string; address: string; hostname: string | null; expires: number; zone: string | null };
 
@@ -292,11 +304,13 @@ export const api = {
   s3SetCredentials: (share: string, accessKeyId: string, secretAccessKey: string) => post<{ ok: boolean; mounted: boolean }>('/api/s3/credentials', { share, accessKeyId, secretAccessKey }),
   s3DeleteCredentials: (share: string) => post<{ ok: boolean; removed: boolean }>('/api/s3/credentials/delete', { share }),
   s3Test: (share: Share) => post<{ ok: boolean; message: string }>('/api/s3/test', { share }),
-  devices: () => get<{ devices: Device[]; settled: boolean; vendorList: boolean; webPorts: number[] }>('/api/devices'),
+  devices: () => get<{ devices: Device[]; settled: boolean; vendorList: boolean; webPorts: number[]; identify: boolean; kinds: string[] }>('/api/devices'),
   wakeDevice: (mac: string, network?: string) => post<{ ok: boolean; mac: string; networks: string[]; sent: boolean }>('/api/devices/wake', { mac, network }),
   /** Scans one network, or every local network small enough when none is named. */
   scanDevices: (network?: string) => post<{ ok: boolean; networks: string[]; skipped: string[]; asked: number; online: number }>('/api/devices/scan', network ? { network } : {}),
   checkPorts: (mac?: string) => post<{ ok: boolean; checked: number; ports: number[] }>('/api/devices/ports', mac ? { mac } : {}),
+  /** Say what a machine is; null has the router work it out again. */
+  setDeviceKind: (mac: string, kind: string | null) => post<{ ok: boolean; mac: string; kind: string | null }>('/api/devices/kind', { mac, kind }),
   forgetDevice: (mac: string) => post<{ ok: boolean; forgotten: boolean }>('/api/devices/forget', { mac }),
   plugins: () => get<{ plugins: PluginInfo[]; folder: string }>('/api/plugins'),
   /** What each switched-on plugin observes, by plugin id. */

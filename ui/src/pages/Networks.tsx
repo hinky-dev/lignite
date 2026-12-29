@@ -7,9 +7,9 @@ import { useMap } from '../mapData';
 import { areaCaption, nodeStatus } from '../map';
 import { setEditRequest } from './Firewall';
 import { cidrContains, parseCidr, speed } from '../format';
-import { addressFrom, deviceStatus, nextSort, portsNote, sortDevices, webLink, type Sort, type SortKey } from '../devices';
+import { addressFrom, deviceStatus, KIND_NAMES, kindName, kindNote, nextSort, portsNote, sortDevices, webLink, type Sort, type SortKey } from '../devices';
 import { validCidr, validIPv4 } from '../topology';
-import { Field, Modal, Toggle, toNumber, useLive } from '../ui';
+import { Field, Modal, Setting, Toggle, toNumber, useLive } from '../ui';
 import { ipv6Order, ipv6Part, makeFirst, ordinal } from '../ipv6';
 import { internetOffer, internetRule } from '../newnet';
 
@@ -171,6 +171,17 @@ export default function Networks() {
       toast(`Could not look for web pages: ${message(e)}`);
     } finally {
       setLooking(false);
+    }
+  }
+
+  /** Says what a machine is; an empty choice has the router work it out again. */
+  async function setKind(d: Device, kind: string) {
+    try {
+      await api.setDeviceKind(d.mac, kind || null);
+      await devices.refresh();
+      toast(kind ? `${label(d)} is now listed as: ${kindName(kind).toLowerCase()}.` : `The router works out again what ${label(d)} is.`);
+    } catch (e) {
+      toast(message(e));
     }
   }
 
@@ -339,7 +350,7 @@ export default function Networks() {
         </div>
         <div class="table-scroll">
           <table>
-            <thead><tr>{header('name', 'DEVICE')}{header('address', 'ADDRESS · MAC')}{header('network', 'NETWORK')}{header('status', 'STATUS')}<th>WEB PAGES</th><th>ADDRESS FROM</th><th /></tr></thead>
+            <thead><tr>{header('name', 'DEVICE')}<th>KIND</th>{header('address', 'ADDRESS · MAC')}{header('network', 'NETWORK')}{header('status', 'STATUS')}<th>WEB PAGES</th><th>ADDRESS FROM</th><th /></tr></thead>
             <tbody>
               <For each={sortDevices(listed(), sort())}>
                 {d => {
@@ -347,6 +358,13 @@ export default function Networks() {
                   return (
                     <tr data-mac={d.mac.toLowerCase()} classList={{ 'picked-row': !!pickedNode()?.mac && pickedNode()!.mac === d.mac.toLowerCase() }}>
                       <td><button class="rule-name" title="Point this device out on the map" disabled={!nodeOf(d)} onClick={() => { const n = nodeOf(d); if (n) { setSelectedZone(null); setSelectedNode(n.id); } }}>{d.name || 'Unnamed device'}</button><Show when={d.vendor}><small class="host-address">{d.vendor}</small></Show></td>
+                      <td>
+                        <select class="kind-select" classList={{ unknown: !d.kind }} aria-label={`What ${label(d)} is`} title={d.clues.length ? d.clues.join('\n') : 'This device has not said anything about itself that the router heard.'} value={d.label || ''} onChange={e => setKind(d, e.currentTarget.value)}>
+                          <option value="">{d.label ? 'Work it out again' : kindName(d.kind)}</option>
+                          <For each={Object.entries(KIND_NAMES)}>{([id, name]) => <option value={id}>{name}</option>}</For>
+                        </select>
+                        <Show when={kindNote(d)}><small class="host-address">{kindNote(d)}</small></Show>
+                      </td>
                       <td><code>{d.address || '—'}</code><small class="host-address">{d.mac}</small></td>
                       <td>{d.zone ? <span class="zone-chip">{d.zone}</span> : <span class="muted-note">—</span>}</td>
                       <td><span class="up-badge" classList={{ down: state().tone === 'down', pending: state().tone === 'pending' }}>{state().text}</span></td>
@@ -374,6 +392,11 @@ export default function Networks() {
           </table>
           <Show when={devices.error()}><div class="empty">The device list is unavailable: {devices.error()}</div></Show>
           <Show when={!devices.error() && !listed().length}><div class="empty">{!devices.data() ? 'Loading…' : devices.data()!.devices.length ? `The router has not seen any machines on ${selectedZone()}.` : 'The router has not seen any machines on its local networks yet. Scan a network to look for them.'}</div></Show>
+        </div>
+        <div class="devices-setting">
+          <Setting title="Tell devices apart by what they say" note="With this on, the router listens to what devices say about themselves: what they ask for when they request an address, and what they announce on the network (Bonjour and UPnP), often down to the model. It probes nothing. It lets those announcements in from your local networks, asks for them once when you scan, and reads the one description page a UPnP device points to. With it off, the kind is a guess from the name and the vendor. What you choose yourself is always kept.">
+            <Toggle label="Tell devices apart by what they say" checked={!!cfg().devices?.identify} onChange={v => update(c => { c.devices = { ...c.devices, identify: v }; })} />
+          </Setting>
         </div>
         <div class="table-footer"><span>Every machine the router has seen on its local networks, however it got its address. Machines that are off stay listed so they can be woken; click a column heading to sort. Scan looks on every local network for machines that are on but have not talked to the router. Find web pages has the router try the usual web ports on each machine that is online and links to the ones that answer; the links open in a new tab and only work from a network your firewall rules let reach that machine. Wake-on-LAN only works for a machine that has it switched on in its own settings and is connected by cable to the same network. To list a machine the router has never seen, add it as a host with its MAC address on the Firewall page.</span></div>
       </section>

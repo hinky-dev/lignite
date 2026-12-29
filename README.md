@@ -19,7 +19,7 @@ configuration for the ones in Debian and tells them to reload.
 | File sharing | `samba` | generates `smb.conf` |
 | File shares stored in S3 | `rclone` mount (FUSE) under Samba | generates one mount unit per share, keeps the access keys apart from the configuration |
 | IPv6 (optional) | `systemd-networkd`: router advertisements, DHCPv6 prefix delegation | generates the upstream and local network settings and the firewall rules |
-| Device list, Wake-on-LAN | the kernel's neighbour table (`iproute2`), `dnsmasq` leases, the IEEE vendor list (`ieee-data`) | merges and remembers the machines it sees, names their makers, finds their web pages, sends the wake signal |
+| Device list, Wake-on-LAN | the kernel's neighbour table (`iproute2`), `dnsmasq` leases and its `dhcp-script`, the IEEE vendor list (`ieee-data`) | merges and remembers the machines it sees, names their vendors, works out what kind of device each is from what it announces, finds their web pages, sends the wake signal |
 | Media server (DLNA) | `minidlna` | generates `minidlna.conf`, opens it on the chosen networks only |
 | Dynamic DNS | `ddclient` | generates `ddclient.conf`, keeps the passwords apart from the configuration |
 | Attached drives | `lsblk`, `cryptsetup` (LUKS), `mdadm`, `systemd-mount` | lists what is plugged in, unlocks and mounts it, remembers where each drive goes |
@@ -286,12 +286,41 @@ by cable to the same network as the router: not Wi-Fi clients, and not
 machines behind another router. Nothing confirms that a wake signal arrived;
 the machine showing up as online is the confirmation.
 
-**Who made it.** Under each name the list shows the maker of the machine's
+**Vendor.** Under each name the list shows the vendor of the machine's
 network card, looked up from the first half of its hardware address in the
 IEEE's list as Debian packages it (`ieee-data`; installed with Lignite, or
 fetched quietly at the next apply on a router installed before this). Phones
-and laptops that invent an address for each network have no maker to show and
+and laptops that invent an address for each network have no vendor to show and
 are listed as "Private address".
+
+**What each device is.** The list gives every device a kind (phone,
+computer, printer, television, speaker, and so on), which also decides its
+shape on the network map, and says what the kind rests on. You can always
+choose the kind yourself; that is kept (`/var/lib/lignite/devices.json`) and
+outranks everything else. Left alone, the router goes by the device's name
+and the vendor of its network card, and calls both a guess.
+
+With **Tell devices apart by what they say** switched on (Networks → Devices;
+off by default), it goes by what devices say about themselves instead:
+
+* **Their request for an address.** The DHCP server passes on the vendor
+  class a device gives (`android-dhcp-14`, `MSFT 5.0`) and the list of options
+  it asks for, which differs by operating system. This reaches Lignite through
+  dnsmasq's `dhcp-script`, on each new lease and each renewal.
+* **What they announce.** Bonjour (mDNS) and UPnP (SSDP) announcements often
+  name the kind and the model outright: a printer announces printing, a
+  Chromecast its model. The router listens for both on the local networks, and
+  the firewall lets them in from there: Bonjour sent to its group address, and
+  UDP port 1900. A UPnP announcement points to a description page on the
+  device; the router fetches that one page, from the device that advertised it
+  and nowhere else, at most once a day.
+
+Nothing is probed: no port is tried that a device did not advertise. When
+you press **Scan**, and once when listening starts, the router also asks by
+Bonjour and UPnP what is out there, one question each per local network.
+Announcements from upstream, or from an address that is not on a local
+network, are ignored. Hover over a device's kind to see what the router heard
+from it.
 
 **Find web pages** has the router try the ports a device's own web page
 usually lives on (80, 443, 8080, 8443, 8081, 8000, 8888, 5000, 5001, 9090) on

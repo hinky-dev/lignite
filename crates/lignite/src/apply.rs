@@ -366,7 +366,7 @@ pub(crate) fn ensure_packages(sys: &Sys, program: &str, packages: &[&str]) -> Re
     Ok(())
 }
 
-/// Fetches the IEEE's list of network-card makers from Debian if it is not
+/// Fetches the IEEE's list of network-card vendors from Debian if it is not
 /// there. One quiet attempt a day: a router that cannot reach Debian should
 /// not spend every apply finding that out again.
 fn ensure_vendor_list(sys: &Sys) {
@@ -381,10 +381,10 @@ fn ensure_vendor_list(sys: &Sys) {
     }
     let _ = sys.mkdir("/var/lib/lignite", 0o755);
     let _ = sys.write(TRIED, &format!("{now}\n"), 0o644);
-    err!("apply: installing {} from Debian, to name the makers of devices", crate::oui::PACKAGE);
+    err!("apply: installing {} from Debian, to name the vendors of devices", crate::oui::PACKAGE);
     let out = sys.run("env", &["DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-q", "--no-install-recommends", crate::oui::PACKAGE]);
     if !out.ok {
-        err!("apply: {} could not be installed ({}); devices will be listed without their makers", crate::oui::PACKAGE, out.reason());
+        err!("apply: {} could not be installed ({}); devices will be listed without their vendors", crate::oui::PACKAGE, out.reason());
     }
 }
 

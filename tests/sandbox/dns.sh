@@ -14,6 +14,10 @@
 #   - a service listening on one network only is reached by name from that
 #     network;
 #   - names given their address in the configuration are unaffected.
+# It also has a machine ask that dnsmasq for an address, and checks that
+#   - dnsmasq runs the script Lignite gives it for each request, and the
+#     script leaves a note of what the machine said about itself (its vendor
+#     class and the options it asked for), which is how devices are told apart.
 #
 #   tests/sandbox/dns.sh [path/to/lignite]
 #
@@ -97,9 +101,11 @@ cat > "$WORK/config.json" <<'JSON'
  "system":{"hostname":"lignite","domain":"lan"},
  "networks":[
   {"name":"WAN","kind":"wan","interface":"wan0","address":"203.0.113.2/24","gateway":"203.0.113.1"},
-  {"name":"LAN","kind":"lan","interface":"lan0","address":"192.168.10.1/24","management":true,"ping":true},
+  {"name":"LAN","kind":"lan","interface":"lan0","address":"192.168.10.1/24","management":true,"ping":true,
+   "dhcp":{"start":"192.168.10.100","end":"192.168.10.150","leaseHours":1}},
   {"name":"Guest","kind":"lan","interface":"lan1","address":"192.168.20.1/24","ping":true}],
  "rules":[],
+ "devices":{"identify":true},
  "dns":{"blocking":{"enabled":false,"lists":[]},"records":[{"name":"nas.lan","address":"192.168.10.9"}]}}
 JSON
 
@@ -108,12 +114,17 @@ echo "== the settings Lignite generates"
 CONF="$OUT/etc/dnsmasq.d/lignite.conf"; HOSTS="$OUT/var/lib/lignite/dns/router.hosts"
 check "the router's name is listed once for each local address, and not upstream" sh -c "grep -qx '192.168.10.1 lignite' '$HOSTS' && grep -qx '192.168.20.1 lignite' '$HOSTS' && ! grep -q 203.0.113 '$HOSTS'"
 check "dnsmasq accepts the settings as generated" "$DNSMASQ" --test --conf-file="$CONF"
+EVENT="$OUT/usr/local/lib/lignite/dhcp-event"
+check "it is told to report each request for an address, renewals too" sh -c "grep -qx 'dhcp-script=/usr/local/lib/lignite/dhcp-event' '$CONF' && grep -qx 'script-on-renewal' '$CONF'"
+check "to a script that only hands over to lignite" sh -c "[ -x '$EVENT' ] && tail -n 1 '$EVENT' | grep -qx 'exec /usr/local/bin/lignite dhcp-event \"\$@\"'"
 
 # The same settings, with the files they name looked for under the scratch
 # directory and nothing forwarded: there is no resolver behind this one here.
 mkdir -p "$OUT/var/log/lignite"
-sed -e "s|/var/lib/lignite|$OUT/var/lib/lignite|g" -e "s|/var/log/lignite|$OUT/var/log/lignite|g" -e '/^server=/d' -e '/^conf-file=/d' "$CONF" > "$WORK/dnsmasq.conf"
-"$DNSMASQ" --keep-in-foreground --conf-file="$WORK/dnsmasq.conf" --pid-file= --user=root > "$WORK/dnsmasq.out" 2>&1 & PIDS+=("$!")
+sed -e "s|/var/lib/lignite|$OUT/var/lib/lignite|g" -e "s|/var/log/lignite|$OUT/var/log/lignite|g" -e '/^server=/d' -e '/^conf-file=/d' -e "s|^dhcp-script=.*|dhcp-script=$WORK/dhcp-event|" "$CONF" > "$WORK/dnsmasq.conf"
+# The script as generated, except that the lignite it hands over to is the one under test, keeping its notes under the scratch directory.
+printf '#!/bin/sh\nexec "%s" --root "%s" dhcp-event "$@"\n' "$LIGNITE" "$WORK/root" > "$WORK/dhcp-event"; chmod 755 "$WORK/dhcp-event"; mkdir -p "$WORK/root"
+"$DNSMASQ" --keep-in-foreground --conf-file="$WORK/dnsmasq.conf" --pid-file= --user=root --dhcp-leasefile="$WORK/leases" > "$WORK/dnsmasq.out" 2>&1 & PIDS+=("$!")
 for _ in $(seq 1 50); do [ -n "$(ask router 127.0.0.1 nas.lan A)" ] && break; sleep 0.1; done
 expect "it is running and answers a name from the configuration" "$(ask router 127.0.0.1 nas.lan A)" "192.168.10.9"
 
@@ -132,6 +143,17 @@ expect "a name from the configuration, the same for everyone" "$(ask guest 192.1
 echo "== asked on the router itself"
 expect "every address it has" "$(ask router 127.0.0.1 lignite.lan A)" "192.168.10.1 192.168.20.1"
 
+echo "== a machine asks for an address, and says who it is as it does"
+MACHINE="52:54:00:aa:bb:01"; NOTE="$WORK/root/run/lignite/dhcp-notes/52-54-00-aa-bb-01.json"
+GIVEN="$(nsenter -t "$LAN" -n python3 -I "$HERE/dhcp_client.py" pc0 "$MACHINE" android-dhcp-14 pixel 1,3,6,15,26,28,51,58,59,43 2>"$WORK/client.err")"
+expect "it is given an address from the network's range" "${GIVEN%.*}" "192.168.10"
+for _ in $(seq 1 50); do [ -s "$NOTE" ] && break; sleep 0.1; done
+check "the DHCP server runs the script, which leaves lignite a note" test -s "$NOTE"
+check "of the vendor class the machine gave" grep -q '"vendorClass":"android-dhcp-14"' "$NOTE"
+check "and of the options it asked for, in its own order" grep -q '"options":"1,3,6,15,26,28,51,58,59,43"' "$NOTE"
+expect "in a file only root can read" "$(stat -c %a "$NOTE" 2>/dev/null)" "600"
+check "the request is on record as a lease too" grep -q "$MACHINE $GIVEN pixel" "$WORK/leases"
+
 echo "== a service that listens on the first network only, as file sharing does"
 python3 -I -c 'import socket,time
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("192.168.10.1", 4450)); s.listen(8)
@@ -148,6 +170,7 @@ else
   echo "--- the settings:"; cat "$WORK/dnsmasq.conf"
   echo "--- the router's names:"; cat "$HOSTS"
   echo "--- dnsmasq said:"; cat "$WORK/dnsmasq.out"; tail -n 30 "$OUT/var/log/lignite/dnsmasq.log" 2>/dev/null
+  echo "--- the machine asking for an address said:"; cat "$WORK/client.err" 2>/dev/null; ls -la "$WORK/root/run/lignite/dhcp-notes" 2>&1; cat "$WORK/leases" 2>&1
   echo "--- addresses:"; ip -br addr
 fi
 exit "$FAILED"

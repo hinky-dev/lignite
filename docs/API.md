@@ -252,7 +252,8 @@ that is switched off stays listed.
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/devices` | | `{devices: Device[], settled, vendorList, webPorts}` — `vendorList`: the IEEE list of network-card makers is installed; `webPorts`: the ports looked at for web pages |
+| GET | `/api/devices` | | `{devices: Device[], settled, vendorList, webPorts, identify, kinds}` — `vendorList`: the IEEE list of network-card vendors is installed; `webPorts`: the ports looked at for web pages |
+| POST | `/api/devices/kind` | `{mac, kind}` | `{ok, mac, kind}` — says what a machine is; `kind: null` has the router work it out again |
 | POST | `/api/devices/wake` | `{mac, network?}` | `{ok, mac, networks, sent}` — broadcasts a Wake-on-LAN magic packet |
 | POST | `/api/devices/scan` | `{network?}` | `{ok, networks, skipped, asked, online}` — asks every address of one network, or of every local network of up to 254 addresses (`skipped` names the larger ones); `429` within 10 s of the last scan |
 | POST | `/api/devices/forget` | `{mac}` | `{ok, forgotten}` — a machine still on the network comes back when next seen |
@@ -269,12 +270,27 @@ type Device = {
   addressing: 'reserved' | 'dhcp' | 'static';  // static: it set the address itself
   leaseExpires: number | null; // null with 'dhcp': the lease has ended
   remembered: boolean;         // can be forgotten
-  vendor: string | null;       // maker of its network card, from the IEEE list Debian packages;
+  vendor: string | null;       // vendor of its network card, from the IEEE list Debian packages;
                                // "Private address" for an address the device invented
   ports: number[] | null;      // web ports found open; null: not looked at since the service started
   portsChecked: number | null; // Unix seconds
+  kind: string | null;         // what it is: one of `kinds`; null: nothing to go by
+  kindFrom: 'label' | 'announcement' | 'request' | 'name' | 'vendor' | null;
+                               // what `kind` rests on, strongest first: the administrator said so,
+                               // it announced itself (Bonjour, UPnP), how it asked for its address
+                               // (DHCP), a guess from its name, a guess from its vendor
+  detail: string | null;       // its model or operating system, when it has said
+  label: string | null;        // the kind the administrator chose, if any
+  clues: string[];             // what it has said about itself, in words
 };
 ```
+
+`kinds` lists the kinds there are: `phone`, `tablet`, `computer`, `tv`,
+`speaker`, `printer`, `console`, `storage`, `camera`, `network`, `iot`,
+`other`. `identify` says whether the running configuration has
+`devices.identify` on; without it only `label`, `name` and `vendor` can be
+what a kind rests on. `POST /api/devices/kind` with `{mac, kind}` sets the
+administrator's choice, and with `kind: null` takes it back.
 
 Asking for the list starts a minute of checking on machines that have gone
 quiet (an empty UDP datagram to port 33434, which makes the kernel ask by ARP);
@@ -422,6 +438,10 @@ type Config = {
                                              //    networks: string[],             used when scope is 'networks'
                                              //    routerTraffic: 'direct'|'tor',  the router's own traffic
                                              //    directNtp: boolean}             keep time sync direct
+  devices: {identify: boolean};              // off by default: work out what each machine is from its
+                                             // request for an address and its Bonjour and UPnP
+                                             // announcements, which the firewall then lets in from
+                                             // local networks; see "Devices" in the README
   ipv6: {enabled: boolean;                   // off by default; see "IPv6" in the README
          order?: string[]};                  // local networks first in line for a share of the
                                              // provider's block; the rest follow as listed
