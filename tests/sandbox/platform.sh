@@ -43,7 +43,8 @@ cleanup() {
   local status=$?
   if [ -s "$REPORT" ]; then
     annotate notice "platform sandbox results" "$(cat "$REPORT")"
-    [ "$status" -ne 0 ] && annotate error "platform sandbox failures" "$(grep -E 'FAIL|rror' "$REPORT" || echo "exited with status $status before any check failed")"
+    # A failed check is followed by what the program said, indented; that goes along.
+    [ "$status" -ne 0 ] && annotate error "platform sandbox failures" "$(grep -E 'FAIL|rror|^            ' "$REPORT" || echo "exited with status $status before any check failed")"
   else
     annotate error "platform sandbox" "no results were produced (exit status $status)"
   fi
@@ -124,12 +125,18 @@ check "Lignite accepts it" lignite check
 check "and generates its files" lignite render --out "$OUT"
 
 echo "== the generated files, read by the programs they are for"
-DNSMASQ_CONF="$OUT/etc/dnsmasq.d/lignite.conf"
+# The settings name files that live under /var on a router: the router's own names, which were
+# generated with the rest, and the blocklist, which the service downloads. Both are looked for under
+# the scratch directory here, the blocklist empty, as it is before the first download.
+mkdir -p "$OUT/var/lib/lignite/dns" "$OUT/var/log/lignite" "$WORK/dnsmasq.d"
+: >> "$OUT/var/lib/lignite/dns/blocklist.conf"
+DNSMASQ_CONF="$WORK/dnsmasq.d/lignite.conf"
+sed -e "s|/var/lib/lignite|$OUT/var/lib/lignite|g" -e "s|/var/log/lignite|$OUT/var/log/lignite|g" "$OUT/etc/dnsmasq.d/lignite.conf" > "$DNSMASQ_CONF"
 check "dnsmasq accepts its settings" dnsmasq --test --conf-file="$DNSMASQ_CONF"
 if [ "$FAMILY" = arch ]; then
   # Arch's dnsmasq and Unbound read one file each; Lignite's has to lead them to its settings.
   check "Lignite writes the one file Arch's dnsmasq reads" test -s "$OUT/etc/dnsmasq.conf"
-  sed "s|conf-dir=/etc/dnsmasq.d/|conf-dir=$OUT/etc/dnsmasq.d/|" "$OUT/etc/dnsmasq.conf" > "$WORK/dnsmasq.conf"
+  sed "s|conf-dir=/etc/dnsmasq.d/|conf-dir=$WORK/dnsmasq.d/|" "$OUT/etc/dnsmasq.conf" > "$WORK/dnsmasq.conf"
   check "and through it dnsmasq finds and accepts the settings" sh -c "dnsmasq --test --conf-file='$WORK/dnsmasq.conf' && grep -q dhcp-range '$DNSMASQ_CONF'"
   check "Lignite writes the one file Arch's Unbound reads" test -s "$OUT/etc/unbound/unbound.conf"
   sed "s|include: \"/etc/unbound/unbound.conf.d/|include: \"$OUT/etc/unbound/unbound.conf.d/|" "$OUT/etc/unbound/unbound.conf" > "$WORK/unbound.conf"
