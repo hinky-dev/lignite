@@ -1,11 +1,11 @@
 import { createSignal, createMemo, For, Show, onMount, onCleanup } from 'solid-js';
 import { X, ArrowRight, Plus } from 'lucide-solid';
-import { positionInRegion, type Host, ruleFromConnection, endpoint, validIPv4, validPort, validPortSpec, zoneLayout, type ZoneInfo } from './topology';
+import { type Host, ruleFromConnection, endpoint, validIPv4, validPort, validPortSpec, type ZoneInfo } from './topology';
 import type { Rule } from './policy';
 
 export default function DropRuleModal(props: { destination?: string; seed: Host; hosts: Host[]; zones: ZoneInfo[]; onCancel: () => void; onCreate: (host: Host | null, rule: Rule) => void }) {
   let dialog!: HTMLDialogElement;
-  const layout = () => zoneLayout(props.zones.map(z => z.name));
+  const layout = () => props.zones.map(z => z.name);
   const outside = (zone: string) => props.zones.find(z => z.name === zone)?.kind === 'wan';
   const firstInside = () => props.hosts.find(h => !outside(h.zone))?.id || `zone:${props.zones.find(z => z.kind !== 'wan')?.name || 'Any'}`;
   const [source, setSource] = createSignal('new'), [host, setHost] = createSignal({ ...props.seed }), [destination, setDestination] = createSignal(props.destination || firstInside()),
@@ -27,7 +27,7 @@ export default function DropRuleModal(props: { destination?: string; seed: Host;
     if (source() === 'new') {
       if (!host().name.trim() || !validIPv4(host().address)) { setError('Enter a host name and a valid IPv4 address.'); return; }
       if (props.hosts.some(h => h.address === host().address)) { setError('This address already exists. Choose its host in the source list.'); return; }
-      newHost = { ...host(), name: host().name.trim(), position: positionInRegion(host().zone, props.hosts.filter(h => h.zone === host().zone).length, layout()) };
+      newHost = { ...host(), name: host().name.trim() };
     }
     const actualPort = ['Any', 'ICMP'].includes(protocol()) ? 'Any' : port().trim();
     if (!validPortSpec(actualPort)) { setError('Destination port must be Any, a port from 1–65535, or a range such as 8000-8100.'); return; }
@@ -43,9 +43,9 @@ export default function DropRuleModal(props: { destination?: string; seed: Host;
 
   return (
     <dialog ref={dialog} class="drop-rule-dialog" aria-labelledby="drop-rule-title" onCancel={e => { e.preventDefault(); props.onCancel(); }}>
-      <div class="section-title"><div><span class="eyebrow">DROPPED ON TOPOLOGY</span><h2 id="drop-rule-title">New firewall rule</h2></div><button class="icon-button" aria-label="Cancel new rule" onClick={props.onCancel}><X size={19} /></button></div>
+      <div class="section-title"><div><span class="eyebrow">DROPPED ON THE MAP</span><h2 id="drop-rule-title">New firewall rule</h2></div><button class="icon-button" aria-label="Cancel new rule" onClick={props.onCancel}><X size={19} /></button></div>
       <Show when={props.destination}><div class="drop-target-summary"><ArrowRight size={14} />Destination prefilled: <strong>{endpoint(props.destination!, props.hosts, layout()).name}</strong></div></Show>
-      <p class="dialog-intro">Configure the connection below. The host and rule appear on the topology only when you create the rule.</p>
+      <p class="dialog-intro">Configure the connection below. The host and rule appear on the map only when you create the rule.</p>
       <form onSubmit={submit}>
         <label>Rule name <span class="optional">optional</span><input autofocus maxlength={100} placeholder="e.g. Remote access to application" value={name()} onInput={e => setName(e.currentTarget.value)} /></label>
         <div class="drop-rule-columns">

@@ -1,10 +1,14 @@
-import { createSignal, For, Show } from 'solid-js';
-import { ArrowDown, ArrowUp, Globe, Plus, Radar } from 'lucide-solid';
+import { createMemo, createSignal, For, Show } from 'solid-js';
+import { ArrowDown, ArrowUp, Globe, Plus, Radar, RotateCcw, X } from 'lucide-solid';
 import { api, type Device, type Network } from '../api';
-import { cfg, dropZone, ipv6Effects, layout, message, renameZone, status, toast, update, zoneReferences } from '../store';
+import { cfg, dropZone, ipv6Effects, message, renameZone, selectedNode, selectedZone, setPage, setSelectedNode, setSelectedZone, status, toast, update, zoneReferences, zones } from '../store';
+import NetworkMap from '../NetworkMap';
+import { useMap } from '../mapData';
+import { areaCaption, nodeStatus } from '../map';
+import { setEditRequest } from './Firewall';
 import { cidrContains, parseCidr, speed } from '../format';
 import { addressFrom, deviceStatus, nextSort, portsNote, sortDevices, webLink, type Sort, type SortKey } from '../devices';
-import { positionInRegion, validCidr, validIPv4 } from '../topology';
+import { validCidr, validIPv4 } from '../topology';
 import { Field, Modal, Toggle, toNumber, useLive } from '../ui';
 import { ipv6Order, ipv6Part, makeFirst, ordinal } from '../ipv6';
 import { internetOffer, internetRule } from '../newnet';
@@ -17,7 +21,9 @@ export default function Networks() {
   const [editing, setEditing] = createSignal<Editing | null>(null);
   const [error, setError] = createSignal('');
   const nics = useLive('interfaces');
-  const devices = useLive('devices');
+  const map = useMap();
+  const devices = map.devices;
+  const [mapReset, setMapReset] = createSignal(0);
   /** When a wake signal was last sent to a machine (Unix seconds), by MAC. */
   const [wakeSent, setWakeSent] = createSignal<Record<string, number>>({});
   const [scanning, setScanning] = createSignal(false);
@@ -119,7 +125,7 @@ export default function Networks() {
     update(c => {
       const sameAddress = c.hosts.find(h => h.address === address);
       if (sameAddress) { sameAddress.mac = d.mac; return; }
-      c.hosts.push({ id: crypto.randomUUID(), name: d.name || address, address, zone, mac: d.mac, position: positionInRegion(zone, c.hosts.filter(h => h.zone === zone).length, layout()) });
+      c.hosts.push({ id: crypto.randomUUID(), name: d.name || address, address, zone, mac: d.mac, position: [0, 0, 0] });
     });
     toast(`${label(d)} will always get ${address} once you apply.`);
   }
@@ -178,6 +184,19 @@ export default function Networks() {
     }
   }
 
+  // What is picked on the map: a network narrows the device list to it, a device is pointed out in the list.
+  const pickedNode = () => map.nodes().find(n => n.id === selectedNode());
+  const pickedNetwork = () => cfg().networks.find(n => n.name === selectedZone());
+  const nodeOf = (d: Device) => map.nodes().find(n => n.mac === d.mac.toLowerCase());
+  const listed = createMemo(() => (devices.data()?.devices || []).filter(d => !selectedZone() || d.zone === selectedZone()));
+  function chooseOnMap(id: string) {
+    if (id === 'zone:Any') return;
+    if (id.startsWith('zone:')) { setSelectedNode(null); setSelectedZone(selectedZone() === id.slice(5) ? null : id.slice(5)); return; }
+    setSelectedZone(null);
+    setSelectedNode(selectedNode() === id ? null : id);
+  }
+  const showInList = (mac: string) => document.querySelector(`tr[data-mac="${mac}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
   const header = (key: SortKey, title: string) => (
     <th aria-sort={sort()?.key === key ? (sort()!.descending ? 'descending' : 'ascending') : 'none'}>
       <button class="sort-header" classList={{ active: sort()?.key === key }} title={`Sort by ${title.toLowerCase()}`} onClick={() => setSort(nextSort(sort(), key))}>
@@ -188,7 +207,30 @@ export default function Networks() {
 
   return (
     <>
-      <section class="surface rule-surface flush-top">
+      <section class="network-panel">
+        <div class="panel-header">
+          <div><h2>Network map<span class="tiny-tag">3D VIEW</span></h2><p>Areas are your networks, shapes are the devices the router has seen on them, lines are firewall rules</p></div>
+          <button class="icon-button dark" aria-label="Reset map view" onClick={() => setMapReset(v => v + 1)}><RotateCcw size={16} /></button>
+        </div>
+        <div class="scene-wrap tall">
+          <NetworkMap zones={zones()} nodes={map.nodes()} rules={cfg().rules} routerName={cfg().system.hostname} reset={mapReset()} caption="LIVE DEVICES · DRAFT RULES"
+            selected={pickedNode()?.id || (selectedZone() ? `zone:${selectedZone()}` : null)} onEndpoint={chooseOnMap}
+            onRule={r => { setEditRequest({ ...r }); setPage('Firewall'); }} />
+        </div>
+        <div class="zone-bar map-picked">
+          <Show when={pickedNode()}>
+            {n => <><span><b>{n().name}</b>{[n().address, n().mac, n().vendor, n().zone, nodeStatus(n(), Date.now() / 1000)].filter(Boolean).join(' · ')}</span>
+              <Show when={n().mac && devices.data()?.devices.some(d => d.mac.toLowerCase() === n().mac)}><button onClick={() => showInList(n().mac!)}>Show in the device list</button></Show></>}
+          </Show>
+          <Show when={!pickedNode() && selectedZone()}>
+            <span><b>{selectedZone()}</b>{[pickedNetwork()?.address || (pickedNetwork() ? 'address from upstream' : null), areaCaption(zones().find(z => z.name === selectedZone())?.kind || 'lan', map.nodes().filter(n => n.zone === selectedZone()))].filter(Boolean).join(' · ')} · the device list below shows only this network</span>
+            <Show when={pickedNetwork()}>{n => <button onClick={() => open(n())}>Edit network</button>}</Show>
+          </Show>
+          <Show when={!pickedNode() && !selectedZone()}><span>Select a network to edit it and list its devices, or a device to find it in the list below.</span></Show>
+          <Show when={pickedNode() || selectedZone()}><button class="clear-zone" onClick={() => { setSelectedZone(null); setSelectedNode(null); }} aria-label="Clear selection"><X size={14} /></button></Show>
+        </div>
+      </section>
+      <section class="surface rule-surface">
         <div class="section-title"><div class="rule-title"><h2>Networks</h2><span class="count-badge">{cfg().networks.length}</span></div><button class="button primary" onClick={() => open(null)}><Plus size={14} />Add network</button></div>
         <div class="table-scroll">
           <table>
@@ -287,7 +329,9 @@ export default function Networks() {
 
       <section class="surface rule-surface">
         <div class="section-title">
-          <div class="rule-title"><h2>Devices</h2><span class="count-badge">{devices.data()?.devices.length ?? 0}</span></div>
+          <div class="rule-title"><h2>Devices</h2><span class="count-badge">{listed().length}</span>
+            <Show when={selectedZone()}><span class="zone-chip filter-chip">{selectedZone()}<button aria-label="Show devices on every network" onClick={() => setSelectedZone(null)}><X size={10} /></button></span></Show>
+          </div>
           <div class="title-actions">
             <button class="button" disabled={looking() || !devices.data()?.devices.some(d => d.online)} title={`Try the usual web ports (${(devices.data()?.webPorts || []).join(', ')}) on every machine that is online`} onClick={findPages}><Globe size={14} />{looking() ? 'Looking…' : 'Find web pages'}</button>
             <button class="button" disabled={scanning() || !locals().length} onClick={scan}><Radar size={14} />{scanning() ? 'Scanning…' : locals().length > 1 ? 'Scan networks' : 'Scan network'}</button>
@@ -297,12 +341,12 @@ export default function Networks() {
           <table>
             <thead><tr>{header('name', 'DEVICE')}{header('address', 'ADDRESS · MAC')}{header('network', 'NETWORK')}{header('status', 'STATUS')}<th>WEB PAGES</th><th>ADDRESS FROM</th><th /></tr></thead>
             <tbody>
-              <For each={sortDevices(devices.data()?.devices || [], sort())}>
+              <For each={sortDevices(listed(), sort())}>
                 {d => {
                   const state = () => deviceStatus(d, Date.now() / 1000, devices.data()?.settled ?? false, wakeSent()[d.mac]);
                   return (
-                    <tr>
-                      <td><span class="rule-name">{d.name || 'Unnamed device'}</span><Show when={d.vendor}><small class="host-address">{d.vendor}</small></Show></td>
+                    <tr data-mac={d.mac.toLowerCase()} classList={{ 'picked-row': !!pickedNode()?.mac && pickedNode()!.mac === d.mac.toLowerCase() }}>
+                      <td><button class="rule-name" title="Point this device out on the map" disabled={!nodeOf(d)} onClick={() => { const n = nodeOf(d); if (n) { setSelectedZone(null); setSelectedNode(n.id); } }}>{d.name || 'Unnamed device'}</button><Show when={d.vendor}><small class="host-address">{d.vendor}</small></Show></td>
                       <td><code>{d.address || '—'}</code><small class="host-address">{d.mac}</small></td>
                       <td>{d.zone ? <span class="zone-chip">{d.zone}</span> : <span class="muted-note">—</span>}</td>
                       <td><span class="up-badge" classList={{ down: state().tone === 'down', pending: state().tone === 'pending' }}>{state().text}</span></td>
@@ -329,7 +373,7 @@ export default function Networks() {
             </tbody>
           </table>
           <Show when={devices.error()}><div class="empty">The device list is unavailable: {devices.error()}</div></Show>
-          <Show when={!devices.error() && !devices.data()?.devices.length}><div class="empty">{devices.data() ? 'The router has not seen any machines on its local networks yet. Scan a network to look for them.' : 'Loading…'}</div></Show>
+          <Show when={!devices.error() && !listed().length}><div class="empty">{!devices.data() ? 'Loading…' : devices.data()!.devices.length ? `The router has not seen any machines on ${selectedZone()}.` : 'The router has not seen any machines on its local networks yet. Scan a network to look for them.'}</div></Show>
         </div>
         <div class="table-footer"><span>Every machine the router has seen on its local networks, however it got its address. Machines that are off stay listed so they can be woken; click a column heading to sort. Scan looks on every local network for machines that are on but have not talked to the router. Find web pages has the router try the usual web ports on each machine that is online and links to the ones that answer; the links open in a new tab and only work from a network your firewall rules let reach that machine. Wake-on-LAN only works for a machine that has it switched on in its own settings and is connected by cable to the same network. To list a machine the router has never seen, add it as a host with its MAC address on the Firewall page.</span></div>
       </section>

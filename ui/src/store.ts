@@ -3,7 +3,7 @@
 import { createMemo, createRoot, createSignal } from 'solid-js';
 import { api, ApiError, onUnauthorized, type Config, type PluginInfo, type PluginSummary, type Session, type Status, type UpdateInfo } from './api';
 import { dropFromPlugins, noSummary, renameInPlugins } from './plugins';
-import { zoneLayout, zonesOf } from './topology';
+import { zonesOf } from './topology';
 
 /** The page being shown: one of the core's, by name, or a plugin's as `plugin:<id>`. */
 export type Page = string;
@@ -23,6 +23,8 @@ export const [booting, setBooting] = createSignal(true);
 export const [notice, setNotice] = createSignal('');
 export const [page, setPage] = createSignal<Page>('Overview');
 export const [selectedZone, setSelectedZone] = createSignal<string | null>(null);
+/** The machine picked on the network map, by its node id. Like the zone, it stays picked from page to page. */
+export const [selectedNode, setSelectedNode] = createSignal<string | null>(null);
 export const [reviewOpen, setReviewOpen] = createSignal(false);
 /** Every plugin the router knows about. `enabled` there is what the router is running; the draft has its own say. */
 export const [plugins, setPlugins] = createSignal<PluginInfo[]>([]);
@@ -48,7 +50,6 @@ const derived = createRoot(() => ({
 }));
 export const pending = derived.pending;
 export const zones = derived.zones;
-export const layout = () => zoneLayout(zones().map(z => z.name));
 /** There is something to send to the router: edits, or a configuration that was never activated. */
 export const canApply = () => !!draft() && (pending() || !meta().applied);
 

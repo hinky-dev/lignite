@@ -5,6 +5,7 @@ import { api } from '../api';
 import { shadowed, type Rule } from '../policy';
 import { cfg, discard, message, pending, selectedZone, setReviewOpen, setSelectedZone, update, zones } from '../store';
 import { setSimResult } from '../Simulator';
+import { useMap } from '../mapData';
 import { bytes, count } from '../format';
 import { Modal, Setting, Toggle, useLive } from '../ui';
 
@@ -20,6 +21,7 @@ export default function Firewall() {
   const [search, setSearch] = createSignal(''), [filter, setFilter] = createSignal('All rules');
   const [ruleset, setRuleset] = createSignal<string | null>(null), [rulesetError, setRulesetError] = createSignal('');
   const counters = useLive('counters');
+  const map = useMap();
   const rules = () => cfg().rules;
   const setRules = (next: Rule[]) => { update(c => { c.rules = next; }); setSimResult(null); };
   const indexOf = (r: Rule) => rules().findIndex(a => a.id === r.id);
@@ -45,7 +47,7 @@ export default function Firewall() {
 
   return (
     <>
-      <TopologyStudio zones={zones()} hosts={cfg().hosts} rules={rules()} onRules={setRules} onHosts={hosts => update(c => { c.hosts = hosts; })} pending={pending()} onSave={() => setReviewOpen(true)} onDiscard={discard} editRequest={editRequest()} />
+      <TopologyStudio zones={zones()} hosts={cfg().hosts} nodes={map.nodes()} candidates={map.candidates()} routerName={cfg().system.hostname} rules={rules()} onRules={setRules} onHosts={hosts => update(c => { c.hosts = hosts; })} pending={pending()} onSave={() => setReviewOpen(true)} onDiscard={discard} editRequest={editRequest()} onEditTaken={() => setEditRequest(null)} />
       <section class="surface rule-surface">
         <div class="section-title">
           <div class="rule-title"><h2>Firewall rules</h2><span class="count-badge">{shown().length}</span>

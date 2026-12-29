@@ -297,7 +297,8 @@ pub struct Host {
     /// When set, DHCP always hands `address` to this MAC.
     #[serde(default)]
     pub mac: Option<String>,
-    /// Where the node sits on the topology canvas. Purely visual.
+    /// Where the node sat on the console's map. Kept so older files still load;
+    /// the map now places every machine inside its network by itself.
     #[serde(default = "default_position")]
     pub position: [f64; 3],
 }

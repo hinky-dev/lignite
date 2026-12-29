@@ -1,9 +1,13 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { Activity, AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight, Ban, Globe, Network, RotateCcw, Shield, X } from 'lucide-solid';
-import NetworkScene from '../NetworkScene';
+import NetworkMap from '../NetworkMap';
 import { api } from '../api';
 import { shadowed } from '../policy';
-import { cfg, meta, pending, selectedZone, setPage, setSelectedZone, status, statusError, zones } from '../store';
+import { cfg, meta, pending, selectedNode, selectedZone, setPage, setSelectedNode, setSelectedZone, status, statusError, zones } from '../store';
+import { useMap } from '../mapData';
+import { nodeStatus } from '../map';
+import { zoneColor } from '../topology';
+import { setEditRequest } from './Firewall';
 import { setSimOpen, simResult } from '../Simulator';
 import { clock, duration, rate, rateText, speed } from '../format';
 import { useLive } from '../ui';
@@ -22,13 +26,27 @@ export default function Overview() {
   const peak = (key: 'rxBps' | 'txBps') => Math.max(0, ...(status()?.history || []).map(h => h[key]));
   const leases = () => status()?.leases || [];
   const localCount = () => zones().filter(z => z.kind !== 'wan').length;
+  const map = useMap();
   const zoneNote = (name: string, kind: string) => {
     if (kind === 'wan') return 'Internet';
     if (kind === 'vpn') return 'Tunnel';
-    const n = leases().filter(l => l.zone === name).length;
+    const n = map.nodes().filter(d => d.zone === name).length;
     return `${n} device${n === 1 ? '' : 's'}`;
   };
-  const toggleZone = (z: string) => setSelectedZone(selectedZone() === z ? null : z);
+  const toggleZone = (z: string) => { setSelectedNode(null); setSelectedZone(selectedZone() === z ? null : z); };
+  const picked = () => map.nodes().find(n => n.id === selectedNode());
+  /** A click on the map: a network filters by it, a device picks it. */
+  function choose(id: string) {
+    if (id === 'zone:Any') return;
+    if (id.startsWith('zone:')) return toggleZone(id.slice(5));
+    setSelectedZone(null);
+    setSelectedNode(selectedNode() === id ? null : id);
+  }
+  const about = () => {
+    const n = picked();
+    if (n) return `${n.name} · ${[n.address, n.zone].filter(Boolean).join(' · ')} · ${nodeStatus(n, Date.now() / 1000)}`;
+    return selectedZone() ? `${selectedZone()} selected · its rules stand out, and the firewall table shows them` : 'Areas are your networks, shapes are the devices on them, lines are firewall rules';
+  };
   const events = createMemo(() => {
     const out: Array<{ key: string; kind: 'block' | 'alert'; title: string; detail: string; time: number | string; order: number }> = [];
     for (const a of alerts.data()?.alerts || []) {
@@ -67,17 +85,19 @@ export default function Overview() {
       <section class="visual-grid">
         <div class="network-panel">
           <div class="panel-header">
-            <div><h2>Network topology<span class="tiny-tag">3D VIEW</span></h2><p>{selectedZone() ? `${selectedZone()} selected · the firewall table shows its rules` : 'A spatial view of your connected networks'}</p></div>
+            <div><h2>Network map<span class="tiny-tag">3D VIEW</span></h2><p>{about()}</p></div>
             <button class="icon-button dark" aria-label="Reset 3D view" onClick={() => setReset(v => v + 1)}><RotateCcw size={16} /></button>
           </div>
           <div class="scene-wrap">
-            <NetworkScene zones={zones()} selected={selectedZone()} onSelect={toggleZone} reset={reset()} focus={simResult() ? [simResult()!.source, simResult()!.destination] : undefined} blocked={simResult()?.rule?.action !== 'Allow'} />
-            <div class="scene-badge"><span /> {simResult() ? 'PREDICTED PATH' : 'LOGICAL TOPOLOGY'}</div>
-            <div class="scene-hint">Drag to orbit <span>·</span> Scroll to zoom <span>·</span> Select a zone</div>
+            <NetworkMap zones={zones()} nodes={map.nodes()} rules={rules()} routerName={cfg().system.hostname} reset={reset()}
+              selected={picked()?.id || (selectedZone() ? `zone:${selectedZone()}` : null)} onEndpoint={choose}
+              trace={simResult() ? { source: simResult()!.source, destination: simResult()!.destination, rule: simResult()!.rule?.id } : null}
+              caption={simResult() ? 'PREDICTED CONNECTION' : 'LIVE DEVICES · DRAFT RULES'}
+              onRule={r => { setEditRequest({ ...r }); setPage('Firewall'); }} />
           </div>
           <div class="zone-bar">
-            <For each={zones()}>{(z, i) => <button classList={{ chosen: selectedZone() === z.name }} onClick={() => toggleZone(z.name)}><span class={`zone-dot zone-${i() % 4}`} />{z.name}<small>{zoneNote(z.name, z.kind)}</small></button>}</For>
-            <Show when={selectedZone()}><button class="clear-zone" onClick={() => setSelectedZone(null)} aria-label="Clear zone filter"><X size={14} /></button></Show>
+            <For each={zones()}>{(z, i) => <button classList={{ chosen: selectedZone() === z.name }} onClick={() => toggleZone(z.name)}><span class="zone-dot" style={{ background: zoneColor(i()) }} />{z.name}<small>{zoneNote(z.name, z.kind)}</small></button>}</For>
+            <Show when={selectedZone() || picked()}><button class="clear-zone" onClick={() => { setSelectedZone(null); setSelectedNode(null); }} aria-label="Clear selection"><X size={14} /></button></Show>
           </div>
         </div>
         <aside class="insights">

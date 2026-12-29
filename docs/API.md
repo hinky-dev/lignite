@@ -451,7 +451,9 @@ type Network = {
 };
 
 type Host = {id: string; name: string; address: string; zone: string;
-             mac: string|null; position: [number, number, number]};
+             mac: string|null;
+             position: [number, number, number]};  // no longer used: the console's map places
+                                                   // every machine inside its network by itself
 
 type Rule = {
   id: string; name: string;

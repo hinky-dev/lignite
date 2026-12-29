@@ -1,13 +1,18 @@
 import { createSignal, createEffect, createMemo, For, Show } from 'solid-js';
 import { Globe, Monitor, Plus, ArrowRight, Link, RotateCcw, X, Shield, Check, MoveUp, MoveDown } from 'lucide-solid';
-import TopologyCanvas from './TopologyCanvas';
+import NetworkMap from './NetworkMap';
 import DropRuleModal from './DropRuleModal';
-import { dragPointer, endpoint, ruleFromConnection, validIPv4, validPort, validPortSpec, validMac, zoneLayout, type Host, type ZoneInfo, type Position } from './topology';
+import { dragPointer, endpoint, ruleFromConnection, validIPv4, validPort, validPortSpec, validMac, type Host, type ZoneInfo } from './topology';
+import { adoptEndpoints, nodeStatus, type MapNode } from './map';
 import { covers, shadowed, type Rule } from './policy';
 
 export default function TopologyStudio(props: {
   zones: ZoneInfo[];
   hosts: Host[];
+  /** Every machine on the map, and those among them that are not configured hosts yet, as the hosts they would become. */
+  nodes: MapNode[];
+  candidates: Host[];
+  routerName: string;
   rules: Rule[];
   onRules: (rules: Rule[]) => void;
   onHosts: (hosts: Host[]) => void;
@@ -15,6 +20,7 @@ export default function TopologyStudio(props: {
   onSave: () => void;
   onDiscard: () => void;
   editRequest: Rule | null;
+  onEditTaken?: () => void;
 }) {
   let placeHost: ((kind: string, x: number, y: number) => void) | undefined;
   const [dropDestination, setDropDestination] = createSignal<string | undefined>();
@@ -22,36 +28,40 @@ export default function TopologyStudio(props: {
   const [selected, setSelected] = createSignal<string | null>(null), [connecting, setConnecting] = createSignal(false), [reset, setReset] = createSignal(0),
     [draft, setDraft] = createSignal<Rule | null>(null), [hostDraft, setHostDraft] = createSignal<Host | null>(null), [error, setError] = createSignal(''), [feedback, setFeedback] = createSignal('');
   const hosts = () => props.hosts;
-  const layout = createMemo(() => zoneLayout(props.zones.map(z => z.name)));
+  const zoneNames = () => props.zones.map(z => z.name);
+  /** Everything a rule can name: configured hosts, and machines that become hosts once a rule names them. */
+  const everyHost = createMemo(() => [...hosts(), ...props.candidates]);
   const outside = (zone: string) => props.zones.find(z => z.name === zone)?.kind === 'wan';
   const firstOutside = () => props.zones.find(z => z.kind === 'wan')?.name;
   const firstInside = () => props.zones.find(z => z.kind !== 'wan')?.name;
-  const known = (id: string) => hosts().some(h => h.id === id) || (id.startsWith('zone:') && id.slice(5) in layout());
+  const known = (id: string) => everyHost().some(h => h.id === id) || id === 'zone:Any' || (id.startsWith('zone:') && zoneNames().includes(id.slice(5)));
   const referenced = (id: string | null) => props.rules.some(r => r.sourceHost === id || r.destinationHost === id);
-  const options = () => [...hosts().map(h => ({ id: h.id, name: `${h.name} · ${h.address}` })), ...[...props.zones.map(z => z.name), 'Any'].map(z => ({ id: `zone:${z}`, name: `${z} network` }))];
-  const chosen = () => (selected() && known(selected()!) ? endpoint(selected()!, hosts(), layout()) : null);
+  const options = () => [...everyHost().map(h => ({ id: h.id, name: `${h.name} · ${h.address}` })), ...[...props.zones.map(z => z.name), 'Any'].map(z => ({ id: `zone:${z}`, name: `${z} network` }))];
+  const chosen = () => (selected() && known(selected()!) ? endpoint(selected()!, everyHost(), zoneNames()) : null);
+  const chosenNode = () => props.nodes.find(n => n.id === selected());
   const sourceId = (r: Rule) => r.sourceHost || `zone:${r.source}`;
   const destinationId = (r: Rule) => r.destinationHost || `zone:${r.destination}`;
   const existing = createMemo(() => props.rules.some(r => r.id === draft()?.id));
   const preceding = createMemo(() => { const r = draft(); if (!r) return; const i = props.rules.findIndex(a => a.id === r.id); return (i < 0 ? props.rules : props.rules.slice(0, i)).find(a => covers(a, r)); });
-  createEffect(() => { const r = props.editRequest; if (r) openRule(r); });
+  createEffect(() => { const r = props.editRequest; if (r) { openRule(r); props.onEditTaken?.(); } });
   // A selection can outlive its target when the draft is discarded or a network is removed.
   createEffect(() => { const id = selected(); if (id && !known(id)) { setSelected(null); setConnecting(false); } });
 
   function openRule(r: Rule) { setDraft(structuredClone(r)); setHostDraft(null); setConnecting(false); setError(''); setFeedback(''); }
   function choose(id: string) {
-    if (connecting() && selected() && selected() !== id) { openRule(ruleFromConnection(selected()!, id, hosts(), layout())); setSelected(null); }
+    if (!known(id)) { setError('The router does not know an address for this device, so a rule cannot name it.'); return; }
+    if (connecting() && selected() && selected() !== id) { openRule(ruleFromConnection(selected()!, id, everyHost(), zoneNames())); setSelected(null); }
     else { setSelected(id); setDraft(null); setHostDraft(null); setError(''); setFeedback(''); }
   }
-  function addHost(kind: string, p?: Position, destination?: string) {
+  function startRule(kind: string, destination?: string) {
     const zone = (kind === 'external' ? firstOutside() : firstInside()) || props.zones[0]?.name;
     if (!zone) { setError('Add a network on the Networks page before creating rules.'); return; }
-    setDropDestination(destination);
-    setDropSeed({ id: crypto.randomUUID(), name: '', address: '', zone, mac: null, position: p || (kind === 'external' ? [-6, 0.4, 1.5] : [5, 0.4, 2.5]) });
+    setDropDestination(destination && known(destination) ? destination : undefined);
+    setDropSeed({ id: crypto.randomUUID(), name: '', address: '', zone, mac: null, position: [0, 0, 0] });
     setDraft(null); setConnecting(false); setError('');
   }
   function updateEndpoint(side: 'source' | 'destination', id: string) {
-    const r = draft()!, e = endpoint(id, hosts(), layout());
+    const r = draft()!, e = endpoint(id, everyHost(), zoneNames());
     setDraft({ ...r, [side]: e.zone, [`${side}Host`]: e.host, [`${side}Address`]: e.address, nat: undefined });
     setFeedback('');
   }
@@ -65,12 +75,19 @@ export default function TopologyStudio(props: {
     return '';
   }
   function commit() {
-    const r = { ...draft()!, name: draft()!.name.trim(), port: draft()!.port.trim() };
-    const issue = validate(r);
+    const typed = { ...draft()!, name: draft()!.name.trim(), port: draft()!.port.trim() };
+    const issue = validate(typed);
     if (issue) { setError(issue); return; }
+    const r = adopt(typed);
     props.onRules(existing() ? props.rules.map(a => (a.id === r.id ? structuredClone(r) : a)) : [...props.rules, structuredClone(r)]);
     setFeedback('Connection added to your draft. Review & apply to install it on the router.');
     setDraft({ ...r });
+  }
+  /** A machine the rule names that is not a configured host yet becomes one, so the rule has something lasting to point at. */
+  function adopt(rule: Rule): Rule {
+    const result = adoptEndpoints(rule, hosts(), props.candidates, () => crypto.randomUUID());
+    if (result.added.length) props.onHosts([...hosts(), ...result.added]);
+    return result.rule;
   }
   function reorder(delta: number) {
     const r = draft()!;
@@ -109,7 +126,7 @@ export default function TopologyStudio(props: {
   return (
     <section class="topology-studio">
       <div class="studio-heading">
-        <div><span class="eyebrow">TOPOLOGY WORKSPACE</span><h2>Make the connection.</h2><p>Drop to start a rule. Configure its endpoints, then create the connection.</p></div>
+        <div><span class="eyebrow">NETWORK MAP</span><h2>Make the connection.</h2><p>Select a device or a network and connect it to another, or drop a rule onto the map.</p></div>
         <div class="studio-save">
           <span classList={{ dirty: props.pending }}>{props.pending ? 'Unapplied changes' : 'Matches the router'}</span>
           <button class="button" disabled={!props.pending} onClick={() => { props.onDiscard(); setDraft(null); setFeedback(''); }}>Discard</button>
@@ -118,17 +135,17 @@ export default function TopologyStudio(props: {
       </div>
       <div class="studio-tools">
         <span>DROP TO CREATE RULE</span>
-        <button draggable onDragStart={e => { e.dataTransfer!.setData('application/lignite-host', 'external'); e.dataTransfer!.effectAllowed = 'copy'; }} onPointerDown={e => dragPointer(e, (x, y) => placeHost?.('external', x, y), () => addHost('external'))} onClick={e => e.detail === 0 && addHost('external')}><Globe size={16} /><div>Inbound rule<small>Drag to canvas · configure after drop</small></div><Plus size={13} /></button>
-        <button draggable onDragStart={e => { e.dataTransfer!.setData('application/lignite-host', 'internal'); e.dataTransfer!.effectAllowed = 'copy'; }} onPointerDown={e => dragPointer(e, (x, y) => placeHost?.('internal', x, y), () => addHost('internal'))} onClick={e => e.detail === 0 && addHost('internal')}><Monitor size={16} /><div>Internal rule<small>Drag to canvas · configure after drop</small></div><Plus size={13} /></button>
-        <button class="studio-reset" aria-label="Reset topology camera" onClick={() => setReset(v => v + 1)}><RotateCcw size={15} /></button>
+        <button draggable onDragStart={e => { e.dataTransfer!.setData('application/lignite-host', 'external'); e.dataTransfer!.effectAllowed = 'copy'; }} onPointerDown={e => dragPointer(e, (x, y) => placeHost?.('external', x, y), () => startRule('external'))} onClick={e => e.detail === 0 && startRule('external')}><Globe size={16} /><div>Inbound rule<small>Drag onto the map · configure after drop</small></div><Plus size={13} /></button>
+        <button draggable onDragStart={e => { e.dataTransfer!.setData('application/lignite-host', 'internal'); e.dataTransfer!.effectAllowed = 'copy'; }} onPointerDown={e => dragPointer(e, (x, y) => placeHost?.('internal', x, y), () => startRule('internal'))} onClick={e => e.detail === 0 && startRule('internal')}><Monitor size={16} /><div>Internal rule<small>Drag onto the map · configure after drop</small></div><Plus size={13} /></button>
+        <button class="studio-reset" aria-label="Reset map view" onClick={() => setReset(v => v + 1)}><RotateCcw size={15} /></button>
       </div>
       <div class="studio-body">
         <div class="studio-map">
-          <TopologyCanvas registerDrop={fn => { placeHost = fn; }} zones={props.zones} hosts={hosts()} rules={props.rules} selected={selected()} selectedRule={draft()?.id || null} connecting={connecting()} reset={reset()} onEndpoint={choose} onRule={openRule} onDrop={addHost} onMove={(id, p) => props.onHosts(hosts().map(h => (h.id === id ? { ...h, position: p } : h)))} />
+          <NetworkMap registerDrop={fn => { placeHost = fn; }} zones={props.zones} nodes={props.nodes} rules={props.rules} routerName={props.routerName} selected={selected()} selectedRule={draft()?.id || null} connecting={connecting()} reset={reset()} offerAny caption="DRAFT RULES · LIVE DEVICES" onEndpoint={choose} onRule={openRule} onDrop={startRule} />
           <div class="map-status" role="status">
             {connecting()
               ? <><Link size={14} /> Source: {chosen()?.name}. Select a destination host or network.<button onClick={() => setConnecting(false)}>Cancel</button></>
-              : <><Shield size={14} /> Draft policy · lines are rules, not observed traffic</>}
+              : <><Shield size={14} /> Areas are networks, shapes are devices, lines are the rules in your draft, not observed traffic</>}
           </div>
           <div class="connection-list">
             <span>CONNECTIONS</span>
@@ -146,15 +163,15 @@ export default function TopologyStudio(props: {
         <aside class="topology-inspector">
           <Show when={!draft() && !hostDraft() && !selected()}>
             <span class="eyebrow">BUILD VISUALLY</span><h3>Your policy starts here.</h3>
-            <div class="studio-steps"><p><b>1</b>Drag a rule from the tray onto the topology.</p><p><b>2</b>Configure source, destination, and service in the dialog.</p><p><b>3</b>Create the rule, then Review & apply to install it.</p></div>
+            <div class="studio-steps"><p><b>1</b>Select a device or a network on the map and choose Connect to, or drag a rule from the tray onto the map.</p><p><b>2</b>Set source, destination and service.</p><p><b>3</b>Add the rule, then Review & apply to install it.</p></div>
             <div class="config-info"><Globe size={18} /><p>Use port forwarding when publishing a private IPv4 service through your router: an outside source, an internal host, and a public port.</p></div>
-            <p class="inspector-note">Select any connection label to edit it. Network regions create zone-wide rules. Drop onto a region to prefill the destination network. Dragging hosts changes only their visual position; dotted tethers show membership outside their region. Every rule is also listed below the canvas.</p>
+            <p class="inspector-note">Every shape is a real machine: the router in the middle, and each device the router has seen on a network, standing in that network’s area. Faint ones were seen before and are not there now. A rule to or from a network’s area covers the whole network; the ring around the router stands for any network. Select a rule’s marker to edit it. Every rule is also listed below the map.</p>
           </Show>
           <Show when={selected() && !draft() && !hostDraft() && chosen()}>
             <div class="section-title"><span class="eyebrow">SELECTED ENDPOINT</span><button class="icon-button" aria-label="Clear endpoint selection" onClick={() => { setSelected(null); setConnecting(false); }}><X size={16} /></button></div>
             <h3>{chosen()?.name}</h3>
             <code class="endpoint-address">{chosen()?.address || (chosen()?.zone === 'Any' ? 'All addresses in every zone' : 'All addresses in this zone')}</code>
-            <p class="inspector-note">{chosen()?.zone === 'Any' ? 'Every network' : outside(chosen()!.zone) ? 'Outside your network' : 'Inside your network'} · {chosen()?.zone}</p>
+            <p class="inspector-note">{chosen()?.zone === 'Any' ? 'Every network' : outside(chosen()!.zone) ? 'Outside your network' : 'Inside your network'} · {chosen()?.zone}<Show when={chosenNode()}>{n => <> · {nodeStatus(n(), Date.now() / 1000)}</>}</Show></p>
             <button class="button primary full" onClick={() => setConnecting(true)}><Link size={15} />{connecting() ? 'Choose destination on canvas' : 'Connect to…'}<ArrowRight size={15} /></button>
             <Show when={connecting()}>
               <label class="inspector-label">Or choose destination<select value="" onChange={e => e.currentTarget.value && choose(e.currentTarget.value)}><option value="">Select endpoint…</option><For each={options().filter(o => o.id !== selected())}>{o => <option value={o.id}>{o.name}</option>}</For></select></label>
@@ -162,7 +179,10 @@ export default function TopologyStudio(props: {
             <Show when={hosts().find(h => h.id === selected())}>
               <button class="button full secondary-host" onClick={() => setHostDraft(structuredClone(hosts().find(h => h.id === selected())!))}>Edit host details</button>
               <button class="text-button remove-host" disabled={referenced(selected())} onClick={() => { props.onHosts(hosts().filter(h => h.id !== selected())); setSelected(null); }}>Remove host</button>
-              <p class="inspector-note">{referenced(selected()) ? 'Remove the rules that use this host before deleting it. ' : ''}Drag this host’s marker to reposition it.</p>
+              <p class="inspector-note">{referenced(selected()) ? 'Remove the rules that use this host before deleting it.' : 'Removing a host takes its name and address reservation out of the configuration. The device stays on the map for as long as the router sees it.'}</p>
+            </Show>
+            <Show when={props.candidates.some(h => h.id === selected())}>
+              <p class="inspector-note">The router found this device by itself. A rule that names it saves it as a host{props.candidates.find(h => h.id === selected())?.mac ? ' and reserves its address for it, so the rule keeps matching the same machine' : ''}.</p>
             </Show>
           </Show>
           <Show when={hostDraft()}>
@@ -228,8 +248,13 @@ export default function TopologyStudio(props: {
       </div>
       <Show when={dropSeed()}>
         {seed => (
-          <DropRuleModal destination={dropDestination()} seed={seed()} hosts={hosts()} zones={props.zones} onCancel={() => setDropSeed(null)}
-            onCreate={(h, r) => { if (h) props.onHosts([...hosts(), h]); props.onRules([...props.rules, r]); setDropSeed(null); setSelected(null); openRule(r); setFeedback('Rule created in your draft. Review & apply to install it on the router.'); }} />
+          <DropRuleModal destination={dropDestination()} seed={seed()} hosts={everyHost()} zones={props.zones} onCancel={() => setDropSeed(null)}
+            onCreate={(h, drawn) => {
+              const result = adoptEndpoints(drawn, h ? [...hosts(), h] : hosts(), props.candidates, () => crypto.randomUUID());
+              if (h || result.added.length) props.onHosts([...hosts(), ...(h ? [h] : []), ...result.added]);
+              const r = result.rule;
+              props.onRules([...props.rules, r]); setDropSeed(null); setSelected(null); openRule(r); setFeedback('Rule created in your draft. Review & apply to install it on the router.');
+            }} />
         )}
       </Show>
     </section>

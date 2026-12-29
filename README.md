@@ -487,6 +487,16 @@ It runs on every push and before every release.
   either end of the alert belongs to (by IPv4 range, or by the IPv6 block the
   network holds at that moment), "A → B" between two of them, and otherwise
   the network Suricata saw the packet on.
+* **The network map** is the same 3D view on **Overview**, **Firewall** and
+  **Networks**, and it only draws what exists. An area is a network or a VPN
+  tunnel. A shape is a machine: the router in the middle, and inside each
+  area the devices the router has seen there (solid while online, a faint
+  outline once they have gone), the hosts named in the configuration, and a
+  tunnel's peers. A line is a firewall rule, green for allow and red for
+  block, from a device or a network's border to another. Selecting a network
+  or a device picks out the rules about it; on **Firewall**, *Connect to*
+  draws a new rule from it, and a device the router found by itself is saved
+  as a host when a rule first names it.
 * **Networks → Hardware interfaces** lists every network port the machine
   has, including ones no network uses yet (a newly installed card shows up
   here), with driver, MAC, link state and which networks use it.

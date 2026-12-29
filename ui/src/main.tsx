@@ -286,7 +286,7 @@ function Console() {
       <Show when={help()}>
         <Modal title="A little clarity goes a long way." onClose={() => setHelp(false)}>
           <div class="guide">
-            <p><b>01 · Explore.</b> The overview shows what the router observes right now: link rates, devices, services and alerts. Drag the network to orbit; click a zone to focus on it.</p>
+            <p><b>01 · Explore.</b> The overview shows what the router observes right now: link rates, devices, services and alerts. On the map, areas are your networks, shapes are the devices on them and lines are firewall rules: drag to orbit, and select a network or a device to focus on it.</p>
             <p><b>02 · Draft.</b> Everything you change — rules, networks, DNS, VPN and the rest — is a draft in this browser tab. The router keeps running its current configuration.</p>
             <p><b>03 · Review.</b> Review &amp; apply has the router check your draft. You can preview the exact nftables, dnsmasq and other files it would write.</p>
             <p><b>04 · Apply, then confirm.</b> After applying, confirm within the countdown. If you cannot reach the console any more, the router restores the previous configuration by itself.</p>
