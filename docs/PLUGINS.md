@@ -92,7 +92,7 @@ apply a configuration: Lignite refuses to ask plugins from inside one.
   "enabled": true,
   "config": { "version": 2, "networks": [ ... ], "plugins": { ... }, ... },
   "settings": { "greeting": "Hello", "networks": ["LAN"] },
-  "facts": { "demo": false, "accounts": { "resolver": "unbound" } },
+  "facts": { "demo": false, "accounts": { "resolver": "unbound" }, "os": "debian", "arch": "x86-64" },
   "action": "wave"
 }
 ```
@@ -100,7 +100,14 @@ apply a configuration: Lignite refuses to ask plugins from inside one.
 `config` is the whole configuration being checked or applied (see
 [API.md](API.md#config)); `settings` is this plugin's own part of it.
 `facts.root` is set when Lignite is working on a directory instead of the real
-filesystem; `facts.demo` when the console is showing made-up data.
+filesystem; `facts.demo` when the console is showing made-up data. `facts.os`
+is the system underneath (`debian`, `raspberry-pi-os`, `arch`, or `other` for
+one Lignite does not recognise) and `facts.arch` the machine (`x86-64`,
+`arm64`, `arm`, or the kernel's own name for anything else): package, service
+and account names differ between systems, and a plugin that installs or starts
+anything should go by these. A plugin's `status` and `action` may each take 30
+seconds at most; work that takes longer has to be started and left running, the
+way the Operating system plugin starts its package job as a unit of its own.
 
 ### `plan`
 

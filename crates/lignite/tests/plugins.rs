@@ -229,3 +229,57 @@ fn what_is_not_a_native_program_is_never_run() {
     assert!(!marker.exists(), "the script was never run");
     assert!(!router.run(&["plugins", "enable", "nothing-here"]).status.success());
 }
+
+#[test]
+fn the_operating_system_plugin_sees_the_machine_and_asks_nothing_of_the_configuration() {
+    let router = Router::new("os");
+    let os = router.listed().into_iter().find(|p| p["id"] == "os").unwrap();
+    assert_eq!((os["origin"].as_str(), os["enabled"].as_bool(), os["problem"].is_null()), (Some("shipped"), Some(false), true));
+    assert_eq!((os["nav"]["label"].as_str(), os["nav"]["after"].as_str(), os["nav"]["parent"].is_null()), (Some("Operating system"), Some("system"), true));
+    assert_eq!(os["actions"].as_array().map(Vec::len), Some(2));
+
+    // The machine, as files say it is: a Raspberry Pi running the 64-bit Raspberry Pi OS.
+    let put = |path: &str, text: &str| {
+        let full = router.root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    };
+    put("etc/os-release", "PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\nID=debian\nVERSION_ID=\"12\"\nVERSION_CODENAME=bookworm\n");
+    put("etc/apt/sources.list.d/raspi.list", "deb http://archive.raspberrypi.com/debian/ bookworm main\n");
+    put("proc/sys/kernel/arch", "aarch64\n");
+    put("proc/sys/kernel/osrelease", "6.6.31+rpt-rpi-v8\n");
+    put("proc/device-tree/model", "Raspberry Pi 4 Model B Rev 1.4\0");
+    let shown = text(&router.run(&["os"]));
+    for expected in ["Raspberry Pi OS (Debian GNU/Linux 12 (bookworm))", "ARM 64-bit (aarch64)", "6.6.31+rpt-rpi-v8", "Raspberry Pi 4 Model B Rev 1.4", "Packages:      apt", "not looked for yet"] {
+        assert!(shown.contains(expected), "missing {expected:?} in:\n{shown}");
+    }
+
+    // Switched on, it changes nothing that is generated: it only looks.
+    let before = (router.rendered("/etc/nftables.conf"), router.rendered("/etc/dnsmasq.d/lignite.conf"));
+    let out = router.run(&["plugins", "enable", "os"]);
+    assert!(out.status.success() && text(&out).contains("switched on"), "{}", text(&out));
+    assert_eq!(before, (router.rendered("/etc/nftables.conf"), router.rendered("/etc/dnsmasq.d/lignite.conf")));
+    assert!(text(&router.run(&["check"])).contains("Configuration is valid"));
+
+    // Asked as the daemon asks it, as a separate program: what it reports, and that it starts no job on a stand-in.
+    let ask = |call: &str, action: &str| {
+        let request = json!({ "protocol": 1, "call": call, "enabled": true, "config": router.config(), "settings": {}, "facts": { "root": router.root, "demo": false }, "action": action });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lignite")).args(["plugin-run", "os"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), request.to_string().as_bytes()).unwrap();
+        serde_json::from_slice::<Value>(&child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let status = ask("status", "");
+    let s = &status["status"];
+    assert_eq!((s["os"]["kind"].as_str(), s["arch"]["family"].as_str(), s["arch"]["bits"].as_u64(), s["os"]["packager"].as_str()), (Some("raspberry-pi-os"), Some("arm"), Some(64), Some("apt")), "{status}");
+    assert!(s["job"].is_null() && s["packages"]["checked"].is_null());
+    assert!(ask("action", "upgrade")["error"].as_str().unwrap().contains("real router"));
+    assert!(ask("action", "format-disk")["error"].as_str().unwrap().contains("no action named"));
+
+    // The job itself, with commands off: it records that it looked.
+    let out = router.run(&["os-job", "check"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!router.run(&["os-job", "reinstall"]).status.success());
+    let state: Value = serde_json::from_str(&std::fs::read_to_string(router.root.join("var/lib/lignite/os/state.json")).unwrap()).unwrap();
+    assert_eq!((state["last"]["kind"].as_str(), state["last"]["ok"].as_bool()), (Some("check"), Some(true)));
+    assert!(text(&router.run(&["os"])).contains("Everything is up to date"));
+}

@@ -1,11 +1,12 @@
 import { render } from 'solid-js/web';
 import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, type JSX } from 'solid-js';
-import { Activity, ArrowUpRight, Blocks, Check, ChevronRight, CircleHelp, Download, EyeOff, FolderOpen, Globe, HardDrive, KeyRound, LayoutDashboard, LogOut, Network, Plus, Puzzle, RotateCcw, Settings, Shield, ShieldAlert, Terminal, TriangleAlert, VenetianMask, Wifi } from 'lucide-solid';
+import { Activity, ArrowUpRight, Blocks, Check, ChevronRight, CircleHelp, Cpu, Download, EyeOff, FolderOpen, Globe, HardDrive, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Network, Plus, Puzzle, RotateCcw, Settings, Shield, ShieldAlert, Sun, Terminal, TriangleAlert, VenetianMask, Wifi } from 'lucide-solid';
+import { THEMES, themeName, type ThemeChoice } from './theme';
 import { api, ApiError, type Status } from './api';
 import { live } from './liveData';
 import { ApplyBar, ConfirmDialog, ReviewDialog, applyState } from './ApplyFlow';
 import { Simulator, TraceResult, setSimOpen } from './Simulator';
-import { applied, boot, booting, cfg, confirming, draft, loadConfig, loadError, logout, message, meta, notice, page, pending, pluginPage, plugins, pluginSummary, refreshStatus, reviewOpen, session, setPage, setPlugins, setPluginSummary, setStatus, setStatusError, status, statusError, toast, updateInfo, type Page } from './store';
+import { applied, boot, booting, cfg, chooseTheme, theme, confirming, draft, loadConfig, loadError, logout, message, meta, notice, page, pending, pluginPage, plugins, pluginSummary, refreshStatus, reviewOpen, session, setPage, setPlugins, setPluginSummary, setStatus, setStatusError, status, statusError, toast, updateInfo, type Page } from './store';
 import { buildNav, flatten, type NavItem, type NavNode } from './nav';
 import { anyPluginOn, noSummary, pluginOn, type PluginInfo } from './plugins';
 import Plugins from './pages/Plugins';
@@ -23,6 +24,7 @@ import Drives, { setMountRequest } from './pages/Drives';
 import Portal from './pages/Portal';
 import System, { exportConfig } from './pages/System';
 import Tor from './pages/Tor';
+import Os from './pages/Os';
 // Fonts are bundled so the console never calls out to the internet.
 import '@fontsource-variable/dm-sans';
 import '@fontsource-variable/manrope';
@@ -60,6 +62,8 @@ const core: Array<NavItem & { page: Page; draw: () => JSX.Element }> = [
   { id: 'plugins', label: 'Plugins', page: 'Plugins', section: 'system', parent: 'system', draw: () => <Blocks size={18} /> },
 ];
 
+const themeIcons: Record<ThemeChoice, () => JSX.Element> = { system: () => <Monitor size={14} />, light: () => <Sun size={14} />, dark: () => <Moon size={14} /> };
+
 /** Icons a plugin may name in its manifest. Any other name gets the generic one. */
 const pluginIcons: Record<string, () => JSX.Element> = {
   'venetian-mask': () => <VenetianMask size={18} />,
@@ -71,10 +75,11 @@ const pluginIcons: Record<string, () => JSX.Element> = {
   'wifi': () => <Wifi size={18} />,
   'key': () => <KeyRound size={18} />,
   'activity': () => <Activity size={18} />,
+  'cpu': () => <Cpu size={18} />,
 };
 
 /** Pages that ship inside the console for plugins that ship with Lignite. Any other plugin gets the plain page. */
-const pluginPages: Record<string, () => JSX.Element> = { tor: () => <Tor /> };
+const pluginPages: Record<string, () => JSX.Element> = { tor: () => <Tor />, os: () => <Os /> };
 
 /** What each plugin asked of the firewall for this draft, in the router's words. */
 function PluginRequests() {
@@ -224,6 +229,9 @@ function Console() {
           <div class="top-right">
             <Show when={session()?.demo}><span class="demo-pill"><span /> Demo mode</span></Show>
             <Show when={pending()}><span class="demo-pill draft"><span /> Unapplied changes</span></Show>
+            <div class="theme-switch" role="radiogroup" aria-label="Colour theme">
+              <For each={THEMES}>{choice => <button role="radio" aria-checked={theme() === choice} aria-label={themeName(choice)} title={themeName(choice)} onClick={() => chooseTheme(choice)}>{themeIcons[choice]()}</button>}</For>
+            </div>
             <button aria-label="Open guide" onClick={() => setHelp(true)}><CircleHelp size={19} /></button>
             <span class="avatar">AD</span>
           </div>

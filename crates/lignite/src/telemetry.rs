@@ -585,7 +585,7 @@ pub fn alerts(sys: &Sys, cfg: Option<&Config>, limit: usize) -> Vec<Alert> {
 }
 
 /// Seconds since 1970 as `2026-12-25T18:23:22+0000`, the shape Suricata writes.
-fn utc_timestamp(secs: u64) -> String {
+pub fn utc_timestamp(secs: u64) -> String {
     let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
     // Days to a calendar date (Howard Hinnant's civil-from-days).
     let z = days + 719_468;

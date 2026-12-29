@@ -145,8 +145,9 @@ navigation, in the place it names; one that is off takes no room there and
 runs nothing. Like every other change, switching one on or off is part of your
 draft and takes effect when you apply it.
 
-* **Tor ships with Lignite** as a plugin. A router that was already using Tor
-  keeps using it after an update: the plugin is switched on for it.
+* **Two ship with Lignite:** Tor, and Operating system (below). A router that
+  was already using Tor keeps using it after an update: the plugin is switched
+  on for it.
 * **Anyone can write one.** A plugin is a folder under
   `/usr/local/lib/lignite/plugins/` holding a manifest and one compiled native
   program; scripts are refused. No rebuild of Lignite is needed.
@@ -164,6 +165,41 @@ draft and takes effect when you apply it.
 From the command line: `lignite plugins` lists them, `lignite plugins enable
 ID` and `lignite plugins disable ID` change the stored configuration, and
 `lignite apply` puts that into effect.
+
+## Operating system
+
+The **Operating system** plugin (System → Plugins; its page then sits in the
+navigation after System) shows what the router runs on and keeps the system's
+packages up to date.
+
+* **What it recognises.** Debian, Raspberry Pi OS and Arch Linux, on x86-64
+  and on ARM (64-bit and 32-bit), with the kernel and, where the machine says,
+  the hardware: a Raspberry Pi's model, or a PC's vendor and product. Anything
+  else is shown as it describes itself. Lignite is built and tested on Debian
+  13 for x86-64, and the page says so when the system is another one: it and
+  its package updates work there, while other features may still expect
+  Debian 13's packages and service names.
+* **Check for updates** looks, and installs nothing. On Debian and Raspberry
+  Pi OS it refreshes the package lists and asks apt what an upgrade would
+  bring. On Arch it works on its own copy of the package lists, because
+  refreshing the system's own without upgrading would leave the next install
+  half-updated.
+* **Install updates** brings every package to its newest version: `apt-get
+  upgrade --with-new-pkgs`, or `pacman -Syu`. Configuration files that Lignite
+  or you changed are kept as they are. The work runs as a unit of its own
+  (`lignite-os-packages`), so it carries on if you close the page, if Lignite
+  restarts, or if Lignite itself is among what gets updated. The page follows
+  along and shows what the package manager said
+  (`/var/log/lignite/os-packages.log`).
+* **Restart needed.** The page says when a restart would finish an update:
+  the system flags it, the running kernel has been replaced, or a newer
+  kernel was installed since the router started. Restarting stays your call,
+  from System.
+
+From a shell: `lignite os` shows the same, `lignite os check` looks for
+updates and `lignite os upgrade` installs them, both in the foreground.
+Plugins are told which system and architecture they run on (`facts.os`,
+`facts.arch`), so one can use the right package or service name for each.
 
 ## Tor
 
@@ -536,6 +572,13 @@ It runs on every push and before every release.
   the processor is in a deep idle state, which shows as `rx_missed_errors`
   in `ip -s link`.
 * **System → Power** restarts or powers off the router.
+* **Light, dark or the system's choice.** The switch at the top right pins
+  the console to a light or a dark theme, or lets it follow the system, which
+  is the default; the choice is kept in the browser. The colours are those of
+  the rings on the IceCube surface-array map: violet for the console's own
+  controls, lime, yellow and red for good, mind this, and wrong or blocked,
+  and the ring colours as they are for the networks on the map, which stays
+  dark in either theme.
 * **Overview** has a card each for upstream download and upload, system load
   and memory in use. Each shows the figure now and, underneath, a small graph
   of the last hour, drawn from zero; hover over it to read the value at a
@@ -739,6 +782,7 @@ lignite render [--out DIR]     show the files a configuration generates
 lignite apply [FILE]           activate, then wait for confirmation
 lignite confirm | rollback
 lignite update [--check]       update Lignite itself, or only look for a newer release
+lignite os [check|upgrade]     the operating system underneath, and its package updates
 lignite passwd                 set the console password
 lignite blocklists             download the DNS blocklists now
 lignite smb-user add NAME      create a file-sharing account

@@ -203,6 +203,15 @@ enum Command {
     /// runs the plugins it ships with: as a separate program, like any other.
     #[command(hide = true)]
     PluginRun { id: String },
+    /// Do the work of one of the operating system page's buttons: look for
+    /// package updates, or install them. Started as a unit of its own.
+    #[command(hide = true)]
+    OsJob { kind: String },
+    /// The operating system under Lignite: what it is, and its package updates.
+    Os {
+        #[command(subcommand)]
+        action: Option<OsCommand>,
+    },
     /// Take a note of one request for an address. The DHCP server runs this
     /// for every request while devices are being told apart.
     #[command(hide = true)]
@@ -251,6 +260,14 @@ enum DrivesCommand {
     Leave { device: String },
     /// Start software RAID arrays whose drives are attached and that are not running.
     StartArrays,
+}
+
+#[derive(Subcommand)]
+enum OsCommand {
+    /// Look for package updates, then show what was found.
+    Check,
+    /// Install every package update. Configuration files already changed are kept as they are.
+    Upgrade,
 }
 
 #[derive(Subcommand)]
@@ -585,6 +602,52 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::PluginRun { .. } => unreachable!("handled before anything else"),
+        Command::OsJob { kind } => {
+            if kind != plugins::os::CHECK && kind != plugins::os::UPGRADE {
+                bail!("os-job does `check` or `upgrade`");
+            }
+            if !plugins::os::run_job(&sys, &kind) {
+                bail!("the package manager did not finish; see {}", plugins::os::LOG);
+            }
+            Ok(())
+        }
+        Command::Os { action } => {
+            let job = match action {
+                None => None,
+                Some(OsCommand::Check) => Some(plugins::os::CHECK),
+                Some(OsCommand::Upgrade) => Some(plugins::os::UPGRADE),
+            };
+            if let Some(kind) = job {
+                require_root(&sys)?;
+                err!("{}; what the package manager says is in {}", if kind == plugins::os::UPGRADE { "Installing updates" } else { "Looking for updates" }, plugins::os::LOG);
+                plugins::os::run_job(&sys, kind);
+            }
+            let report = plugins::os::report(&sys);
+            let text = |v: &serde_json::Value| v.as_str().unwrap_or("unknown").to_string();
+            out!("System:        {}", text(&report["os"]["name"]));
+            out!("Architecture:  {} ({})", text(&report["arch"]["name"]), text(&report["arch"]["machine"]));
+            out!("Kernel:        {}", text(&report["kernel"]));
+            out!("Hardware:      {}", text(&report["hardware"]));
+            out!("Packages:      {}", match report["os"]["packager"].as_str() { Some(p) => p.to_string(), None => "neither apt nor pacman".to_string() });
+            if let Some(note) = report["os"]["note"].as_str() {
+                out!("Note:          {note}");
+            }
+            let updates = report["packages"]["updates"].as_array().cloned().unwrap_or_default();
+            match report["packages"]["last"]["summary"].as_str() {
+                Some(summary) => out!("Updates:       {summary}"),
+                None => out!("Updates:       not looked for yet; run `lignite os check`"),
+            }
+            for u in &updates {
+                out!("  {:<36} {} -> {}", text(&u["name"]), u["from"].as_str().unwrap_or("(new)"), text(&u["to"]));
+            }
+            if let Some(why) = report["restart"].as_str() {
+                out!("Restart:       {why}");
+            }
+            if job.is_some() && report["packages"]["last"]["ok"] == false {
+                bail!("the package manager did not finish; see {}", plugins::os::LOG);
+            }
+            Ok(())
+        }
         Command::DhcpEvent { args } => {
             // Whatever happens here, the DHCP server must not be held up or told of a failure.
             let read = |name: &str| std::env::var(name).ok();

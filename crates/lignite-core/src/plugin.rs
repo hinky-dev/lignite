@@ -138,12 +138,18 @@ pub struct Facts {
     pub demo: bool,
     /// Accounts the core's own services run as, by role. `resolver`: Unbound.
     pub accounts: BTreeMap<String, String>,
+    /// The operating system underneath: `debian`, `raspberry-pi-os`, `arch`,
+    /// or `other` for one Lignite does not recognise.
+    pub os: String,
+    /// The machine's architecture: `x86-64`, `arm64`, `arm`, or the kernel's
+    /// own name for anything else.
+    pub arch: String,
 }
 
 impl Facts {
-    /// The accounts Debian's packages create.
+    /// Debian on a PC, with the accounts Debian's packages create.
     pub fn debian() -> Self {
-        Self { root: None, demo: false, accounts: BTreeMap::from([("resolver".to_string(), "unbound".to_string())]) }
+        Self { root: None, demo: false, accounts: BTreeMap::from([("resolver".to_string(), "unbound".to_string())]), os: "debian".into(), arch: "x86-64".into() }
     }
 }
 

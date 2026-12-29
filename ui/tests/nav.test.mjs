@@ -67,3 +67,11 @@ test('a plugin that cannot go where it says is still shown, and says why', () =>
   assert.equal(nav.workspace[1].plugin, undefined);
   assert.match(nav.misplaced[0].why, /already has that name/);
 });
+
+test('a plugin at the top level joins the section of the item it follows', () => {
+  const nav = buildNav(core, [plugin('os', { after: 'system' }), plugin('tor', { after: 'portal' }), plugin('lost', { after: 'nowhere' }), plugin('deep', { after: 'plugins' })]);
+  assert.deepEqual(ids(nav.system), ['system', 'os'], 'after System, in the System section, and after its children');
+  assert.deepEqual(ids(nav.system[0].children), ['plugins']);
+  assert.deepEqual(ids(nav.workspace), ['overview', 'firewall', 'portal', 'tor', 'lost', 'deep'], 'one that follows nothing known, or something that is not at the top level, stays in the workspace');
+  assert.equal(placeOf(nav, 'os'), 'at the top level, after System');
+});

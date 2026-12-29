@@ -12,6 +12,7 @@
 //! result marked incomplete, and nothing is generated from it.
 
 pub mod elf;
+pub mod os;
 pub mod tor;
 pub mod tor_control;
 
@@ -65,13 +66,14 @@ fn refuse_nested(inside: Option<std::ffi::OsString>) -> Result<(), String> {
 
 /// The plugins that ship inside this binary.
 fn shipped() -> Vec<Manifest> {
-    vec![tor::manifest()]
+    vec![tor::manifest(), os::manifest()]
 }
 
 /// A shipped plugin's answer. This is what `lignite plugin-run` prints.
 pub fn answer_shipped(id: &str, request: &Request) -> Option<Answer> {
     match id {
         tor::ID => Some(tor::answer(request)),
+        os::ID => Some(os::answer(request)),
         _ => None,
     }
 }
@@ -166,7 +168,11 @@ pub fn discover(sys: &Sys) -> Vec<Plugin> {
 
 fn facts(sys: &Sys, demo: bool) -> Facts {
     let root = (sys.root != Path::new("/")).then(|| sys.root.display().to_string());
-    Facts { root, demo, ..Facts::debian() }
+    if demo {
+        return Facts { root, demo, ..Facts::debian() };
+    }
+    let machine = os::detect(sys);
+    Facts { root, demo, os: machine.os.kind.as_str().into(), arch: machine.arch.short(), ..Facts::debian() }
 }
 
 /// Answers to `plan` already given. A plan depends on nothing but the

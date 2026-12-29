@@ -4,6 +4,7 @@ import { createMemo, createRoot, createSignal } from 'solid-js';
 import { api, ApiError, onUnauthorized, type Config, type PluginInfo, type PluginSummary, type Session, type Status, type UpdateInfo } from './api';
 import { dropFromPlugins, noSummary, renameInPlugins } from './plugins';
 import { zonesOf } from './topology';
+import { readTheme, THEME_KEY, themeAttribute, type ThemeChoice } from './theme';
 
 /** The page being shown: one of the core's, by name, or a plugin's as `plugin:<id>`. */
 export type Page = string;
@@ -40,6 +41,21 @@ export const ipv6Effects = () => {
 export const [updateInfo, setUpdateInfo] = createSignal<UpdateInfo | null>(null);
 /** True while an update restarts the daemon; being signed out in that window is expected, not an error. */
 export const [updating, setUpdating] = createSignal(false);
+
+function showTheme(choice: ThemeChoice) {
+  const pinned = themeAttribute(choice);
+  if (pinned) document.documentElement.dataset.theme = pinned;
+  else delete document.documentElement.dataset.theme;
+}
+const storedTheme = () => { try { return localStorage.getItem(THEME_KEY); } catch { return null; } };
+/** The colour theme chosen in this browser: follow the system, light or dark. */
+export const [theme, setThemeChoice] = createSignal<ThemeChoice>(readTheme(storedTheme()));
+showTheme(theme());
+export function chooseTheme(choice: ThemeChoice) {
+  setThemeChoice(choice);
+  try { localStorage.setItem(THEME_KEY, choice); } catch { /* a browser that keeps nothing still gets the theme for this visit */ }
+  showTheme(choice);
+}
 
 /** The draft configuration. Pages only render once it has loaded. */
 export const cfg = () => draft()!;

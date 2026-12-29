@@ -50,7 +50,10 @@ export function buildNav(core: NavItem[], plugins: NavItem[]): Nav {
     }
     const node: NavNode = { ...item, children: [] };
     if (!item.parent) {
-      insert(nav[item.section], node);
+      // A plugin at the top level joins the section of the item it asks to follow.
+      const beside = item.plugin && item.after ? placed.get(item.after) : undefined;
+      if (beside?.depth === 1) node.section = beside.node.section;
+      insert(nav[node.section], node);
       placed.set(item.id, { node, depth: 1 });
       return true;
     }
