@@ -381,7 +381,7 @@ pub fn status(sys: &Sys, cfg: &lignite_core::Resolved, telemetry: &Telemetry) ->
     let services = wanted
         .iter()
         .enumerate()
-        .filter(|(_, (unit, _))| unit != "nmbd.service")
+        .filter(|(_, (unit, _))| unit != cfg.platform.unit(lignite_core::platform::Unit::Nmb))
         .map(|(i, (unit, wanted))| ServiceStatus { unit: unit.clone(), wanted: *wanted, active: if out.skipped { *wanted } else { states.get(i) == Some(&"active") } })
         .collect();
 

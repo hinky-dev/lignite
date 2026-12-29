@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Builds the release files the installer downloads:
 #
-#   dist/lignite-x86_64-linux.tar.gz   the statically linked binary (console embedded)
+#   dist/lignite-x86_64-linux.tar.gz    the statically linked binary (console embedded)
+#   dist/lignite-aarch64-linux.tar.gz   the same for 64-bit ARM, when built on or for one
 #   dist/SHA256SUMS
-#   dist/VERSION                       what `lignite update` reads to find the newest release
-#   dist/install.sh                    bootstrap script with the release location filled in
+#   dist/VERSION                        what `lignite update` reads to find the newest release
+#   dist/install.sh                     bootstrap script with the release location filled in
 #
 # Publish dist/ as a GitHub release, or sync it to the S3 bucket behind a
 # CloudFront distribution.
@@ -13,29 +14,50 @@
 #   RELEASE_REPO=someone/fork  scripts/build-release.sh       # a fork
 #   RELEASE_BASE_URL=https://dxxxx.cloudfront.net/lignite  scripts/build-release.sh
 #
-# TARGET defaults to x86_64-unknown-linux-musl so the binary does not depend on
-# the build machine's glibc (needs `rustup target add x86_64-unknown-linux-musl`
-# and a musl C compiler: `musl-tools` on Debian, `musl` on Arch).
+# TARGET defaults to this machine's processor with musl, x86_64-unknown-linux-musl
+# or aarch64-unknown-linux-musl, so the binary does not depend on the build
+# machine's glibc (needs `rustup target add <target>` and a musl C compiler:
+# `musl-tools` on Debian, `musl` on Arch).
+#
+# A release holds one binary per processor, built on a machine of that kind.
+# The release workflow builds each with BINARY_ONLY=1, gathers the archives in
+# dist/, and finishes with FINALIZE_ONLY=1, which writes the other files for
+# whatever archives are there.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-TARGET="${TARGET:-x86_64-unknown-linux-musl}"
+case "$(uname -m)" in aarch64|arm64) HOST_ARCH=aarch64 ;; *) HOST_ARCH=x86_64 ;; esac
+TARGET="${TARGET:-$HOST_ARCH-unknown-linux-musl}"
+case "$TARGET" in
+  x86_64-*) ARCH=x86_64 ;;
+  aarch64-*) ARCH=aarch64 ;;
+  *) echo "no release file is defined for target $TARGET" >&2; exit 1 ;;
+esac
+ARCHIVE="lignite-$ARCH-linux.tar.gz"
 VERSION="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' Cargo.toml | head -n1)"
 [ -n "$VERSION" ] || { echo "could not read the version from Cargo.toml" >&2; exit 1; }
 
-echo "==> Building the web console"
-(cd ui && npm ci && npm run build)
+if [ "${FINALIZE_ONLY:-0}" != "1" ]; then
+  echo "==> Building the web console"
+  (cd ui && npm ci && npm run build)
 
-echo "==> Building lignite for $TARGET"
-cargo build --release --locked --target "$TARGET" -p lignite
+  echo "==> Building lignite for $TARGET"
+  cargo build --release --locked --target "$TARGET" -p lignite
 
-rm -rf dist
-mkdir -p dist
-cp "target/$TARGET/release/lignite" dist/lignite
-tar -C dist --owner=0 --group=0 -czf dist/lignite-x86_64-linux.tar.gz lignite
-rm dist/lignite
+  # A fresh dist/, unless archives for other processors are being gathered in it.
+  [ "${BINARY_ONLY:-0}" = "1" ] || rm -rf dist
+  mkdir -p dist
+  cp "target/$TARGET/release/lignite" dist/lignite
+  tar -C dist --owner=0 --group=0 -czf "dist/$ARCHIVE" lignite
+  rm dist/lignite
+  if [ "${BINARY_ONLY:-0}" = "1" ]; then
+    echo "==> Built dist/$ARCHIVE"
+    exit 0
+  fi
+fi
 
+ls dist/lignite-*-linux.tar.gz >/dev/null 2>&1 || { echo "dist/ holds no lignite archive to release" >&2; exit 1; }
 cp install/install.sh dist/install.sh
 if [ -n "${RELEASE_BASE_URL:-}" ]; then
   sed -i "s#^DEFAULT_BASE_URL=\"\"#DEFAULT_BASE_URL=\"${RELEASE_BASE_URL%/}\"#" dist/install.sh
@@ -45,6 +67,6 @@ if [ -n "${RELEASE_REPO:-}" ]; then
 fi
 
 printf '%s\n' "$VERSION" >dist/VERSION
-(cd dist && sha256sum lignite-x86_64-linux.tar.gz install.sh VERSION >SHA256SUMS)
+(cd dist && sha256sum lignite-*-linux.tar.gz install.sh VERSION >SHA256SUMS)
 echo "==> Release files for version $VERSION:"
 ls -l dist

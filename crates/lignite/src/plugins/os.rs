@@ -140,7 +140,8 @@ pub fn classify(release: &BTreeMap<String, String>, raspberry_pi_additions: bool
     let note = match (kind, tested) {
         (_, true) => None,
         (Kind::Other, _) => Some("Lignite does not recognise this system. It is built and tested on Debian 13, and much of it expects Debian's packages and service names.".to_string()),
-        _ => Some("Lignite is built and tested on Debian 13. This system is recognised, and this page and its package updates work on it; other features may still expect Debian 13's packages and service names.".to_string()),
+        (Kind::Arch, _) => Some("Lignite was first built for Debian 13 and has been ported to Arch Linux: it names services, accounts and packages as Arch does. It has been tested here far less than on Debian. Arch's repositories have no Suricata, so intrusion detection needs Suricata installed some other way.".to_string()),
+        _ => Some("Lignite was first built for Debian 13 and has been ported to this system: it names services, accounts and packages as this system does. It has been tested here far less than on Debian 13.".to_string()),
     };
     Os { kind, name, id, version, codename: get("VERSION_CODENAME").map(String::from), packager, recognised: kind != Kind::Other, note }
 }
@@ -535,7 +536,7 @@ mod tests {
         // The 64-bit Raspberry Pi OS calls itself Debian; its own package source gives it away.
         let pi = os(&DEBIAN.replace("13", "12").replace("trixie", "bookworm"), true);
         assert_eq!((pi.kind, pi.name.as_str(), pi.packager, pi.recognised), (Kind::RaspberryPiOs, "Raspberry Pi OS (Debian GNU/Linux 12 (bookworm))", Some(Packager::Apt), true));
-        assert!(pi.note.unwrap().contains("recognised"));
+        assert!(pi.note.unwrap().contains("ported to this system"));
         // The 32-bit one says so itself.
         let raspbian = os("PRETTY_NAME=\"Raspbian GNU/Linux 12 (bookworm)\"\nID=raspbian\nID_LIKE=debian\nVERSION_ID=\"12\"\n", false);
         assert_eq!((raspbian.kind, raspbian.packager), (Kind::RaspberryPiOs, Some(Packager::Apt)));

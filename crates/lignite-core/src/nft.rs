@@ -234,7 +234,8 @@ pub fn render(resolved: &Resolved, rt: &Runtime) -> String {
                 if cfg.samba.discovery {
                     // mDNS (Finder, Linux) and WS-Discovery (Windows Explorer).
                     udp.extend([5353, 3702]);
-                    tcp.push(3702);
+                    // What answers Explorer once it has found the router: wsdd2 on the discovery port itself, Arch's wsdd on 5357.
+                    tcp.push(if resolved.platform.is_arch() { 5357 } else { 3702 });
                 }
             }
             if cfg.media.enabled && cfg.media.networks.contains(&z.name) {
@@ -459,7 +460,7 @@ mod tests {
             let mut ext = Contributions::default();
             ext.add(c, "proxy", true, answer);
             assert_eq!(ext.ensure_complete(), Ok(()));
-            super::render(&Resolved { cfg: c, ext }, &Runtime::default())
+            super::render(&Resolved { cfg: c, ext, platform: Default::default() }, &Runtime::default())
         };
         let guest = || vec!["Guest".to_string()];
         let off = render(&c, &Runtime::default());
@@ -545,6 +546,20 @@ mod tests {
         }
         assert!(!on.contains("iifname \"enp1s0f0\" udp dport 1900") && !on.contains("iifname \"enp1s0f0\" ip daddr 224.0.0.251"), "never from upstream");
         assert_eq!(on.matches("device announcements").count(), 6);
+    }
+
+    #[test]
+    fn share_discovery_opens_the_port_of_the_program_that_system_uses() {
+        let mut c = Config::demo();
+        c.samba.enabled = true;
+        c.samba.networks = vec!["LAN".into()];
+        c.samba.discovery = true;
+        let on = |platform| super::render(&Resolved { cfg: &c, ext: Default::default(), platform }, &Runtime::default());
+        let (debian, arch) = (on(crate::platform::Platform::debian()), on(crate::platform::Platform::arch_linux()));
+        assert_eq!(debian, render(&c, &Runtime::default()), "Debian is what there was before");
+        assert!(debian.contains("3702") && !debian.contains("5357"));
+        assert!(arch.contains("5357"), "{arch}");
+        assert!(debian.replace("445, 3702,", "445, 5357,") == arch, "nothing else differs");
     }
 
     #[test]

@@ -146,16 +146,25 @@ jobs:
       - name: Share owner test
         run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/shares.sh target/debug/lignite
 
+  # One binary per processor, each built and tested on a machine of that kind.
   build:
     needs: [tor-sandbox, s3-sandbox, devices-sandbox, ipv6-sandbox, ssh-sandbox, media-sandbox, ddns-sandbox, drives-sandbox, dns-sandbox, shares-sandbox]
-    runs-on: ubuntu-latest
+    name: build-${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     container: debian:13
     steps:
       - name: Install build tools
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential musl-tools nftables iproute2 util-linux
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target x86_64-unknown-linux-musl
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target ${{ matrix.arch }}-unknown-linux-musl
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -172,11 +181,26 @@ jobs:
         run: |
           (cd ui && npm ci && npm test && npm run build)
           cargo test --locked
-      - name: Build release files
-        run: RELEASE_REPO="$GITHUB_REPOSITORY" scripts/build-release.sh
+      - name: Build the binary
+        run: BINARY_ONLY=1 TARGET=${{ matrix.arch }}-unknown-linux-musl scripts/build-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lignite-${{ matrix.arch }}
+          path: dist/lignite-${{ matrix.arch }}-linux.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write the checksums, the version file and the installer
+        run: FINALIZE_ONLY=1 RELEASE_REPO="$GITHUB_REPOSITORY" scripts/build-release.sh
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          apt-get install -y --no-install-recommends gh
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

@@ -65,6 +65,9 @@ cleanup() {
 }
 trap cleanup EXIT
 FAILED=0
+# What this system calls the account Tor runs as, as Lignite has it.
+TOR_ACCOUNT="$("$LIGNITE" platform 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["accounts"]["tor"])' 2>/dev/null)"
+TOR_ACCOUNT="${TOR_ACCOUNT:-debian-tor}"
 # Everything printed from here on, errors included, is also kept for the report.
 exec > >(tee -a "$REPORT") 2>&1
 
@@ -124,7 +127,8 @@ run() {
   config "$2" >"$WORK/$name.json"
   "$LIGNITE" render "$WORK/$name.json" --out "$out" >/dev/null 2>"$WORK/render.err" || { cat "$WORK/render.err"; echo "    FAIL  could not render"; FAILED=1; return 1; }
   # The generated rules name Debian's accounts; use ones that exist here.
-  sed "s/\"debian-tor\"/\"$3\"/; s/\"unbound\"/\"nobody\"/" "$out/etc/nftables.conf" >"$WORK/$name.nft"
+  # The rules name Tor's account as this system calls it (debian-tor, or tor on Arch); the test has its own stand-in.
+  sed "s/\"$TOR_ACCOUNT\"/\"$3\"/; s/\"unbound\"/\"nobody\"/" "$out/etc/nftables.conf" >"$WORK/$name.nft"
   nft -f "$WORK/$name.nft" || { echo "    FAIL  the kernel rejected the ruleset"; FAILED=1; return 1; }
   [ -n "${FAKE:-}" ] && kill "$FAKE" 2>/dev/null && wait "$FAKE" 2>/dev/null
   local torrc="$out/etc/tor/torrc"; [ -f "$torrc" ] || torrc=/dev/null

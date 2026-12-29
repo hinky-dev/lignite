@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Lignite bootstrap installer for a minimal Debian 13 (trixie) system.
+# Lignite bootstrap installer for a minimal Debian 13 (trixie), Raspberry Pi OS
+# or Arch Linux system, on x86-64 or 64-bit ARM.
 #
 #   curl -fsSL https://github.com/hinky-dev/lignite/releases/latest/download/install.sh -o install.sh
 #   bash install.sh        (as root)
 #
 # What it does:
-#   1. Installs the services Lignite drives, straight from Debian's own
-#      archive (nftables, dnsmasq, unbound, suricata, samba, wireguard-tools, tor…).
+#   1. Installs the services Lignite drives, straight from the system's own
+#      repositories (nftables, dnsmasq, unbound, suricata, samba, wireguard-tools,
+#      tor…), with apt on Debian and Raspberry Pi OS and with pacman on Arch.
 #   2. Downloads the Lignite binary from the release host and checks its
 #      SHA-256 against the published SHA256SUMS.
 #   3. Writes a starter configuration and starts the management daemon.
@@ -42,10 +44,15 @@ BASE_URL="${BASE_URL%/}"
 # Remembered for `lignite update`; install_binary may point BASE_URL at GitHub.
 SOURCE_BASE_URL="$BASE_URL"
 GITHUB_API="${LIGNITE_GITHUB_API:-https://api.github.com}"
-ARTIFACT="lignite-x86_64-linux.tar.gz"
+# Set by preflight: the release file for this machine's processor, and whose
+# ways the system follows for packages ("debian", which is also Raspberry Pi
+# OS, or "arch").
+ARTIFACT=""
+FAMILY=""
 BIN=/usr/local/bin/lignite
 
-# Services Lignite configures. All of them come from Debian's archive.
+# Services Lignite configures. All of them come from the system's own
+# repositories. First by Debian's names, then by Arch's.
 PACKAGES=(
   nftables            # firewall and NAT
   dnsmasq             # DHCP, local DNS, blocklist enforcement
@@ -64,9 +71,23 @@ PACKAGES=(
   chrony              # time
   curl ca-certificates logrotate
 )
+# Arch's own repositories have no Suricata, so intrusion detection is left
+# out there; Windows finds file shares through wsdd in place of wsdd2.
+PACKAGES_ARCH=(
+  nftables dnsmasq unbound dnssec-anchors
+  samba wireguard-tools tor
+  rclone fuse3 cryptsetup
+  avahi wsdd
+  ethtool irqbalance conntrack-tools iproute2 tcpdump
+  hwdata
+  chrony
+  curl ca-certificates logrotate
+)
 # Units the packages enable on install. Lignite turns on the ones a
 # configuration asks for when it is applied.
 PACKAGE_UNITS=(dnsmasq.service unbound.service smbd.service nmbd.service samba-ad-dc.service suricata.service tor@default.service tor.service avahi-daemon.service avahi-daemon.socket wsdd2.service)
+# Arch starts nothing by itself; these are only switched off in case they were on.
+PACKAGE_UNITS_ARCH=(dnsmasq.service unbound.service smb.service nmb.service tor.service avahi-daemon.service avahi-daemon.socket wsdd.service)
 
 TMP=""
 POLICY=/usr/sbin/policy-rc.d
@@ -91,28 +112,66 @@ ask() {  # ask <prompt> <default>
   printf '%s' "${reply:-$2}"
 }
 
-preflight() {
-  [ "$(id -u)" -eq 0 ] || die "run this installer as root"
-  local id version arch
+# Which system this is, from os-release. Raspberry Pi OS calls itself Debian
+# (or, the 32-bit one, Raspbian); its own package source gives it away.
+detect_system() {
+  local id like
   # Read os-release in a subshell: it defines VERSION, NAME, ID and more, and
   # must not overwrite this script's own variables.
   # shellcheck disable=SC1091
   id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}")" || id=""
   # shellcheck disable=SC1091
-  version="$(. /etc/os-release 2>/dev/null && printf '%s' "${VERSION_ID:-}")" || version=""
+  like="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID_LIKE:-}")" || like=""
+  # shellcheck disable=SC1091
+  OS_VERSION="$(. /etc/os-release 2>/dev/null && printf '%s' "${VERSION_ID:-}")" || OS_VERSION=""
+  OS_ID="${id:-unknown}"
+  case "$id" in
+    raspbian) FAMILY=debian; OS_NAME="Raspberry Pi OS" ;;
+    debian)
+      FAMILY=debian; OS_NAME="Debian"
+      if [ -e /etc/rpi-issue ] || [ -e /etc/apt/sources.list.d/raspi.list ] || [ -e /etc/apt/sources.list.d/raspi.sources ]; then OS_NAME="Raspberry Pi OS"; fi ;;
+    arch|archarm) FAMILY=arch; OS_NAME="Arch Linux" ;;
+    *)
+      OS_NAME=""
+      case " $like " in
+        *" debian "*|*" ubuntu "*) FAMILY=debian ;;
+        *" arch "*) FAMILY=arch ;;
+        *) FAMILY="" ;;
+      esac ;;
+  esac
+}
+
+preflight() {
+  [ "$(id -u)" -eq 0 ] || die "run this installer as root"
+  local arch problem=""
   arch="$(uname -m)"
-  if [ "$id" != "debian" ] || [ "$version" != "13" ] || [ "$arch" != "x86_64" ]; then
-    if [ "${LIGNITE_FORCE:-0}" = "1" ]; then
-      warn "unsupported system (${id:-unknown} ${version:-?} on $arch); continuing because LIGNITE_FORCE=1"
+  case "$arch" in
+    x86_64) ARTIFACT="lignite-x86_64-linux.tar.gz" ;;
+    aarch64|arm64) ARTIFACT="lignite-aarch64-linux.tar.gz" ;;
+    *) [ -n "${LIGNITE_BINARY:-}" ] || die "there is no Lignite build for this processor ($arch); builds exist for x86-64 and 64-bit ARM. A Raspberry Pi needs the 64-bit Raspberry Pi OS." ;;
+  esac
+  detect_system
+  case "$OS_NAME" in
+    Debian) [ "$OS_VERSION" = "13" ] || problem="Lignite is built for Debian 13; this is Debian ${OS_VERSION:-?}" ;;
+    "Raspberry Pi OS") case "$OS_VERSION" in 12|13) ;; *) problem="Lignite is built for Raspberry Pi OS based on Debian 12 or 13; this one is based on ${OS_VERSION:-?}" ;; esac ;;
+    "Arch Linux") ;;
+    *) problem="Lignite is built for Debian 13, Raspberry Pi OS and Arch Linux; this is $OS_ID ${OS_VERSION:-}" ;;
+  esac
+  if [ -n "$problem" ]; then
+    if [ "${LIGNITE_FORCE:-0}" = "1" ] && [ -n "$FAMILY" ]; then
+      warn "unsupported system ($problem); continuing because LIGNITE_FORCE=1"
+    elif [ "${LIGNITE_FORCE:-0}" = "1" ]; then
+      die "$problem, and it uses neither apt nor pacman as far as its os-release says, so there is nothing to install the services with."
     else
-      die "Lignite targets Debian 13 on x86_64; this is ${id:-unknown} ${version:-?} on $arch. Set LIGNITE_FORCE=1 to try anyway."
+      die "$problem. Set LIGNITE_FORCE=1 to try anyway."
     fi
   fi
   [ -d /run/systemd/system ] || die "systemd is not running; Lignite needs it"
+  say "This is ${OS_NAME:-$OS_ID}${OS_VERSION:+ $OS_VERSION} on $arch"
 }
 
-install_packages() {
-  say "Installing packages from the Debian archive"
+install_packages_debian() {
+  say "Installing packages from the ${OS_NAME:-Debian} archive"
   export DEBIAN_FRONTEND=noninteractive
   # Keep the freshly installed daemons from starting with their stock
   # configuration (a default dnsmasq would answer on every interface).
@@ -131,6 +190,23 @@ install_packages() {
   for unit in "${PACKAGE_UNITS[@]}"; do
     systemctl disable --quiet --now "$unit" 2>/dev/null || true
   done
+}
+
+install_packages_arch() {
+  say "Installing packages from Arch's repositories"
+  # Not `pacman -Sy`: fresh lists with old packages leave a system half-updated.
+  # Arch starts no service on install, so nothing answers with stock settings.
+  pacman -S --needed --noconfirm --noprogressbar "${PACKAGES_ARCH[@]}" \
+    || die "pacman could not install the packages. If its package lists are out of date, bring the system up to date with 'pacman -Syu' and run this installer again."
+  local unit
+  for unit in "${PACKAGE_UNITS_ARCH[@]}"; do
+    systemctl disable --quiet --now "$unit" 2>/dev/null || true
+  done
+  warn "Arch's repositories have no Suricata. Intrusion detection stays unavailable until you install suricata yourself (it is in the AUR)."
+}
+
+install_packages() {
+  if [ "$FAMILY" = "arch" ]; then install_packages_arch; else install_packages_debian; fi
 }
 
 # A connection can crawl for its whole life while the next one, to the same
@@ -166,7 +242,8 @@ github_token() {
   local token="$LIGNITE_GITHUB_TOKEN"
   case "$token" in *[![:graph:]]*) die "the GitHub token contains spaces or control characters" ;; esac
   (umask 077 && printf 'Authorization: Bearer %s\n' "$token" >"$TMP/auth")
-  command -v jq >/dev/null || apt-get install -y -q --no-install-recommends jq
+  command -v jq >/dev/null && return 0
+  if [ "$FAMILY" = "arch" ]; then pacman -S --needed --noconfirm --noprogressbar jq; else apt-get install -y -q --no-install-recommends jq; fi
 }
 
 github_release() {

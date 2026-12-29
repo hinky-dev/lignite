@@ -92,7 +92,8 @@ apply a configuration: Lignite refuses to ask plugins from inside one.
   "enabled": true,
   "config": { "version": 2, "networks": [ ... ], "plugins": { ... }, ... },
   "settings": { "greeting": "Hello", "networks": ["LAN"] },
-  "facts": { "demo": false, "accounts": { "resolver": "unbound" }, "os": "debian", "arch": "x86-64" },
+  "facts": { "demo": false, "os": "debian", "arch": "x86-64", "family": "debian",
+             "accounts": { "resolver": "unbound", "tor": "debian-tor" }, "units": { "tor": "tor@default.service" } },
   "action": "wave"
 }
 ```
@@ -103,9 +104,13 @@ apply a configuration: Lignite refuses to ask plugins from inside one.
 filesystem; `facts.demo` when the console is showing made-up data. `facts.os`
 is the system underneath (`debian`, `raspberry-pi-os`, `arch`, or `other` for
 one Lignite does not recognise) and `facts.arch` the machine (`x86-64`,
-`arm64`, `arm`, or the kernel's own name for anything else): package, service
-and account names differ between systems, and a plugin that installs or starts
-anything should go by these. A plugin's `status` and `action` may each take 30
+`arm64`, `arm`, or the kernel's own name for anything else). `facts.family`
+says whose ways the system follows, `debian` (also Raspberry Pi OS) or `arch`:
+package, service and account names differ between the two, and a plugin that
+installs or starts anything should go by it. The packages a plugin lists are
+installed under the names it gives, so it names them as that family does.
+`facts.accounts` and `facts.units` give the system's names for the few
+accounts and services of the core's that a plugin may need. A plugin's `status` and `action` may each take 30
 seconds at most; work that takes longer has to be started and left running, the
 way the Operating system plugin starts its package job as a unit of its own.
 

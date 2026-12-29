@@ -9,7 +9,9 @@
 use crate::sys::{now, Sys};
 use anyhow::{bail, Result};
 use lignite_core::config::Config;
-use lignite_core::ddns::{ddclient_conf, host_for, valid_secret, DDCLIENT_CACHE, DDCLIENT_CONF, DDCLIENT_UNIT};
+use lignite_core::ddns::{ddclient_conf, host_for, valid_secret, DDCLIENT_CACHE, DDCLIENT_UNIT};
+#[cfg(test)]
+use lignite_core::ddns::DDCLIENT_CONF;
 use lignite_core::net::valid_id;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -61,9 +63,9 @@ pub fn has_secret(sys: &Sys, id: &str) -> bool {
 
 /// Writes ddclient's settings for every account that has a password or token
 /// stored. Returns whether the file changed, and the accounts left out.
-pub fn write_conf(sys: &Sys, cfg: &Config) -> Result<(bool, Vec<String>)> {
+pub fn write_conf(sys: &Sys, cfg: &Config, path: &str) -> Result<(bool, Vec<String>)> {
     let (text, missing) = ddclient_conf(cfg, &|id| secret(sys, id));
-    Ok((sys.write(DDCLIENT_CONF, &text, 0o600)?, missing))
+    Ok((sys.write(path, &text, 0o600)?, missing))
 }
 
 /// Removes stored secrets that belong to no account any more.
@@ -164,7 +166,7 @@ pub fn refresh(sys: &Sys, cfg: &Config) -> bool {
     if !cfg.ddns.enabled || !sys.has(PROGRAM) {
         return false;
     }
-    let Ok((_, missing)) = write_conf(sys, cfg) else { return false };
+    let Ok((_, missing)) = write_conf(sys, cfg, crate::plugins::platform(sys).ddclient_conf()) else { return false };
     if missing.len() == cfg.ddns.entries.len() {
         let _ = sys.run("systemctl", &["disable", "--quiet", "--now", DDCLIENT_UNIT]);
         return false;
@@ -202,7 +204,7 @@ mod tests {
         let (sys, dir) = scratch("secrets");
         let cfg = config();
         assert!(!has_secret(&sys, "duck"));
-        let (_, missing) = write_conf(&sys, &cfg).unwrap();
+        let (_, missing) = write_conf(&sys, &cfg, DDCLIENT_CONF).unwrap();
         assert_eq!(missing, ["duck", "cf"]);
 
         set_secret(&sys, "duck", "0a1b2c3d-token").unwrap();
@@ -210,7 +212,7 @@ mod tests {
         let mode = |p: &str| std::fs::metadata(sys.path(p)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode("/etc/lignite/secrets/ddns/duck.json"), 0o600);
         assert_eq!(mode("/etc/lignite/secrets/ddns"), 0o700);
-        let (changed, missing) = write_conf(&sys, &cfg).unwrap();
+        let (changed, missing) = write_conf(&sys, &cfg, DDCLIENT_CONF).unwrap();
         assert!(changed);
         assert_eq!(missing, ["cf"]);
         let conf = sys.read(DDCLIENT_CONF).unwrap();

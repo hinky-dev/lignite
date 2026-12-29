@@ -10,7 +10,8 @@ use crate::{nic, plugins, s3, vpn};
 use anyhow::{anyhow, bail, Context, Result};
 use lignite_core::config::Config;
 use lignite_core::render::{self, Runtime, Subsystem};
-use lignite_core::{has_errors, validate, Issue, Resolved};
+use lignite_core::platform::Unit;
+use lignite_core::{has_errors, validate, Issue, Platform, Resolved};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -258,16 +259,23 @@ fn precheck(sys: &Sys, cfg: &Resolved) -> Result<()> {
     // The list of who makes which network cards, for the Devices page. It is
     // only data, and nothing depends on it: a failure to fetch it is not a
     // reason to refuse a configuration.
-    ensure_vendor_list(sys);
+    let platform = &cfg.platform;
+    ensure_vendor_list(sys, platform);
     // Optional features bring their packages with them the first time they
     // are used. A plugin's come first: the firewall may name an account its
     // package creates, which has to exist before the ruleset is even checked.
     for (_, package) in &cfg.ext.packages {
         let names: Vec<&str> = package.packages.iter().map(String::as_str).collect();
-        ensure_packages(sys, &package.program, &names)?;
+        // A plugin is told which system this is and names that system's packages itself.
+        install_packages(sys, platform, &package.program, &names)?;
     }
     if cfg.samba.enabled && cfg.samba.shares.iter().any(|s| s.s3.is_some()) {
-        ensure_packages(sys, "rclone", &["rclone", "fuse3"])?;
+        ensure_packages(sys, platform, "rclone", &["rclone", "fuse3"])?;
+    }
+    // The installer brings Suricata where the system has a package for it. Where it has none,
+    // this says so now instead of leaving a service that cannot start to fail the apply.
+    if cfg.ids.enabled {
+        ensure_packages(sys, platform, "suricata", &["suricata"])?;
     }
     // Debian starts a service the moment its package is installed, with the
     // package's stock settings: MiniDLNA's announce it on every interface,
@@ -278,7 +286,7 @@ fn precheck(sys: &Sys, cfg: &Resolved) -> Result<()> {
             return Ok(());
         }
         let _ = sys.run("systemctl", &["mask", "--runtime", "--quiet", unit]);
-        let installed = ensure_packages(sys, program, &[package]);
+        let installed = ensure_packages(sys, platform, program, &[package]);
         let _ = sys.run("systemctl", &["unmask", "--runtime", "--quiet", unit]);
         installed
     };
@@ -289,8 +297,8 @@ fn precheck(sys: &Sys, cfg: &Resolved) -> Result<()> {
         held(crate::ddns::PROGRAM, crate::ddns::PACKAGE, lignite_core::ddns::DDCLIENT_UNIT)?;
     }
     if cfg.samba.enabled && cfg.samba.discovery {
-        ensure_packages(sys, "avahi-daemon", &["avahi-daemon"])?;
-        ensure_packages(sys, "wsdd2", &["wsdd2"])?;
+        ensure_packages(sys, platform, "avahi-daemon", &["avahi-daemon"])?;
+        ensure_packages(sys, platform, platform.ws_discovery_program(), &["wsdd2"])?;
     }
     let files = render::render(cfg, &Runtime::default());
     let content = |path: &str| files.iter().find(|f| f.path == path).map(|f| f.content.as_str());
@@ -339,37 +347,50 @@ fn precheck(sys: &Sys, cfg: &Resolved) -> Result<()> {
     Ok(())
 }
 
-/// Installs Debian packages a feature needs, unless `program` is already
-/// there. Like every package Lignite drives, they come straight from Debian's
-/// archive. Anything a package starts by itself is configured and restarted,
-/// or stopped, later in the same apply.
-pub(crate) fn ensure_packages(sys: &Sys, program: &str, packages: &[&str]) -> Result<()> {
+/// Installs the packages a feature needs, unless `program` is already there.
+/// The names given are Debian's; each system has its own for the same thing,
+/// or none. Like every package Lignite drives, they come straight from the
+/// system's own repositories. Anything a package starts by itself is
+/// configured and restarted, or stopped, later in the same apply.
+pub(crate) fn ensure_packages(sys: &Sys, platform: &Platform, program: &str, packages: &[&str]) -> Result<()> {
+    if sys.has(program) {
+        return Ok(());
+    }
+    let mut native = vec![];
+    for package in packages {
+        match platform.package(package) {
+            Some(name) => native.push(name),
+            None => bail!("{program} is not installed, and {} has no package for it. Install {program} yourself and apply again, or switch off the feature that needs it.", platform.source_name()),
+        }
+    }
+    install_packages(sys, platform, program, &native)
+}
+
+/// The same for packages already named as this system names them.
+fn install_packages(sys: &Sys, platform: &Platform, program: &str, packages: &[&str]) -> Result<()> {
     if sys.has(program) {
         return Ok(());
     }
     let names = packages.join(" ");
-    err!("apply: installing {names} from Debian");
-    let install = |sys: &Sys| {
-        let mut args = vec!["DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-q", "--no-install-recommends"];
-        args.extend(packages);
-        sys.run("env", &args)
-    };
-    let mut out = install(sys);
-    if !out.ok {
+    err!("apply: installing {names} from {}", platform.source_name());
+    let (installer, args) = platform.install_command(packages);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut out = sys.run(installer, &args);
+    if !out.ok && platform.may_refresh_lists() {
         // Package lists may simply be stale.
         let _ = sys.run("apt-get", &["update", "-q"]);
-        out = install(sys);
+        out = sys.run(installer, &args);
     }
     if !out.ok || !sys.has(program) {
-        bail!("{names} is not installed and could not be installed automatically ({}). Run `apt-get install {names}` on the router, then apply again.", out.reason());
+        bail!("{names} is not installed and could not be installed automatically ({}). Run `{}` on the router, then apply again.", out.reason(), platform.install_hint(packages));
     }
     Ok(())
 }
 
-/// Fetches the IEEE's list of network-card vendors from Debian if it is not
-/// there. One quiet attempt a day: a router that cannot reach Debian should
-/// not spend every apply finding that out again.
-fn ensure_vendor_list(sys: &Sys) {
+/// Fetches the IEEE's list of network-card vendors from the system's
+/// repositories if it is not there. One quiet attempt a day: a router that
+/// cannot reach them should not spend every apply finding that out again.
+fn ensure_vendor_list(sys: &Sys, platform: &Platform) {
     const TRIED: &str = "/var/lib/lignite/vendor-list-tried";
     if !sys.exec || crate::oui::Vendors::installed(sys) {
         return;
@@ -381,10 +402,12 @@ fn ensure_vendor_list(sys: &Sys) {
     }
     let _ = sys.mkdir("/var/lib/lignite", 0o755);
     let _ = sys.write(TRIED, &format!("{now}\n"), 0o644);
-    err!("apply: installing {} from Debian, to name the vendors of devices", crate::oui::PACKAGE);
-    let out = sys.run("env", &["DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-q", "--no-install-recommends", crate::oui::PACKAGE]);
+    let Some(package) = platform.package(crate::oui::PACKAGE) else { return };
+    err!("apply: installing {package} from {}, to name the vendors of devices", platform.source_name());
+    let (installer, args) = platform.install_command(&[package]);
+    let out = sys.run(installer, &args.iter().map(String::as_str).collect::<Vec<_>>());
     if !out.ok {
-        err!("apply: {} could not be installed ({}); devices will be listed without their vendors", crate::oui::PACKAGE, out.reason());
+        err!("apply: {package} could not be installed ({}); devices will be listed without their vendors", out.reason());
     }
 }
 
@@ -581,12 +604,12 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
     let mut ddns_changed = false;
     let mut ddns_ready = false;
     if cfg.ddns.enabled {
-        match crate::ddns::write_conf(sys, cfg) {
+        match crate::ddns::write_conf(sys, cfg, cfg.platform.ddclient_conf()) {
             Ok((file_changed, missing)) => {
                 ddns_changed = file_changed;
                 ddns_ready = missing.len() < cfg.ddns.entries.len();
                 if file_changed {
-                    run.note(format!("wrote {}", lignite_core::ddns::DDCLIENT_CONF));
+                    run.note(format!("wrote {}", cfg.platform.ddclient_conf()));
                 }
                 for e in cfg.ddns.entries.iter().filter(|e| missing.contains(&e.id)) {
                     run.note(format!("dynamic DNS: no password or token is stored for {}, so it is not being updated. Enter it on the DNS page", e.hostnames.join(", ")));
@@ -594,7 +617,7 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
             }
             Err(e) => {
                 run.ok = false;
-                run.note(format!("could not write {}: {e}", lignite_core::ddns::DDCLIENT_CONF));
+                run.note(format!("could not write {}: {e}", cfg.platform.ddclient_conf()));
             }
         }
     }
@@ -693,7 +716,7 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
     plugin_units(&mut run, true);
     run.unit("unbound.service", cfg.ext.effects.dns_upstream.is_none(), changed.contains(&Subsystem::Unbound));
     run.unit("dnsmasq.service", true, changed.contains(&Subsystem::Dnsmasq));
-    run.unit("nmbd.service", false, false);
+    run.unit(cfg.platform.unit(Unit::Nmb), false, false);
     // Buckets are mounted before the file server offers them.
     for share in &s3_shares {
         let unit = share.mount_unit();
@@ -704,7 +727,7 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
             run.unit(&unit, true, changed.contains(&Subsystem::S3));
         }
     }
-    run.unit("smbd.service", cfg.samba.enabled, changed.contains(&Subsystem::Samba));
+    run.unit(cfg.platform.unit(Unit::Smb), cfg.samba.enabled, changed.contains(&Subsystem::Samba));
     // Announcing the file server. These units only exist once their packages do.
     let announce = cfg.samba.enabled && cfg.samba.discovery;
     if announce || sys.has("avahi-daemon") {
@@ -713,8 +736,8 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
         }
         run.unit("avahi-daemon.service", announce, changed.contains(&Subsystem::Discovery));
     }
-    if announce || sys.has("wsdd2") {
-        run.unit("wsdd2.service", announce, changed.contains(&Subsystem::Discovery));
+    if announce || sys.has(cfg.platform.ws_discovery_program()) {
+        run.unit(cfg.platform.unit(Unit::WsDiscovery), announce, changed.contains(&Subsystem::Discovery));
     }
     // Dynamic DNS runs only while there is something it can sign in for.
     if cfg.ddns.enabled || sys.has(crate::ddns::PROGRAM) {
@@ -744,7 +767,7 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
     run.unit("suricata.service", cfg.ids.enabled, changed.contains(&Subsystem::Suricata));
     plugin_units(&mut run, false);
     if sshd_setting_changed {
-        reload_sshd(&mut run, !cfg.system.ssh_keys.is_empty(), !cfg.system.ssh_password_login);
+        reload_sshd(&mut run, cfg.platform.unit(Unit::Ssh), !cfg.system.ssh_keys.is_empty(), !cfg.system.ssh_password_login);
     }
     run.ok
 }
@@ -753,7 +776,7 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
 /// what Lignite asked for is really in effect. The server is never
 /// restarted, and a configuration it rejects is never loaded: sessions in
 /// progress, and the way back in, are left alone.
-fn reload_sshd(run: &mut Run, keys_wanted: bool, passwords_off: bool) {
+fn reload_sshd(run: &mut Run, ssh_unit: &str, keys_wanted: bool, passwords_off: bool) {
     if !run.sys.has("sshd") {
         run.note("the SSH server is not installed, so the SSH settings are stored but have no effect yet");
         return;
@@ -762,8 +785,8 @@ fn reload_sshd(run: &mut Run, keys_wanted: bool, passwords_off: bool) {
         run.note("the SSH server keeps its previous settings until its configuration is valid");
         return;
     }
-    if run.quiet("systemctl", &["is-active", "--quiet", "ssh.service"]) {
-        run.step("reloading the SSH server", "systemctl", &["reload", "ssh.service"]);
+    if run.quiet("systemctl", &["is-active", "--quiet", ssh_unit]) {
+        run.step("reloading the SSH server", "systemctl", &["reload", ssh_unit]);
     }
     // The server takes the first value it reads for a setting; another file
     // under sshd_config.d sorted before Lignite's would win. Ask the server.
@@ -859,6 +882,7 @@ fn restore_backup(sys: &Sys, path: &str) -> bool {
 fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
     let mut run = Run { sys, log, ok: true };
     let cfg = load_config(sys).ok();
+    let platform = plugins::platform(sys);
     let mut created = vec![];
     for name in sys.list(render::NETWORKD_DIR) {
         if let Some(rest) = name.strip_prefix(render::NETWORKD_PREFIX) {
@@ -874,7 +898,7 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
     }
     let _ = std::fs::remove_dir(sys.path(render::SSH_KEYS_DIR));
     if sys.remove(render::SSHD_DROPIN).unwrap_or(false) && sys.exec && sys.run("sshd", &["-t"]).ok {
-        let _ = sys.run("systemctl", &["reload", "ssh.service"]);
+        let _ = sys.run("systemctl", &["reload", platform.unit(Unit::Ssh)]);
     }
     let _ = sys.remove(render::LINK_DROPIN);
     if let Some(dir) = sys.path(render::LINK_DROPIN).parent() {
@@ -892,7 +916,7 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
             run.unit(&name, false, false);
         }
     }
-    for unit in ["suricata.service", "smbd.service", render::MINIDLNA_UNIT, lignite_core::ddns::DDCLIENT_UNIT, "dnsmasq.service", "unbound.service"] {
+    for unit in ["suricata.service", platform.unit(Unit::Smb), render::MINIDLNA_UNIT, lignite_core::ddns::DDCLIENT_UNIT, "dnsmasq.service", "unbound.service"] {
         run.unit(unit, false, false);
     }
     // Whatever plugins had running goes too.

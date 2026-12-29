@@ -42,7 +42,7 @@ fn proxied<'a>(cfg: &'a Config, networks: &[&str], every_network: bool, router_t
     let mut ext = Contributions::default();
     ext.add(cfg, "proxy", true, Answer { firewall, effects, ..Answer::default() });
     assert_eq!(ext.ensure_complete(), Ok(()));
-    Resolved { cfg, ext }
+    Resolved { cfg, ext, platform: Default::default() }
 }
 
 fn sandbox_available() -> bool {

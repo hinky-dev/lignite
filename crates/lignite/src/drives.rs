@@ -550,7 +550,7 @@ fn settle(sys: &Sys) {
 }
 
 fn install(sys: &Sys, program: &str, package: &str) -> Result<(), Problem> {
-    crate::apply::ensure_packages(sys, program, &[package]).map_err(|e| Problem::Failed(format!("{e:#}")))
+    crate::apply::ensure_packages(sys, &crate::plugins::platform(sys), program, &[package]).map_err(|e| Problem::Failed(format!("{e:#}")))
 }
 
 /// The name systemd gives the mount at a folder.

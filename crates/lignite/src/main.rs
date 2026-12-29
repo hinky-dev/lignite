@@ -212,6 +212,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<OsCommand>,
     },
+    /// The names this system has for what Lignite drives: services, accounts,
+    /// packages. For support, and for the tests that check them against the
+    /// system itself.
+    #[command(hide = true)]
+    Platform,
     /// Take a note of one request for an address. The DHCP server runs this
     /// for every request while devices are being told apart.
     #[command(hide = true)]
@@ -602,6 +607,26 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::PluginRun { .. } => unreachable!("handled before anything else"),
+        Command::Platform => {
+            use lignite_core::platform::Unit;
+            let p = plugins::platform(&sys);
+            // Every package Lignite may install, by Debian's name and by this system's (null: it has none).
+            let packages: serde_json::Map<String, serde_json::Value> = ["nftables", "dnsmasq", "unbound", "dns-root-data", "suricata", "samba", "wireguard-tools", "tor", "rclone", "fuse3", "cryptsetup-bin", "avahi-daemon", "wsdd2", "ethtool", "irqbalance", "conntrack", "iproute2", "tcpdump", "ieee-data", "chrony", "minidlna", "ddclient"]
+                .iter()
+                .map(|name| (name.to_string(), serde_json::json!(p.package(name))))
+                .collect();
+            let report = serde_json::json!({
+                "os": p.os, "arch": p.arch, "family": if p.is_arch() { "arch" } else { "debian" },
+                "units": { "smb": p.unit(Unit::Smb), "nmb": p.unit(Unit::Nmb), "ssh": p.unit(Unit::Ssh), "tor": p.unit(Unit::Tor), "wsDiscovery": p.unit(Unit::WsDiscovery), "dnsmasq": "dnsmasq.service", "unbound": "unbound.service", "avahi": "avahi-daemon.service", "minidlna": lignite_core::render::MINIDLNA_UNIT, "ddclient": lignite_core::ddns::DDCLIENT_UNIT, "nftables": "nftables.service", "networkd": "systemd-networkd.service" },
+                "accounts": { "tor": p.tor_account(), "resolver": "unbound" },
+                "programs": { "wsDiscovery": p.ws_discovery_program() },
+                "files": { "ddclient": p.ddclient_conf() },
+                "packages": packages,
+                "installs": p.install_hint(&["PACKAGE"]),
+            });
+            out!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         Command::OsJob { kind } => {
             if kind != plugins::os::CHECK && kind != plugins::os::UPGRADE {
                 bail!("os-job does `check` or `upgrade`");

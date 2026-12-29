@@ -2,10 +2,11 @@
 
 A router you build yourself: a minimal Debian 13 install, the packages Debian
 already ships for each job, and one Rust program that configures them from a
-single document and serves a web console.
+single document and serves a web console. It also runs on Raspberry Pi OS and
+on Arch Linux, on x86-64 and 64-bit ARM (see [Supported systems](#supported-systems)).
 
 Lignite does not implement a firewall, a DNS server or a VPN. It writes the
-configuration for the ones in Debian and tells them to reload.
+configuration for the ones the system ships and tells them to reload.
 
 | Need | Provided by (Debian package) | Lignite's part |
 |---|---|---|
@@ -48,6 +49,9 @@ a minimal install has no `sudo` if you set a root password):
 apt-get install -y curl
 ```
 
+On Raspberry Pi OS the steps are the same. On Arch Linux, bring the system up
+to date first (`pacman -Syu`) and have `curl` installed; the rest is the same.
+
 ```bash
 curl -fsSL https://github.com/hinky-dev/lignite/releases/latest/download/install.sh -o install.sh
 ```
@@ -58,9 +62,12 @@ bash install.sh
 
 The installer ([install/install.sh](install/install.sh)):
 
-1. installs the packages above from Debian's own archive, without letting
-   them start with their stock configuration;
-2. downloads the `lignite` binary from the latest
+1. works out which system and processor this is, and installs the packages
+   above from the system's own repositories (apt on Debian and Raspberry Pi
+   OS, pacman on Arch), without letting them start with their stock
+   configuration;
+2. downloads the `lignite` binary for this processor (x86-64 or 64-bit ARM)
+   from the latest
    [GitHub release](https://github.com/hinky-dev/lignite/releases) and checks
    it against the release's `SHA256SUMS`;
 3. asks which interface is WAN and which is LAN, writes a starter
@@ -84,6 +91,45 @@ network setup the installer found.
 
 After that the console is at `https://<LAN address>:8443` (self-signed
 certificate), reachable from networks marked for management only.
+
+### Supported systems
+
+| System | Processor | Standing |
+|---|---|---|
+| Debian 13 | x86-64 | What Lignite is built on and tested on most; the one that has run on real hardware. |
+| Debian 13 | 64-bit ARM | Built and unit-tested on ARM in CI. Not yet run on real hardware. |
+| Raspberry Pi OS (based on Debian 12 or 13, 64-bit) | 64-bit ARM | Treated as Debian, which it is underneath. Not yet run on a Raspberry Pi. |
+| Arch Linux | x86-64, 64-bit ARM | Ported: checked in CI against Arch's own packages and programs. Not yet run as a router. |
+
+Anything else is refused by the installer unless `LIGNITE_FORCE=1` is set, and
+then only goes ahead where the system uses apt or pacman.
+
+Each system names things its own way, and Lignite goes by the system it finds
+itself on (`lignite platform` prints what it uses). What that changes:
+
+* **Services and accounts.** The file server is `smbd` on Debian and `smb` on
+  Arch; the SSH server `ssh` and `sshd`; Tor `tor@default` running as
+  `debian-tor`, and `tor` running as `tor`.
+* **Arch's dnsmasq and Unbound read one file each**, where Debian's read a
+  directory of extra settings. On Arch, Lignite therefore also writes
+  `/etc/dnsmasq.conf` and `/etc/unbound/unbound.conf`: two short files that
+  point at the directories its settings are in. If you had put settings of
+  your own in either, move them into a file of your own in `/etc/dnsmasq.d/`
+  or `/etc/unbound/unbound.conf.d/` first.
+* **Intrusion detection on Arch needs Suricata installed by you.** Arch's
+  repositories have no Suricata package (it is in the AUR). The console lets
+  you switch intrusion detection on and says what is missing; applying stops
+  with that message until Suricata is there.
+* **Announcing shares to Windows** is done by `wsdd2` on Debian and by `wsdd`
+  on Arch.
+* **Arch's media server cannot read home directories.** Its service is kept
+  out of `/home`; keep media on an attached drive or elsewhere.
+* **A Raspberry Pi needs the 64-bit Raspberry Pi OS.** There is no 32-bit
+  build. Raspberry Pi OS manages the network with NetworkManager; the first
+  apply hands the interfaces over to `systemd-networkd`, as it does from
+  Debian's `ifupdown`, and a rollback hands them back. Wi-Fi is not something
+  Lignite configures yet, so a Pi needs wired ports (its own, plus a USB
+  adapter or VLANs on a managed switch).
 
 ### Non-interactive install
 
@@ -175,10 +221,8 @@ packages up to date.
 * **What it recognises.** Debian, Raspberry Pi OS and Arch Linux, on x86-64
   and on ARM (64-bit and 32-bit), with the kernel and, where the machine says,
   the hardware: a Raspberry Pi's model, or a PC's vendor and product. Anything
-  else is shown as it describes itself. Lignite is built and tested on Debian
-  13 for x86-64, and the page says so when the system is another one: it and
-  its package updates work there, while other features may still expect
-  Debian 13's packages and service names.
+  else is shown as it describes itself. The page says how far Lignite has
+  been tested on the system it finds; see [Supported systems](#supported-systems).
 * **Check for updates** looks, and installs nothing. On Debian and Raspberry
   Pi OS it refreshes the package lists and asks apt what an upgrade would
   bring. On Arch it works on its own copy of the package lists, because
@@ -829,11 +873,19 @@ instead, build with `RELEASE_BASE_URL=https://<distribution>/<path>` and sync
 
 ## Status and limits
 
-Version 0.1. The configuration model, validation, generators, apply/rollback
-engine, API and console are implemented and tested on a development machine.
-**Nothing has run on the target hardware or on Debian 13 yet**; expect to
-adjust details on first boot. Known gaps:
+Version 0.2. Lignite runs a real network on Debian 13 (x86-64) with a 10 GbE
+card. On Raspberry Pi OS, on Arch Linux and on 64-bit ARM it has been built
+and checked in CI against those systems' own packages and programs, and
+**has not yet run as a router on any of them**; expect to adjust details on
+first boot there. Known gaps:
 
+* **The ports to Arch Linux and Raspberry Pi OS** are checked as far as a
+  container allows: service, account and package names against the system,
+  and the generated dnsmasq, Unbound, Samba, Tor and nftables files against
+  the programs that read them. What has not happened there is a real
+  install, a first apply taking the network over, or the services actually
+  running. On Arch, intrusion detection needs Suricata from outside the
+  official repositories.
 * **IPv6** is new and off by default. Its firewall behaviour is tested on a
   real kernel; getting addresses from a provider (router advertisements,
   DHCPv6 prefix delegation through `systemd-networkd`) has run against one

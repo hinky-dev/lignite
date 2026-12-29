@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Checks Lignite against the system it is running on.
+#
+# Lignite drives the system's own packages, and their names, services,
+# accounts and file places differ from one system to the next (Debian,
+# Raspberry Pi OS, Arch Linux). Lignite keeps its own table of those
+# (lignite-core's platform module). This test asks Lignite what it believes
+# about the system it is on, and holds each answer against the system itself:
+#   - every service it would start or stop exists here under that name;
+#   - every account it names in the firewall exists;
+#   - every package it would install is one the package manager knows, and so
+#     is every package the installer lists for this system;
+#   - the files it generates for a configuration with most features switched
+#     on are accepted by the programs that will read them: dnsmasq, Unbound,
+#     Samba, Tor and nftables.
+#
+#   tests/sandbox/platform.sh [path/to/lignite]
+#
+# Needs the packages themselves installed (the CI job installs the list from
+# install/install.sh) and python3. The nftables check needs root with a
+# private network namespace. Exits 77 when the machine cannot run it (or 1
+# with SANDBOX_REQUIRED=1, for CI).
+
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LIGNITE="$(realpath "${1:-$HERE/../../target/debug/lignite}")"
+[ -x "$LIGNITE" ] || { echo "lignite binary not found at $LIGNITE" >&2; exit 2; }
+
+annotate() {  # annotate <level> <title> <text> — readable without signing in to GitHub
+  [ "${GITHUB_ACTIONS:-}" = "true" ] || return 0
+  local text="${3//'%'/%25}"; text="${text//$'\r'/}"; text="${text//$'\n'/%0A}"
+  echo "::$1 title=$2::$text"
+}
+skip() { echo "skipped: $1"; annotate error "platform sandbox" "skipped: $1"; [ "${SANDBOX_REQUIRED:-0}" = 1 ] && exit 1; exit 77; }
+
+for tool in python3 dnsmasq unbound-checkconf testparm tor nft; do
+  command -v "$tool" >/dev/null || [ -x "/usr/sbin/$tool" ] || skip "$tool is not installed"
+done
+export PATH="$PATH:/usr/sbin:/sbin"
+
+WORK="$(mktemp -d)"; ROOT="$WORK/root"; OUT="$WORK/out"; REPORT="$WORK/report.txt"; FAILED=0
+cleanup() {
+  local status=$?
+  if [ -s "$REPORT" ]; then
+    annotate notice "platform sandbox results" "$(cat "$REPORT")"
+    [ "$status" -ne 0 ] && annotate error "platform sandbox failures" "$(grep -E 'FAIL|rror' "$REPORT" || echo "exited with status $status before any check failed")"
+  else
+    annotate error "platform sandbox" "no results were produced (exit status $status)"
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+exec > >(tee -a "$REPORT") 2>&1
+
+check() { local label="$1"; shift; if "$@" >"$WORK/last.out" 2>&1; then printf '    ok    %s\n' "$label"; else printf '    FAIL  %s\n' "$label"; sed 's/^/            /' "$WORK/last.out" | tail -n 12; FAILED=1; fi; }
+note() { printf '    --    %s\n' "$1"; }
+
+# Lignite looks at a directory standing in for the system; give it this system's own description of itself.
+mkdir -p "$ROOT/etc/apt/sources.list.d"
+cp /etc/os-release "$ROOT/etc/os-release"
+for mark in /etc/rpi-issue /etc/apt/sources.list.d/raspi.list /etc/apt/sources.list.d/raspi.sources; do [ -e "$mark" ] && cp "$mark" "$ROOT$mark"; done
+lignite() { "$LIGNITE" --root "$ROOT" --dry-run "$@"; }
+lignite platform > "$WORK/platform.json" || { echo "    FAIL  lignite platform did not run"; exit 1; }
+value() { python3 -I -c 'import json,sys
+v=json.load(open(sys.argv[1]))
+for k in sys.argv[2].split("."): v=v[k]
+print("" if v is None else v)' "$WORK/platform.json" "$1"; }
+pairs() { python3 -I -c 'import json,sys
+for k,v in json.load(open(sys.argv[1]))[sys.argv[2]].items(): print(k, "-" if v is None else v)' "$WORK/platform.json" "$1"; }
+FAMILY="$(value family)"
+echo "== the system, as Lignite sees it: $(value os) on $(value arch), $FAMILY family"
+check "it is one Lignite recognises" test "$(value os)" != other
+
+known_package() { if [ "$FAMILY" = arch ]; then pacman -Si "$1"; else apt-cache show "$1"; fi; }
+unit_exists() { ls "/usr/lib/systemd/system/$1" "/lib/systemd/system/$1" "/etc/systemd/system/$1" 2>/dev/null | grep -q .; }
+
+echo "== services, by the names Lignite uses here"
+while read -r role unit; do
+  check "$role is $unit" unit_exists "$unit"
+done < <(pairs units)
+
+echo "== accounts Lignite names"
+while read -r role account; do
+  check "$role runs as $account" getent passwd "$account"
+done < <(pairs accounts)
+check "the program that announces shares to Windows is $(value programs.wsDiscovery)" command -v "$(value programs.wsDiscovery)"
+check "ddclient reads $(value files.ddclient)" sh -c "ddclient --help 2>&1 | grep -q -- '$(value files.ddclient)' || test -e '$(value files.ddclient)'"
+check "the list of network-card vendors is where Lignite looks for it" sh -c 'for f in /var/lib/ieee-data/oui.txt /usr/share/ieee-data/oui.txt /usr/share/hwdata/oui.txt /usr/share/misc/oui.txt; do [ -s "$f" ] && exit 0; done; exit 1'
+
+echo "== packages Lignite may install, by this system's names"
+while read -r debian native; do
+  if [ "$native" = "-" ]; then
+    # Only Suricata is known to be missing anywhere, and only from Arch's own repositories.
+    check "no package for $debian here, which is expected only of suricata on Arch" test "$FAMILY/$debian" = arch/suricata
+  else
+    check "$debian is $native" known_package "$native"
+  fi
+done < <(pairs packages)
+
+echo "== packages the installer lists for this system"
+ARRAY=PACKAGES; [ "$FAMILY" = arch ] && ARRAY=PACKAGES_ARCH
+# The installer without its last line, which is the one that runs it.
+INSTALLER_LIST="$(bash -c 'source <(sed "\$d" "$1") >/dev/null 2>&1; trap - EXIT; declare -n list="$2"; printf "%s\n" "${list[@]}"' _ "$HERE/../../install/install.sh" "$ARRAY")"
+check "the installer has a list for this system" test -n "$INSTALLER_LIST"
+for package in $INSTALLER_LIST; do
+  check "$package" known_package "$package"
+done
+
+echo "== a configuration with most features on"
+lignite init --wan eth0 --lan eth1 --lan-address 192.168.10.1/24 >/dev/null 2>&1 || { echo "    FAIL  lignite init"; exit 1; }
+python3 -I - "$ROOT/etc/lignite/config.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+c = json.load(open(path))
+c["samba"] = {"enabled": True, "workgroup": "HOME", "networks": ["LAN"], "discovery": True,
+              "shares": [{"name": "files", "path": "/srv/files", "comment": "", "readOnly": False, "guest": True, "users": []}]}
+c["media"] = {"enabled": True, "name": "Lignite", "networks": ["LAN"], "folders": [{"path": "/srv/media", "kind": "all"}]}
+c["devices"] = {"identify": True}
+c["dns"]["records"] = [{"name": "nas.lan", "address": "192.168.10.9"}]
+c["plugins"] = {"tor": {"enabled": True, "settings": {"scope": "all", "networks": [], "routerTraffic": "tor", "directNtp": True}}}
+json.dump(c, open(path, "w"))
+PY
+check "Lignite accepts it" lignite check
+check "and generates its files" lignite render --out "$OUT"
+
+echo "== the generated files, read by the programs they are for"
+DNSMASQ_CONF="$OUT/etc/dnsmasq.d/lignite.conf"
+check "dnsmasq accepts its settings" dnsmasq --test --conf-file="$DNSMASQ_CONF"
+if [ "$FAMILY" = arch ]; then
+  # Arch's dnsmasq and Unbound read one file each; Lignite's has to lead them to its settings.
+  check "Lignite writes the one file Arch's dnsmasq reads" test -s "$OUT/etc/dnsmasq.conf"
+  sed "s|conf-dir=/etc/dnsmasq.d/|conf-dir=$OUT/etc/dnsmasq.d/|" "$OUT/etc/dnsmasq.conf" > "$WORK/dnsmasq.conf"
+  check "and through it dnsmasq finds and accepts the settings" sh -c "dnsmasq --test --conf-file='$WORK/dnsmasq.conf' && grep -q dhcp-range '$DNSMASQ_CONF'"
+  check "Lignite writes the one file Arch's Unbound reads" test -s "$OUT/etc/unbound/unbound.conf"
+  sed "s|include: \"/etc/unbound/unbound.conf.d/|include: \"$OUT/etc/unbound/unbound.conf.d/|" "$OUT/etc/unbound/unbound.conf" > "$WORK/unbound.conf"
+  check "the trust anchor it names is the one the system keeps" test -s /etc/unbound/trusted-key.key
+else
+  check "Debian's dnsmasq and Unbound read Lignite's directories by themselves, so their own files are left alone" sh -c "! test -e '$OUT/etc/dnsmasq.conf' && ! test -e '$OUT/etc/unbound/unbound.conf'"
+  # Lignite's file as Debian's own unbound.conf would read it. The package's other files in that
+  # directory name a trust anchor that only exists once the service has run, so they are left out here.
+  check "Debian's Unbound reads the directory Lignite writes into" grep -q 'unbound.conf.d' /etc/unbound/unbound.conf
+  printf 'include: "%s"\n' "$OUT/etc/unbound/unbound.conf.d/lignite.conf" > "$WORK/unbound.conf"
+fi
+check "Unbound accepts its settings" unbound-checkconf "$WORK/unbound.conf"
+check "Samba accepts its settings" testparm -s "$OUT/etc/samba/smb.conf"
+mkdir -p "$WORK/tor-data"
+# As Lignite itself asks before an apply: on Arch the file names Tor's account, and the check stays root.
+TOR_AS=(); [ "$FAMILY" = arch ] && TOR_AS=(--User root)
+check "Tor accepts its settings" tor --verify-config --hush -f "$OUT/etc/tor/torrc" --DataDirectory "$WORK/tor-data" "${TOR_AS[@]}"
+if [ "$FAMILY" = arch ]; then
+  check "Tor's file names the account and directory Arch's unit leaves to it" sh -c "grep -qx 'User tor' '$OUT/etc/tor/torrc' && grep -qx 'DataDirectory /var/lib/tor' '$OUT/etc/tor/torrc' && test -d /var/lib/tor"
+  check "wsdd takes the arguments Lignite gives it" sh -c ". '$OUT/etc/conf.d/wsdd'; for a in --workgroup --ipv4only --interface; do case \" \$WSDD_PARAMS \" in *\" \$a \"*) wsdd --help 2>&1 | grep -q -- \"\$a\" || exit 1 ;; *) exit 1 ;; esac; done"
+fi
+check "the firewall rules name Tor's account on this system" grep -q "meta skuid \"$(value accounts.tor)\"" "$OUT/etc/nftables.conf"
+if unshare -n true 2>/dev/null; then
+  check "the kernel accepts the firewall rules" unshare -n nft -c -f "$OUT/etc/nftables.conf"
+else
+  note "the firewall rules were not given to the kernel: no private network namespace here"
+fi
+echo
+if [ "$FAILED" -eq 0 ]; then
+  echo "platform sandbox: all checks passed"
+else
+  echo "platform sandbox: FAILURES above"
+fi
+exit "$FAILED"

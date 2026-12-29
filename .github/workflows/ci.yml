@@ -148,3 +148,50 @@ jobs:
         run: cargo build --locked -p lignite
       - name: Share owner test
         run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/shares.sh target/debug/lignite
+
+  # Lignite against each system it supports: are the services, accounts and
+  # packages it names really called that there, and do the system's own
+  # programs accept the files it generates? The ARM job also proves the build
+  # and the unit tests on that processor.
+  platform:
+    name: platform-${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian
+            runner: ubuntu-latest
+            image: debian:13
+          - name: debian-arm64
+            runner: ubuntu-24.04-arm
+            image: debian:13
+          - name: arch
+            runner: ubuntu-latest
+            image: archlinux:latest
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+      # A private network namespace, to hand the firewall rules to the kernel.
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install what the installer would, and build tools
+        run: |
+          # The installer's own package list for this system; its last line, which runs it, is left off.
+          list() { bash -c 'source <(sed "\$d" install/install.sh) >/dev/null 2>&1; trap - EXIT; declare -n l="$1"; printf "%s\n" "${l[@]}"' _ "$1"; }
+          if command -v pacman >/dev/null; then
+            pacman -Syu --noconfirm --needed base-devel rust python git openssh minidlna ddclient $(list PACKAGES_ARCH)
+          else
+            # Keep the packages from trying to start their services in a container.
+            printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod 755 /usr/sbin/policy-rc.d
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential python3 systemd openssh-server minidlna ddclient $(list PACKAGES)
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build lignite
+        run: cargo build --locked -p lignite
+      - name: Unit tests on this system
+        run: cargo test --locked -p lignite-core --lib && cargo test --locked -p lignite --bin lignite
+      - name: Lignite against this system
+        run: SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/platform.sh target/debug/lignite

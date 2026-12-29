@@ -71,6 +71,7 @@ pub fn validate(resolved: &Resolved) -> Vec<Issue> {
     ids(cfg, &zone_names, &mut r);
     samba(cfg, &zones, &mut r);
     media(cfg, &zones, &mut r);
+    on_this_system(resolved, &mut r);
     ddns(resolved, &zones, &mut r);
     portal(cfg, &zones, &mut r);
     plugins(resolved, &mut r);
@@ -635,6 +636,21 @@ fn ddns(resolved: &Resolved, zones: &[Zone], r: &mut Report) {
 /// Directories that are never offered to other machines.
 const SYSTEM_DIRS: &[&str] = &["/etc", "/boot", "/proc", "/sys", "/dev", "/run", "/root", "/var/lib/lignite"];
 
+/// What works differently, or not by itself, on the system this is for.
+fn on_this_system(resolved: &Resolved, r: &mut Report) {
+    let (cfg, platform) = (resolved.cfg, &resolved.platform);
+    if cfg.ids.enabled && platform.package("suricata").is_none() {
+        r.warn("ids.enabled", format!("{} has no Suricata package. This can only be applied once Suricata is installed some other way (on Arch it is in the AUR); until then, applying stops with a message saying so.", platform.source_name()));
+    }
+    if platform.is_arch() && cfg.media.enabled {
+        for (i, folder) in cfg.media.folders.iter().enumerate() {
+            if folder.path == "/home" || folder.path.starts_with("/home/") || folder.path == "/root" || folder.path.starts_with("/root/") {
+                r.warn(format!("media.folders[{i}].path"), "Arch's media server is kept out of home directories, so it will find nothing in this folder. Use one outside /home, such as a folder on an attached drive.");
+            }
+        }
+    }
+}
+
 fn media(cfg: &Config, zones: &[Zone], r: &mut Report) {
     let m = &cfg.media;
     let name = m.name.trim();
@@ -1110,7 +1126,7 @@ mod tests {
         c.ipv6.enabled = true;
         let mut ext = Contributions::default();
         ext.add(&c, "proxy", true, Answer { effects: Effects { ipv6_off: Some("IPv6 stays off while the proxy carries everything.".into()), ..Effects::default() }, ..Answer::default() });
-        let issues = super::validate(&Resolved { cfg: &c, ext });
+        let issues = super::validate(&Resolved { cfg: &c, ext, platform: Default::default() });
         assert!(issues.iter().any(|i| i.path == "ipv6.enabled" && i.message.contains("while the proxy carries everything")), "{issues:?}");
         assert!(!issues.iter().any(|i| i.message.contains("blocks by IPv4 address")));
     }
@@ -1165,19 +1181,41 @@ mod tests {
     }
 
     #[test]
+    fn says_what_this_system_cannot_do_by_itself() {
+        use crate::platform::Platform;
+        let mut c = Config::demo();
+        c.ids.enabled = true;
+        c.ids.networks = vec!["WAN".into()];
+        c.media.enabled = true;
+        c.media.networks = vec!["LAN".into()];
+        c.media.folders = vec![MediaFolder { path: "/home/me/films".into(), kind: MediaKind::Video }, MediaFolder { path: "/mnt/drive/music".into(), kind: MediaKind::Audio }];
+        let on = |platform: Platform| super::validate(&Resolved { cfg: &c, ext: Default::default(), platform });
+        let about = |issues: &[Issue], path: &str| issues.iter().filter(|i| i.path == path).map(|i| (i.severity, i.message.clone())).collect::<Vec<_>>();
+        let (debian, arch) = (on(Platform::debian()), on(Platform::arch_linux()));
+        // On Debian both simply work.
+        assert!(about(&debian, "ids.enabled").is_empty() && about(&debian, "media.folders[0].path").is_empty());
+        // On Arch they are allowed, with a word on what is needed: nothing is refused that the administrator can make work.
+        let ids = about(&arch, "ids.enabled");
+        assert!(ids.len() == 1 && ids[0].0 == Severity::Warning && ids[0].1.contains("no Suricata package"), "{ids:?}");
+        assert_eq!(about(&arch, "media.folders[0].path").len(), 1);
+        assert!(about(&arch, "media.folders[1].path").is_empty());
+        assert_eq!(has_errors(&debian), has_errors(&arch));
+    }
+
+    #[test]
     fn plugins_have_their_say() {
         let mut c = Config::demo();
         let quiet = validate(&c).len();
         // What a plugin reports is part of the result, errors included.
         let mut ext = Contributions::default();
         ext.add(&c, "tor", true, Answer { issues: vec![Issue { severity: Severity::Error, path: "plugins.tor.settings.networks".into(), message: "Choose at least one network.".into() }], ..Answer::default() });
-        let issues = super::validate(&Resolved { cfg: &c, ext });
+        let issues = super::validate(&Resolved { cfg: &c, ext, platform: Default::default() });
         assert_eq!(issues.len(), quiet + 1);
         assert!(has_errors(&issues));
         // A plugin that could not be asked stops everything.
         let mut ext = Contributions::default();
         ext.fail("tor", "its program did not answer");
-        assert!(has_errors(&super::validate(&Resolved { cfg: &c, ext })));
+        assert!(has_errors(&super::validate(&Resolved { cfg: &c, ext, platform: Default::default() })));
         // An entry that cannot name a plugin is refused.
         c.plugins.insert("../x".into(), PluginState::default());
         assert!(errors(&c).iter().any(|e| e.starts_with("plugins.../x")));

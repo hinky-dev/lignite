@@ -8,12 +8,14 @@ pub mod config;
 pub mod ddns;
 pub mod net;
 pub mod nft;
+pub mod platform;
 pub mod plugin;
 pub mod render;
 pub mod sshkey;
 pub mod validate;
 
 pub use config::Config;
+pub use platform::Platform;
 pub use plugin::Resolved;
 pub use render::{render, Runtime};
 pub use validate::{has_errors, validate, Issue, Severity};

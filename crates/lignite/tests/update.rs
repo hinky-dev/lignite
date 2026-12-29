@@ -5,6 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// The release file an update of this build asks for: the one for the kind of machine it was built for.
+const ARTIFACT: &str = if cfg!(target_arch = "aarch64") { "lignite-aarch64-linux.tar.gz" } else { "lignite-x86_64-linux.tar.gz" };
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -28,7 +31,7 @@ impl Scratch {
         let script = format!("#!/bin/sh\ncase \"$*\" in\n  --version) echo \"lignite {reports}\" ;;\n  *check) exit {} ;;\nesac\n", if check_ok { 0 } else { 1 });
         std::fs::write(dir.join("stage/lignite"), script).unwrap();
         std::fs::write(dir.join("VERSION"), format!("{version_file}\n")).unwrap();
-        let sh = format!("cd {0} && chmod 755 stage/lignite && tar -C stage -czf lignite-x86_64-linux.tar.gz lignite && sha256sum lignite-x86_64-linux.tar.gz > SHA256SUMS", dir.display());
+        let sh = format!("cd {0} && chmod 755 stage/lignite && tar -C stage -czf {ARTIFACT} lignite && sha256sum {ARTIFACT} > SHA256SUMS", dir.display());
         assert!(Command::new("sh").args(["-c", &sh]).status().unwrap().success());
         dir
     }
@@ -103,9 +106,9 @@ fn bad_releases_are_refused_and_nothing_changes() {
 
     // The archive was altered after SHA256SUMS was written.
     let tampered = s.release("tampered", "9.9.9", "9.9.9", true);
-    let mut bytes = std::fs::read(tampered.join("lignite-x86_64-linux.tar.gz")).unwrap();
+    let mut bytes = std::fs::read(tampered.join(ARTIFACT)).unwrap();
     bytes.push(0);
-    std::fs::write(tampered.join("lignite-x86_64-linux.tar.gz"), bytes).unwrap();
+    std::fs::write(tampered.join(ARTIFACT), bytes).unwrap();
     // The binary inside is not the version the release claims.
     let mislabelled = s.release("mislabelled", "9.9.9", "9.9.8", true);
     // The new version rejects this router's configuration.
@@ -154,11 +157,11 @@ fn fake_curl(s: &Scratch, release: &Path, slow: u32, code: Option<i32>) -> (Path
     std::fs::create_dir_all(&dir).unwrap();
     let calls = s.0.join("calls");
     let _ = std::fs::remove_file(&calls);
-    let fail = code.map(|c| format!("[ \"$file\" = lignite-x86_64-linux.tar.gz ] && exit {c}\n")).unwrap_or_default();
+    let fail = code.map(|c| format!("[ \"$file\" = {ARTIFACT} ] && exit {c}\n")).unwrap_or_default();
     let script = format!(
         "#!/bin/sh\ndest=''; url=''; floor=''\nwhile [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift ;; --speed-limit) floor=\"$2\"; shift ;; --) url=\"$2\"; shift ;; esac; shift; done\n\
          file=$(basename \"$url\")\necho \"$file $floor\" >> {calls}\nn=$(grep -c \"^$file \" {calls})\n\
-         if [ \"$file\" = lignite-x86_64-linux.tar.gz ] && [ \"$n\" -le {slow} ]; then echo \"curl: (28) Operation too slow. Less than $floor bytes/sec transferred the last 6 seconds\" >&2; exit 28; fi\n\
+         if [ \"$file\" = {ARTIFACT} ] && [ \"$n\" -le {slow} ]; then echo \"curl: (28) Operation too slow. Less than $floor bytes/sec transferred the last 6 seconds\" >&2; exit 28; fi\n\
          {fail}cp {release}/\"$file\" \"$dest\"\n",
         calls = calls.display(),
         release = release.display()
@@ -174,7 +177,7 @@ fn update_with(s: &Scratch, bin_dir: &Path) -> Output {
 }
 
 fn archive_floors(calls: &Path) -> Vec<String> {
-    std::fs::read_to_string(calls).unwrap_or_default().lines().filter_map(|l| l.strip_prefix("lignite-x86_64-linux.tar.gz ").map(str::to_string)).collect()
+    std::fs::read_to_string(calls).unwrap_or_default().lines().filter_map(|l| l.strip_prefix(&format!("{ARTIFACT} ")).map(str::to_string)).collect()
 }
 
 #[test]

@@ -9,9 +9,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-/// Where Debian's tor package puts its control socket and login cookie.
-const CONTROL_SOCKET: &str = "/run/tor/control";
-const CONTROL_COOKIE: &str = "/run/tor/control.authcookie";
+/// Where Debian's tor package puts its control socket and login cookie, and
+/// where Lignite has Arch's put them: (socket, cookie).
+const DEBIAN: (&str, &str) = ("/run/tor/control", "/run/tor/control.authcookie");
+pub const ARCH: (&str, &str) = ("/var/lib/tor/control", "/var/lib/tor/control.authcookie");
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,11 +32,12 @@ struct Control {
 }
 
 impl Control {
-    fn connect(sys: &Sys) -> Result<Self> {
-        let stream = UnixStream::connect(sys.path(CONTROL_SOCKET)).context("Tor's control socket is not there")?;
+    fn connect(sys: &Sys, arch: bool) -> Result<Self> {
+        let (socket, cookie) = if arch { ARCH } else { DEBIAN };
+        let stream = UnixStream::connect(sys.path(socket)).context("Tor's control socket is not there")?;
         stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-        let cookie = std::fs::read(sys.path(CONTROL_COOKIE)).context("reading Tor's control cookie")?;
+        let cookie = std::fs::read(sys.path(cookie)).context("reading Tor's control cookie")?;
         let hex: String = cookie.iter().map(|b| format!("{b:02x}")).collect();
         let mut control = Self { reader: BufReader::new(stream) };
         control.command(&format!("AUTHENTICATE {hex}"))?;
@@ -81,8 +83,8 @@ pub fn parse_bootstrap(phase: &str) -> (u8, String) {
     (progress, summary)
 }
 
-pub fn status(sys: &Sys) -> Status {
-    let Ok(mut control) = Control::connect(sys) else { return Status { summary: "Tor is not running".into(), ..Status::default() } };
+pub fn status(sys: &Sys, arch: bool) -> Status {
+    let Ok(mut control) = Control::connect(sys, arch) else { return Status { summary: "Tor is not running".into(), ..Status::default() } };
     let (bootstrap, summary) = control.info("status/bootstrap-phase").map(|p| parse_bootstrap(&p)).unwrap_or_default();
     Status {
         running: true,
@@ -95,8 +97,8 @@ pub fn status(sys: &Sys) -> Status {
 
 /// Asks Tor to use fresh circuits for new connections, which usually means a
 /// different exit address. Tor rate-limits this to about once every ten seconds.
-pub fn new_identity(sys: &Sys) -> Result<()> {
-    Control::connect(sys)?.command("SIGNAL NEWNYM").map(|_| ())
+pub fn new_identity(sys: &Sys, arch: bool) -> Result<()> {
+    Control::connect(sys, arch)?.command("SIGNAL NEWNYM").map(|_| ())
 }
 
 #[cfg(test)]
@@ -118,8 +120,8 @@ mod tests {
     fn absent_daemon_is_reported_not_raised() {
         let dir = std::env::temp_dir().join(format!("lignite-tor-{}", std::process::id()));
         let sys = Sys::new(Some(dir), false);
-        let s = status(&sys);
+        let s = status(&sys, false);
         assert!(!s.running && s.bootstrap == 0 && s.summary.contains("not running"));
-        assert!(new_identity(&sys).is_err());
+        assert!(new_identity(&sys, true).is_err());
     }
 }

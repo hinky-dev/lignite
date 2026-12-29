@@ -152,7 +152,7 @@ pub fn answer(request: &Request) -> Answer {
     } else {
         match serde_json::from_value(request.settings.clone()) {
             Ok(s) => s,
-            Err(e) if request.call == Call::Plan && request.enabled => return Answer { issues: vec![error(settings_path(""), format!("Tor's settings are not valid: {e}."))], services: vec![service(false)], ..Answer::default() },
+            Err(e) if request.call == Call::Plan && request.enabled => return Answer { issues: vec![error(settings_path(""), format!("Tor's settings are not valid: {e}."))], services: vec![service(request, false)], ..Answer::default() },
             Err(_) => Settings::default(),
         }
     };
@@ -166,13 +166,40 @@ pub fn answer(request: &Request) -> Answer {
 /// Tor's unit starts before the core's own services: when the router's own
 /// traffic depends on it, nothing else on the router reaches the internet
 /// until it is up. It only exists once the package is installed.
-fn service(wanted: bool) -> PluginService {
-    PluginService { unit: UNIT.into(), wanted, first: true, if_installed: Some(PROGRAM.into()) }
+fn service(request: &Request, wanted: bool) -> PluginService {
+    PluginService { unit: unit(request), wanted, first: true, if_installed: Some(PROGRAM.into()) }
+}
+
+/// What this system calls Tor's service, and the account Tor runs as. Debian's unless told otherwise.
+fn unit(request: &Request) -> String {
+    request.facts.units.get("tor").cloned().unwrap_or_else(|| UNIT.into())
+}
+
+fn account(request: &Request) -> String {
+    request.facts.accounts.get("tor").cloned().unwrap_or_else(|| ACCOUNT.into())
+}
+
+/// How Tor is asked whether it accepts the file, before anything is changed.
+/// The check runs as root with a scratch data directory. Where the file names
+/// the account Tor runs as (Arch), Tor would change to that account even to
+/// check, and then be unable to use the scratch directory; so the check alone
+/// is told to stay root.
+fn verify_args(arch: bool) -> Vec<String> {
+    let mut args: Vec<String> = ["--verify-config", "--hush", "-f", "{file}", "--DataDirectory", "{dir}/tor-data"].map(String::from).to_vec();
+    if arch {
+        args.extend(["--User", "root"].map(String::from));
+    }
+    args
+}
+
+/// Arch's package leaves to the settings file what Debian's unit supplies.
+fn arch(request: &Request) -> bool {
+    request.facts.family == "arch"
 }
 
 fn plan(request: &Request, s: &Settings) -> Answer {
     if !request.enabled {
-        return Answer { services: vec![service(false)], ..Answer::default() };
+        return Answer { services: vec![service(request, false)], ..Answer::default() };
     }
     let cfg = &request.config;
     let zones = cfg.zones();
@@ -188,7 +215,7 @@ fn plan(request: &Request, s: &Settings) -> Answer {
         issues.push(error(settings_path("networks"), "Choose at least one network to route through Tor, or pick another scope."));
     }
     if !s.active() {
-        return Answer { issues, services: vec![service(false)], ..Answer::default() };
+        return Answer { issues, services: vec![service(request, false)], ..Answer::default() };
     }
     if !zones.iter().any(|z| z.kind == ZoneKind::Wan) {
         issues.push(error(settings_path(""), "Tor needs an upstream (WAN) network to reach the internet through."));
@@ -247,7 +274,7 @@ fn plan(request: &Request, s: &Settings) -> Answer {
     if s.router_too() {
         // Only Tor itself (and the resolver, while networks outside Tor
         // still need it) may open connections towards the internet.
-        let mut exempt = vec![Exempt { account: ACCOUNT.into(), comment: "tor's own connections".into() }];
+        let mut exempt = vec![Exempt { account: account(request), comment: "tor's own connections".into() }];
         if !all {
             let resolver = request.facts.accounts.get("resolver").cloned().unwrap_or_else(|| "unbound".into());
             exempt.push(Exempt { account: resolver, comment: "resolver for networks outside tor".into() });
@@ -273,24 +300,26 @@ fn plan(request: &Request, s: &Settings) -> Answer {
         issues,
         effects,
         firewall,
-        files: vec![PluginFile { path: TORRC.into(), content: torrc(cfg, s), mode: 0o644 }],
-        services: vec![service(true)],
+        files: vec![PluginFile { path: TORRC.into(), content: torrc(cfg, s, arch(request)), mode: 0o644 }],
+        services: vec![service(request, true)],
         // The firewall names Tor's account, so the package has to be there
         // before the ruleset is even checked.
         packages: vec![Package { program: PROGRAM.into(), packages: vec!["tor".into()] }],
-        checks: vec![Check { program: PROGRAM.into(), file: TORRC.into(), args: ["--verify-config", "--hush", "-f", "{file}", "--DataDirectory", "{dir}/tor-data"].map(String::from).to_vec() }],
+        checks: vec![Check { program: PROGRAM.into(), file: TORRC.into(), args: verify_args(arch(request)) }],
         ..Answer::default()
     }
 }
 
 /// Debian's unit supplies the account, data directory and control socket; this
-/// file only turns the daemon into a transparent proxy.
+/// file only turns the daemon into a transparent proxy. Arch's unit supplies
+/// none of them, so there the file names them too. The control socket goes in
+/// Tor's own directory, the one place Arch's unit lets Tor write.
 ///
 /// The listeners bind loopback and the router's address on each Tor-routed
 /// network, never every address: a redirected connection arrives on the
 /// address of the interface it came in on, and binding only those means the
 /// proxy is not reachable from the internet even if the firewall were absent.
-fn torrc(cfg: &Config, s: &Settings) -> String {
+fn torrc(cfg: &Config, s: &Settings, arch: bool) -> String {
     let mut t = format!("# Generated by Lignite. Do not edit: changes are overwritten on the next apply.\nSocksPort 0\nVirtualAddrNetworkIPv4 {VIRTUAL_NET}\nAutomapHostsOnResolve 1\n");
     let _ = writeln!(t, "TransPort 127.0.0.1:{TRANS_PORT}");
     let _ = writeln!(t, "DNSPort 127.0.0.1:{DNS_PORT}");
@@ -305,6 +334,9 @@ fn torrc(cfg: &Config, s: &Settings) -> String {
     if s.router_too() {
         let _ = writeln!(t, "DNSPort {DNS_LOOPBACK}:53");
     }
+    if arch {
+        let _ = writeln!(t, "User tor\nDataDirectory /var/lib/tor\nLog notice syslog\nControlSocket {}\nCookieAuthentication 1\nCookieAuthFile {}", tor_control::ARCH.0, tor_control::ARCH.1);
+    }
     t
 }
 
@@ -317,7 +349,7 @@ fn status(request: &Request, s: &Settings) -> Answer {
     let live = if request.facts.demo && request.enabled && s.active() {
         tor_control::Status { running: true, bootstrap: 100, summary: "Done (demo)".into(), circuit_established: true, version: Some("demo".into()) }
     } else {
-        tor_control::status(&sys_for(request))
+        tor_control::status(&sys_for(request), arch(request))
     };
     let mut status = serde_json::to_value(live).unwrap_or_default();
     let on = request.enabled;
@@ -334,7 +366,7 @@ fn action(request: &Request) -> Answer {
     if request.facts.demo {
         return Answer::default();
     }
-    match tor_control::new_identity(&sys_for(request)) {
+    match tor_control::new_identity(&sys_for(request), arch(request)) {
         Ok(()) => Answer::default(),
         Err(e) => Answer { error: Some(format!("{e:#}")), ..Answer::default() },
     }
@@ -360,11 +392,46 @@ mod tests {
         let mut ext = Contributions::default();
         ext.add(cfg, ID, state.enabled, answer(&request));
         assert_eq!(ext.ensure_complete(), Ok(()));
-        Resolved { cfg, ext }
+        Resolved { cfg, ext, platform: Default::default() }
     }
 
     fn rules(cfg: &Config) -> String {
         nft::render(&resolved(cfg), &Runtime::default())
+    }
+
+    #[test]
+    fn on_arch_tor_goes_by_arch_s_names_and_its_file_says_what_arch_s_unit_does_not() {
+        use lignite_core::Platform;
+        let cfg = with(&Config::demo(), &Settings { scope: Scope::All, router_traffic: RouterTraffic::Tor, ..Settings::default() });
+        let state = cfg.plugins.get(ID).cloned().unwrap();
+        let on = |platform: &Platform| {
+            let request = Request { protocol: PROTOCOL, call: Call::Plan, enabled: true, config: cfg.clone(), settings: state.settings.clone(), facts: Facts::on(platform), action: String::new(), args: serde_json::Value::Null };
+            let plan = answer(&request);
+            let mut ext = Contributions::default();
+            ext.add(&cfg, ID, true, plan.clone());
+            assert_eq!(ext.ensure_complete(), Ok(()));
+            (plan, nft::render(&Resolved { cfg: &cfg, ext, platform: platform.clone() }, &Runtime::default()))
+        };
+        let (debian, debian_rules) = on(&Platform::debian());
+        let (arch, arch_rules) = on(&Platform::arch_linux());
+        assert_eq!((debian.services[0].unit.as_str(), arch.services[0].unit.as_str()), ("tor@default.service", "tor.service"));
+        // The firewall lets Tor's own account out, and that account has another name.
+        assert!(debian_rules.contains("meta skuid \"debian-tor\" accept") && !debian_rules.contains("meta skuid \"tor\""));
+        assert!(arch_rules.contains("meta skuid \"tor\" accept") && !arch_rules.contains("debian-tor"), "{arch_rules}");
+        assert_eq!(debian_rules.replace("debian-tor", "tor"), arch_rules, "nothing else about the rules differs");
+        // Debian's unit names the account, the data directory and the control socket; on Arch the file has to.
+        let (d, a) = (&debian.files[0].content, &arch.files[0].content);
+        assert!(!d.contains("User ") && !d.contains("ControlSocket"));
+        for line in ["User tor", "DataDirectory /var/lib/tor", "ControlSocket /var/lib/tor/control", "CookieAuthentication 1", "CookieAuthFile /var/lib/tor/control.authcookie"] {
+            assert!(a.lines().any(|l| l == line), "missing {line:?} in:\n{a}");
+        }
+        assert!(a.starts_with(d.as_str()), "the proxy itself is set up the same way");
+        // Checking the file must not make Tor change account, or it could not use the scratch directory.
+        assert!(!debian.checks[0].args.iter().any(|a| a == "--User"));
+        assert_eq!(arch.checks[0].args[arch.checks[0].args.len() - 2..], ["--User", "root"]);
+        // A plugin that is told nothing about the system goes by Debian's names, as before.
+        let untold = Request { protocol: PROTOCOL, call: Call::Plan, enabled: true, config: cfg.clone(), settings: state.settings.clone(), facts: Facts::default(), action: String::new(), args: serde_json::Value::Null };
+        assert_eq!(answer(&untold).services[0].unit, UNIT);
     }
 
     fn errors(cfg: &Config) -> Vec<String> {

@@ -171,8 +171,7 @@ fn facts(sys: &Sys, demo: bool) -> Facts {
     if demo {
         return Facts { root, demo, ..Facts::debian() };
     }
-    let machine = os::detect(sys);
-    Facts { root, demo, os: machine.os.kind.as_str().into(), arch: machine.arch.short(), ..Facts::debian() }
+    Facts { root, demo, ..Facts::on(&platform(sys)) }
 }
 
 /// Answers to `plan` already given. A plan depends on nothing but the
@@ -321,7 +320,14 @@ pub fn resolve<'a>(sys: &Sys, cfg: &'a Config) -> Resolved<'a> {
             ext.fail(id, "it is not installed on this router");
         }
     }
-    Resolved { cfg, ext }
+    Resolved { cfg, ext, platform: platform(sys) }
+}
+
+/// The system this router runs on, for everything that is named differently from one to the next.
+pub fn platform(sys: &Sys) -> lignite_core::Platform {
+    let machine = os::detect(sys);
+    let packager = machine.os.packager.map(|p| if p == os::Packager::Pacman { "pacman" } else { "apt" });
+    lignite_core::Platform::found(machine.os.kind.as_str(), &machine.arch.short(), packager)
 }
 
 /// [`resolve`], or an error when a switched-on plugin's part is missing.

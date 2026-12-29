@@ -144,12 +144,30 @@ pub struct Facts {
     /// The machine's architecture: `x86-64`, `arm64`, `arm`, or the kernel's
     /// own name for anything else.
     pub arch: String,
+    /// Whose ways the system follows for packages, service names and file
+    /// places: `debian` (also Raspberry Pi OS) or `arch`.
+    pub family: String,
+    /// The system's names for services a plugin may need, by role. `tor`.
+    pub units: BTreeMap<String, String>,
 }
 
 impl Facts {
     /// Debian on a PC, with the accounts Debian's packages create.
     pub fn debian() -> Self {
-        Self { root: None, demo: false, accounts: BTreeMap::from([("resolver".to_string(), "unbound".to_string())]), os: "debian".into(), arch: "x86-64".into() }
+        Self::on(&crate::platform::Platform::debian())
+    }
+
+    /// What plugins are told about a system.
+    pub fn on(platform: &crate::platform::Platform) -> Self {
+        Self {
+            root: None,
+            demo: false,
+            accounts: BTreeMap::from([("resolver".to_string(), "unbound".to_string()), ("tor".to_string(), platform.tor_account().to_string())]),
+            os: platform.os.clone(),
+            arch: platform.arch.clone(),
+            family: if platform.is_arch() { "arch" } else { "debian" }.into(),
+            units: BTreeMap::from([("tor".to_string(), platform.unit(crate::platform::Unit::Tor).to_string())]),
+        }
     }
 }
 
@@ -541,6 +559,8 @@ impl Contributions {
 pub struct Resolved<'a> {
     pub cfg: &'a Config,
     pub ext: Contributions,
+    /// The system all of it is for: what its services, accounts and packages are called.
+    pub platform: crate::platform::Platform,
 }
 
 impl Deref for Resolved<'_> {
@@ -555,7 +575,7 @@ impl<'a> Resolved<'a> {
     /// tests, and for configurations known to switch none on; everything
     /// else asks the plugins.
     pub fn without_plugins(cfg: &'a Config) -> Self {
-        Self { cfg, ext: Contributions::default() }
+        Self { cfg, ext: Contributions::default(), platform: crate::platform::Platform::default() }
     }
 
     /// Whether IPv6 is really in use: switched on, and not ruled out by a

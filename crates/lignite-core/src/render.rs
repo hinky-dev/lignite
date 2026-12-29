@@ -6,6 +6,7 @@
 use crate::config::*;
 use crate::net::safe_text;
 use crate::nft;
+use crate::platform::Unit;
 use crate::plugin::Resolved;
 use serde::Serialize;
 use std::fmt::Write;
@@ -110,6 +111,13 @@ pub const MINIDLNA_CONF: &str = "/etc/minidlna.conf";
 pub const MINIDLNA_UNIT: &str = "minidlna.service";
 pub const AVAHI_CONF: &str = "/etc/avahi/avahi-daemon.conf";
 pub const WSDD_DROPIN: &str = "/etc/systemd/system/wsdd2.service.d/10-lignite.conf";
+/// Arch announces shares to Windows with `wsdd`, which takes its arguments from here.
+pub const WSDD_CONF: &str = "/etc/conf.d/wsdd";
+/// On Arch, dnsmasq and Unbound each read one file and nothing else, where
+/// Debian's read a directory of extra settings. There Lignite writes that
+/// one file too: it only points at the directory its settings are in.
+pub const DNSMASQ_MAIN: &str = "/etc/dnsmasq.conf";
+pub const UNBOUND_MAIN: &str = "/etc/unbound/unbound.conf";
 /// What the DHCP server runs for each request, to tell Lignite what the
 /// machine said about itself. It only hands over to the `lignite` program.
 pub const DHCP_EVENT: &str = "/usr/local/lib/lignite/dhcp-event";
@@ -135,6 +143,11 @@ pub fn render(resolved: &Resolved, rt: &Runtime) -> Vec<RenderedFile> {
         file(HOSTNAME_FILE, format!("{}\n", cfg.system.hostname), Subsystem::System),
         file(LINK_DROPIN, format!("{HEADER}# A receive ring large enough for a burst that arrives while the processor\n# is in a deep idle state. Applied by udev when a port appears; ports that\n# cannot do it keep what they have.\n[Link]\nRxBufferSize={RX_RING}\n"), Subsystem::Link),
     ];
+    if resolved.platform.is_arch() {
+        files.push(file(DNSMASQ_MAIN, format!("{HEADER}# Arch's dnsmasq reads this file only; Lignite's settings are in the directory.\nconf-dir=/etc/dnsmasq.d/,*.conf\n"), Subsystem::Dnsmasq));
+        // The trust anchor is the one Arch's own unbound.conf names, kept current by the dnssec-anchors package.
+        files.push(file(UNBOUND_MAIN, format!("{HEADER}# Arch's Unbound reads this file only; Lignite's settings are in the directory.\nserver:\n\ttrust-anchor-file: \"/etc/unbound/trusted-key.key\"\n\ninclude: \"/etc/unbound/unbound.conf.d/*.conf\"\n"), Subsystem::Unbound));
+    }
     files.extend(networkd(resolved));
     files.extend(ssh_keys(cfg));
     if cfg.devices.identify {
@@ -144,11 +157,15 @@ pub fn render(resolved: &Resolved, rt: &Runtime) -> Vec<RenderedFile> {
     if cfg.samba.enabled {
         files.push(file(SMB_CONF, samba(cfg), Subsystem::Samba));
         for sh in cfg.samba.shares.iter().filter(|s| s.s3.is_some()) {
-            files.push(file(&format!("{UNIT_DIR}/{}", sh.mount_unit()), s3_unit(sh), Subsystem::S3));
+            files.push(file(&format!("{UNIT_DIR}/{}", sh.mount_unit()), s3_unit(sh, resolved.platform.unit(Unit::Smb)), Subsystem::S3));
         }
         if cfg.samba.discovery {
             files.push(file(AVAHI_CONF, avahi(cfg), Subsystem::Discovery));
-            files.push(file(WSDD_DROPIN, format!("{HEADER}[Service]\nType=simple\nExecStart=\nExecStart=/usr/sbin/wsdd2 -w -4\n"), Subsystem::Discovery));
+            if resolved.platform.is_arch() {
+                files.push(file(WSDD_CONF, wsdd(cfg), Subsystem::Discovery));
+            } else {
+                files.push(file(WSDD_DROPIN, format!("{HEADER}[Service]\nType=simple\nExecStart=\nExecStart=/usr/sbin/wsdd2 -w -4\n"), Subsystem::Discovery));
+            }
         }
     }
     if cfg.media.enabled {
@@ -181,10 +198,10 @@ pub fn services(resolved: &Resolved) -> Vec<Service> {
         // When a plugin answers every lookup itself, dnsmasq asks it and
         // nothing may resolve directly, so Unbound is switched off.
         s("unbound.service", resolved.ext.effects.dns_upstream.is_none(), Subsystem::Unbound),
-        s("smbd.service", cfg.samba.enabled, Subsystem::Samba),
-        s("nmbd.service", false, Subsystem::Samba),
+        s(resolved.platform.unit(Unit::Smb), cfg.samba.enabled, Subsystem::Samba),
+        s(resolved.platform.unit(Unit::Nmb), false, Subsystem::Samba),
         s("avahi-daemon.service", cfg.samba.enabled && cfg.samba.discovery, Subsystem::Discovery),
-        s("wsdd2.service", cfg.samba.enabled && cfg.samba.discovery, Subsystem::Discovery),
+        s(resolved.platform.unit(Unit::WsDiscovery), cfg.samba.enabled && cfg.samba.discovery, Subsystem::Discovery),
         s(MINIDLNA_UNIT, cfg.media.enabled, Subsystem::Media),
         s("suricata.service", cfg.ids.enabled, Subsystem::Suricata),
     ]
@@ -624,7 +641,7 @@ enable_tivo=no
 /// Mounts one share's bucket with rclone. Files are buffered under the cache
 /// directory and uploaded shortly after they are closed; the unit comes up
 /// only once the mount is in place.
-fn s3_unit(sh: &Share) -> String {
+fn s3_unit(sh: &Share, smb_unit: &str) -> String {
     let s3 = sh.s3.as_ref().expect("only called for S3 shares");
     let dir = sh.directory();
     let cache = format!("{S3_CACHE_ROOT}/{}", sh.name);
@@ -635,7 +652,7 @@ fn s3_unit(sh: &Share) -> String {
          Description=Lignite S3 share {name}\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
-         Before=smbd.service\n\
+         Before={smb_unit}\n\
          \n\
          [Service]\n\
          Type=notify\n\
@@ -659,6 +676,16 @@ fn s3_unit(sh: &Share) -> String {
 
 /// Avahi announces the file server over mDNS (Samba registers itself with it)
 /// on the networks that may use the shares, and nowhere else.
+/// Arguments for Arch's `wsdd`: the workgroup, IPv4 only, and only the networks the shares are on.
+fn wsdd(cfg: &Config) -> String {
+    let zones = cfg.zones();
+    let mut args = format!("--workgroup {} --ipv4only", cfg.samba.workgroup.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect::<String>());
+    for zone in cfg.samba.networks.iter().filter_map(|n| zones.iter().find(|z| &z.name == n)) {
+        let _ = write!(args, " --interface {}", zone.ifname);
+    }
+    format!("{HEADER}WSDD_PARAMS=\"{args}\"\n")
+}
+
 fn avahi(cfg: &Config) -> String {
     let zones = cfg.zones();
     let ifs: Vec<String> = cfg.samba.networks.iter().filter_map(|n| zones.iter().find(|z| &z.name == n)).map(|z| z.ifname.clone()).collect();
@@ -725,7 +752,7 @@ mod tests {
         let mut ext = Contributions::default();
         ext.add(cfg, "proxy", true, answer);
         assert_eq!(ext.ensure_complete(), Ok(()));
-        Resolved { cfg, ext }
+        Resolved { cfg, ext, platform: Default::default() }
     }
 
     fn get<'a>(files: &'a [RenderedFile], path: &str) -> &'a str {
@@ -896,6 +923,53 @@ mod tests {
         // A file written before this existed says nothing about it, and nothing changes.
         let old: Config = serde_json::from_str(&serde_json::to_string(&Config::demo()).unwrap().replace("\"devices\":{\"identify\":false},", "")).unwrap();
         assert!(!old.devices.identify);
+    }
+
+    #[test]
+    fn arch_gets_its_own_names_and_the_two_files_its_packages_read() {
+        use crate::platform::Platform;
+        let mut c = Config::demo();
+        c.samba.enabled = true;
+        c.samba.networks = vec!["LAN".into(), "Guest".into()];
+        c.samba.discovery = true;
+        c.samba.workgroup = "HOME".into();
+        let on = |platform: Platform| Resolved { cfg: &c, ext: Default::default(), platform };
+        let debian = super::render(&on(Platform::debian()), &Runtime::default());
+        let arch = super::render(&on(Platform::arch_linux()), &Runtime::default());
+        let has = |files: &[RenderedFile], path: &str| files.iter().any(|f| f.path == path);
+
+        // Debian's dnsmasq and Unbound read Lignite's directory by themselves; Arch's have to be told.
+        assert!(!has(&debian, DNSMASQ_MAIN) && !has(&debian, UNBOUND_MAIN));
+        assert!(get(&arch, DNSMASQ_MAIN).ends_with("conf-dir=/etc/dnsmasq.d/,*.conf\n"));
+        let unbound = get(&arch, UNBOUND_MAIN);
+        assert!(unbound.contains("trust-anchor-file: \"/etc/unbound/trusted-key.key\"") && unbound.ends_with("include: \"/etc/unbound/unbound.conf.d/*.conf\"\n"));
+        // The settings themselves are the same files with the same content on both.
+        for path in [DNSMASQ_CONF, UNBOUND_CONF, SMB_CONF, AVAHI_CONF, SYSCTL_CONF] {
+            assert_eq!(get(&debian, path), get(&arch, path), "{path}");
+        }
+
+        // Shares are announced to Windows by a different program on each.
+        assert!(has(&debian, WSDD_DROPIN) && !has(&debian, WSDD_CONF));
+        assert!(!has(&arch, WSDD_DROPIN));
+        assert_eq!(get(&arch, WSDD_CONF).lines().last().unwrap(), "WSDD_PARAMS=\"--workgroup HOME --ipv4only --interface enp1s0f1 --interface enp1s0f1.20\"");
+
+        let units = |platform: Platform| super::services(&on(platform)).into_iter().map(|s| (s.unit, s.wanted)).collect::<Vec<_>>();
+        let (d, a) = (units(Platform::debian()), units(Platform::arch_linux()));
+        assert!(d.contains(&("smbd.service", true)) && d.contains(&("nmbd.service", false)) && d.contains(&("wsdd2.service", true)));
+        assert!(a.contains(&("smb.service", true)) && a.contains(&("nmb.service", false)) && a.contains(&("wsdd.service", true)));
+        assert!(!a.iter().any(|(unit, _)| unit.starts_with("smbd") || unit.starts_with("wsdd2")));
+        assert_eq!(d.len(), a.len());
+
+        // A workgroup cannot smuggle arguments in.
+        c.samba.workgroup = "HOME\" --chroot /".into();
+        let odd = super::render(&Resolved { cfg: &c, ext: Default::default(), platform: Platform::arch_linux() }, &Runtime::default());
+        assert!(get(&odd, WSDD_CONF).contains("--workgroup HOME--chroot --ipv4only"), "{}", get(&odd, WSDD_CONF));
+
+        // A share kept in S3 is mounted before the file server of that system starts.
+        c.samba.workgroup = "HOME".into();
+        c.samba.shares.push(Share { name: "team".into(), path: String::new(), comment: String::new(), read_only: false, guest: false, users: vec![], s3: Some(S3Backing { bucket: "b".into(), prefix: String::new(), region: "us-east-1".into(), endpoint: None, cache_gb: 1, upload_delay_secs: 5 }), as_owner: false });
+        let unit = |platform: Platform| get(&super::render(&Resolved { cfg: &c, ext: Default::default(), platform }, &Runtime::default()), "/etc/systemd/system/lignite-s3-team.service").to_string();
+        assert!(unit(Platform::debian()).contains("Before=smbd.service\n") && unit(Platform::arch_linux()).contains("Before=smb.service\n"));
     }
 
     #[test]

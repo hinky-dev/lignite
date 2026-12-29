@@ -28,6 +28,11 @@ pub const PREVIOUS_PATH: &str = "/usr/local/bin/lignite.previous";
 pub const SOURCE_PATH: &str = "/etc/lignite/update.json";
 const WORK_DIR: &str = "/var/lib/lignite/update";
 const LOCK_PATH: &str = "/run/lignite/update.lock";
+/// The release file for the kind of machine this program was built for: an
+/// update always fetches the same kind it is replacing.
+#[cfg(target_arch = "aarch64")]
+const ARTIFACT: &str = "lignite-aarch64-linux.tar.gz";
+#[cfg(not(target_arch = "aarch64"))]
 const ARTIFACT: &str = "lignite-x86_64-linux.tar.gz";
 const SUMS: &str = "SHA256SUMS";
 const VERSION_FILE: &str = "VERSION";
@@ -410,10 +415,10 @@ mod tests {
     #[test]
     fn checksums() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        let sums = "AA11  other.tar.gz\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  lignite-x86_64-linux.tar.gz\nffff  install.sh\n";
+        let sums = &format!("AA11  other.tar.gz\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  {ARTIFACT}\nffff  install.sh\n");
         assert_eq!(listed_checksum(sums, ARTIFACT).as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
         assert_eq!(listed_checksum(sums, "missing"), None);
-        assert_eq!(listed_checksum("nothex  lignite-x86_64-linux.tar.gz\n", ARTIFACT), None);
+        assert_eq!(listed_checksum(&format!("nothex  {ARTIFACT}\n"), ARTIFACT), None);
         // A name that merely ends with the artifact's name does not match.
         assert_eq!(listed_checksum(&sums.replace("  lignite-", "  evil-lignite-"), ARTIFACT), None);
     }
@@ -433,7 +438,7 @@ mod tests {
         }
         let gh = Source::GitHub("hinky-dev/lignite".into());
         assert_eq!(gh.url(None, "VERSION").unwrap(), "https://github.com/hinky-dev/lignite/releases/latest/download/VERSION");
-        assert_eq!(gh.url(Some(Version(0, 1, 2)), ARTIFACT).unwrap(), "https://github.com/hinky-dev/lignite/releases/download/v0.1.2/lignite-x86_64-linux.tar.gz");
+        assert_eq!(gh.url(Some(Version(0, 1, 2)), ARTIFACT).unwrap(), format!("https://github.com/hinky-dev/lignite/releases/download/v0.1.2/{ARTIFACT}"));
         assert_eq!(Source::BaseUrl("https://d.example/l".into()).url(Some(Version(0, 1, 2)), SUMS).unwrap(), "https://d.example/l/SHA256SUMS");
         let _ = std::fs::remove_dir_all(dir);
     }
