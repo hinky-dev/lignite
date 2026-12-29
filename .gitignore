@@ -1,5 +1,7 @@
 /target
 /ui/node_modules
 /ui/dist
+# Generated for a release: the notices of what is built into it.
+/ui/public
 /dev-root
 *.swp

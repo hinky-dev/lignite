@@ -286,7 +286,7 @@ function Console() {
             <Match when={page() === 'Plugins'}><Plugins nav={nav()} folder={pluginFolder()} /></Match>
             <Match when={currentPlugin()}>{p => <Show when={pluginPages[p().id]} fallback={<PluginPage plugin={p()} />}>{pluginPages[p().id]()}</Show>}</Match>
           </Switch>
-          <footer><span><span class="footer-mark">◈</span> LIGNITE <span class="footer-divider">/</span> Network clarity, by design.</span><span>{status()?.system.hostname || routerName()} <span class="footer-divider">·</span> v{status()?.system.version || session()?.version || '—'}</span></footer>
+          <footer><span><span class="footer-mark">◈</span> LIGNITE <span class="footer-divider">/</span> Network clarity, by design.</span><span>{status()?.system.hostname || routerName()} <span class="footer-divider">·</span> v{status()?.system.version || session()?.version || '—'} <span class="footer-divider">·</span> <a href="/LICENSE.txt" target="_blank" rel="noreferrer" title="Lignite is open source, under the Apache License 2.0">Apache 2.0</a> <span class="footer-divider">·</span> <a href="/third-party-notices.txt" target="_blank" rel="noreferrer" title="The software built into Lignite, and its licences">Licences</a></span></footer>
         </div>
       </main>
       <Show when={notice()}><div class="toast" role="status"><Check size={17} />{notice()}</div></Show>

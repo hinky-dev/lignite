@@ -591,6 +591,8 @@ async fn static_asset(uri: Uri) -> Response {
     // Unknown paths get the app shell so client-side navigation survives a reload.
     let (name, file) = match Assets::get(path) {
         Some(f) if !path.is_empty() => (path, f),
+        // A text file that is not there is not a page of the console: the notices only exist in a release build.
+        _ if path.ends_with(".txt") => return (StatusCode::NOT_FOUND, "This build of Lignite does not carry that file. Releases do; scripts/third-party-notices.py generates the notices.").into_response(),
         _ => match Assets::get("index.html") {
             Some(f) => ("index.html", f),
             None => return (StatusCode::NOT_FOUND, "The web console was not built into this binary.").into_response(),

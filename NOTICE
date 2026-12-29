@@ -1,0 +1,10 @@
+Lignite
+Copyright 2026 The Lignite Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+A release contains software from other projects, under their own licences.
+Their notices and licence texts are in THIRD-PARTY-NOTICES.txt beside the
+binary in a release archive, and in the web console under "Licences"
+(/third-party-notices.txt). scripts/third-party-notices.py generates that
+file from what a build uses.

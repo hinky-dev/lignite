@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/lignite-core", "crates/lignite"]
 
 [workspace.package]
-# No license has been chosen yet; add `license = "…"` here together with a LICENSE file.
+license = "Apache-2.0"
 publish = false
 version = "0.3.0"
 edition = "2021"

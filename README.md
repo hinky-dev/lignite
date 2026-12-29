@@ -1059,5 +1059,21 @@ first boot there. Known gaps:
 
 ## License
 
-No license has been chosen yet. Until one is added, the code is published for
-reading only and all rights are reserved.
+Lignite is open source under the [Apache License, Version 2.0](LICENSE): you
+may use, change and share it, including commercially, with the notices kept.
+It comes as it is, without warranty of any kind, and its authors are not
+liable for what comes of using it; the licence says so at length.
+
+The name and the mark are not licensed with the code.
+
+A release is built from other people's work as well: about 170 Rust crates
+and the console's libraries and fonts, all under permissive licences (MIT,
+Apache 2.0, BSD, ISC, the Open Font License). Their notices and licence texts
+travel with every release, as `THIRD-PARTY-NOTICES.txt` beside the binary in
+the archive and behind **Licences** at the foot of the console.
+`scripts/third-party-notices.py` gathers them from what a build uses. The
+programs Lignite drives (nftables, dnsmasq, Unbound, Samba and the rest) are
+the system's own packages under their own licences; Lignite runs them and
+contains none of them. The tables of countries and companies for the traffic
+history are downloaded by the router from DB-IP under Creative Commons
+Attribution 4.0 and are not part of Lignite either.

@@ -475,3 +475,5 @@ tr.picked-row>td:first-child{box-shadow:inset 3px 0 0 var(--brand)}
 .services-table td:nth-child(3){font-variant-numeric:tabular-nums;white-space:nowrap}
 .drive-users{display:block;margin-top:5px;max-width:420px;white-space:normal;line-height:1.5}
 .drive-users .text-button{margin-left:4px}
+footer a{color:inherit;text-decoration:underline;text-decoration-color:transparent}
+footer a:hover{color:var(--link);text-decoration-color:currentColor}

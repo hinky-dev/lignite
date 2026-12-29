@@ -174,7 +174,7 @@ jobs:
       - name: Install build tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git build-essential musl-tools nftables iproute2 util-linux
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential musl-tools nftables iproute2 util-linux python3
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target ${{ matrix.arch }}-unknown-linux-musl
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4

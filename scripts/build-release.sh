@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the release files the installer downloads:
 #
-#   dist/lignite-x86_64-linux.tar.gz    the statically linked binary (console embedded)
+#   dist/lignite-x86_64-linux.tar.gz    the statically linked binary (console embedded), with
+#                                       LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt beside it
 #   dist/lignite-aarch64-linux.tar.gz   the same for 64-bit ARM, when built on or for one
 #   dist/SHA256SUMS
 #   dist/VERSION                        what `lignite update` reads to find the newest release
@@ -39,8 +40,15 @@ VERSION="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' Cargo.toml | head -n1)
 [ -n "$VERSION" ] || { echo "could not read the version from Cargo.toml" >&2; exit 1; }
 
 if [ "${FINALIZE_ONLY:-0}" != "1" ]; then
+  echo "==> Gathering the notices of what is built in"
+  (cd ui && npm ci)
+  cargo fetch --locked
+  mkdir -p ui/public
+  python3 -I scripts/third-party-notices.py ui/public/third-party-notices.txt
+  cp LICENSE ui/public/LICENSE.txt
+
   echo "==> Building the web console"
-  (cd ui && npm ci && npm run build)
+  (cd ui && npm run build)
 
   echo "==> Building lignite for $TARGET"
   cargo build --release --locked --target "$TARGET" -p lignite
@@ -49,8 +57,11 @@ if [ "${FINALIZE_ONLY:-0}" != "1" ]; then
   [ "${BINARY_ONLY:-0}" = "1" ] || rm -rf dist
   mkdir -p dist
   cp "target/$TARGET/release/lignite" dist/lignite
-  tar -C dist --owner=0 --group=0 -czf "dist/$ARCHIVE" lignite
-  rm dist/lignite
+  # The binary first: the installer and `lignite update` take it by name and leave the rest.
+  cp LICENSE NOTICE dist/
+  cp ui/public/third-party-notices.txt dist/THIRD-PARTY-NOTICES.txt
+  tar -C dist --owner=0 --group=0 -czf "dist/$ARCHIVE" lignite LICENSE NOTICE THIRD-PARTY-NOTICES.txt
+  rm dist/lignite dist/LICENSE dist/NOTICE dist/THIRD-PARTY-NOTICES.txt
   if [ "${BINARY_ONLY:-0}" = "1" ]; then
     echo "==> Built dist/$ARCHIVE"
     exit 0

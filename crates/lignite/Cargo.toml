@@ -4,6 +4,7 @@ description = "Lignite router: management daemon, web console server and command
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [[bin]]
