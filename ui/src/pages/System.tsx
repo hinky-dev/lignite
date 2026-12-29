@@ -1,8 +1,9 @@
-import { createSignal, Show } from 'solid-js';
-import { Download, LogOut, Upload } from 'lucide-solid';
+import { createSignal, For, Show } from 'solid-js';
+import { Check, Download, LogOut, Upload } from 'lucide-solid';
 import type { Config } from '../api';
 import { applyState } from '../ApplyFlow';
-import { applied, cfg, logout, meta, pending, session, setDraft, status, toast, update } from '../store';
+import { applied, cfg, chooseScheme, logout, meta, pending, scheme, session, setDraft, status, toast, update } from '../store';
+import { SCHEME_INFO, SCHEMES } from '../schemes';
 import { bytes, duration } from '../format';
 import { download } from '../ui';
 import { carryOver } from '../plugins';
@@ -81,6 +82,25 @@ export default function System() {
         <div class="health-line"><span>Load (1 min) · CPUs</span><b>{status() ? `${status()!.system.load1.toFixed(2)} · ${status()!.system.cpuCount}` : '—'}</b></div>
         <div class="health-line"><span>Memory in use</span><b>{status() ? `${bytes((status()!.system.memTotalKb - status()!.system.memAvailableKb) * 1024)} of ${bytes(status()!.system.memTotalKb * 1024)}` : '—'}</b></div>
         <Show when={!session()?.demo}><div class="button-row"><button class="button" onClick={logout}><LogOut size={14} />Log out</button></div></Show>
+      </section>
+      <section class="surface span-2">
+        <div class="section-title"><h2>Appearance</h2><span class="tiny-tag">THIS BROWSER</span></div>
+        <div class="scheme-grid" role="radiogroup" aria-label="Colour scheme">
+          <For each={SCHEMES}>{id => {
+            const s = SCHEME_INFO[id];
+            return (
+              <button type="button" role="radio" class="scheme-card" aria-checked={scheme() === id} onClick={() => chooseScheme(id)}>
+                <div class="scheme-sample" style={{ background: s.sidebar }} aria-hidden="true">
+                  <span class="scheme-mark" style={{ 'background-image': s.markBlend }}>◈</span><span style={{ 'background-image': s.wordBlend }}>lignite</span>
+                </div>
+                <div class="scheme-swatches" aria-hidden="true"><For each={s.colours}>{c => <i style={{ background: c }} />}</For></div>
+                <strong>{s.name}<Show when={scheme() === id}><Check size={14} /></Show></strong>
+                <small>{s.summary}</small>
+              </button>
+            );
+          }}</For>
+        </div>
+        <p class="section-note">A colour scheme changes the console's colours, the mark and the network map. It is kept in this browser, not on the router, and so is the choice of light or dark, made with the switch at the top right.</p>
       </section>
       <SshKeys />
       <Software />

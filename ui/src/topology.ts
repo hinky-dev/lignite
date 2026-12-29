@@ -14,13 +14,6 @@ export const starterHosts: Host[] = [
   { id: 'workstation', name: 'Workstation', address: '192.168.10.30', zone: 'LAN', mac: null, position: [6, 0.4, -3] },
 ];
 
-// Sand, cream and a lightened wine from the console's own colours, with cooler ones between them so that
-// neighbours can be told apart. They are light because the map they are drawn on is dark in either theme.
-const palette = ['#dcab6b', '#7fc4e8', '#c4506a', '#ffffb3', '#b89ad6', '#6fb3a8'];
-export function zoneColor(index: number) {
-  return palette[((index % palette.length) + palette.length) % palette.length];
-}
-
 export function zonesOf(config: Config | null | undefined): ZoneInfo[] {
   if (!config) return [];
   return [

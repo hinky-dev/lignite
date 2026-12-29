@@ -618,14 +618,15 @@ It runs on every push and before every release.
 * **System → Power** restarts or powers off the router.
 * **Light, dark or the system's choice.** The switch at the top right pins
   the console to a light or a dark theme, or lets it follow the system, which
-  is the default; the choice is kept in the browser. The colours are five,
-  after the coal the router is named for: wine, cream, sand, brown and umber.
-  Wine is the console's own colour by day and sand by night, on cream and
-  coffee-brown surfaces; the mark and the name blend wine into sand into
-  cream. Green, amber and red still mean good, mind this, and wrong or
-  blocked. On the map, which stays dark in either theme, sand, cream and a
-  lightened wine stand for networks, with a few cooler colours between them
-  so that neighbours can be told apart.
+  is the default; the choice is kept in the browser.
+* **Three colour schemes**, chosen under **System → Appearance** and kept in
+  the browser as well. *Ember* is wine, cream, sand and two browns, after the
+  coal the router is named for; *Glacier* is a teal on pale greys with a
+  blue-black for the dark; *Beacon* is a sky blue over three navies, with
+  reds. A scheme sets the console's own colour, the tint of every surface,
+  the blend the mark and the name are drawn in, and the colours of the
+  networks on the map, which stays dark in either theme. Green, amber and
+  red mean good, mind this, and wrong or blocked in all three.
 * **Overview** has a card each for upstream download and upload, system load
   and memory in use. Each shows the figure now and, underneath, a small graph
   of the last hour, drawn from zero; hover over it to read the value at a

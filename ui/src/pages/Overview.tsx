@@ -8,7 +8,7 @@ import { shadowed } from '../policy';
 import { cfg, meta, pending, selectedNode, selectedZone, setPage, setSelectedNode, setSelectedZone, status, statusError, zones } from '../store';
 import { useMap } from '../mapData';
 import { nodeStatus } from '../map';
-import { zoneColor } from '../topology';
+import { zoneVariable } from '../schemes';
 import { setEditRequest } from './Firewall';
 import { setSimOpen, simResult } from '../Simulator';
 import { clock, duration, rate, rateText, speed } from '../format';
@@ -117,7 +117,7 @@ export default function Overview() {
               onRule={r => { setEditRequest({ ...r }); setPage('Firewall'); }} />
           </div>
           <div class="zone-bar">
-            <For each={zones()}>{(z, i) => <button classList={{ chosen: selectedZone() === z.name }} onClick={() => toggleZone(z.name)}><span class="zone-dot" style={{ background: zoneColor(i()) }} />{z.name}<small>{zoneNote(z.name, z.kind)}</small></button>}</For>
+            <For each={zones()}>{(z, i) => <button classList={{ chosen: selectedZone() === z.name }} onClick={() => toggleZone(z.name)}><span class="zone-dot" style={{ background: zoneVariable(i()) }} />{z.name}<small>{zoneNote(z.name, z.kind)}</small></button>}</For>
             <Show when={selectedZone() || picked()}><button class="clear-zone" onClick={() => { setSelectedZone(null); setSelectedNode(null); }} aria-label="Clear selection"><X size={14} /></button></Show>
           </div>
         </div>

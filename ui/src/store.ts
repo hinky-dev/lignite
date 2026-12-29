@@ -5,6 +5,7 @@ import { api, ApiError, onUnauthorized, type Config, type PluginInfo, type Plugi
 import { dropFromPlugins, noSummary, renameInPlugins } from './plugins';
 import { zonesOf } from './topology';
 import { readTheme, THEME_KEY, themeAttribute, type ThemeChoice } from './theme';
+import { readScheme, SCHEME_INFO, SCHEME_KEY, schemeAttribute, type Scheme } from './schemes';
 
 /** The page being shown: one of the core's, by name, or a plugin's as `plugin:<id>`. */
 export type Page = string;
@@ -55,6 +56,23 @@ export function chooseTheme(choice: ThemeChoice) {
   setThemeChoice(choice);
   try { localStorage.setItem(THEME_KEY, choice); } catch { /* a browser that keeps nothing still gets the theme for this visit */ }
   showTheme(choice);
+}
+
+function showScheme(scheme: Scheme) {
+  const named = schemeAttribute(scheme);
+  if (named) document.documentElement.dataset.scheme = named;
+  else delete document.documentElement.dataset.scheme;
+  // The colour a phone's browser draws around the page: the sidebar's.
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', SCHEME_INFO[scheme].sidebar);
+}
+const storedScheme = () => { try { return localStorage.getItem(SCHEME_KEY); } catch { return null; } };
+/** The colour scheme chosen in this browser. */
+export const [scheme, setSchemeChoice] = createSignal<Scheme>(readScheme(storedScheme()));
+showScheme(scheme());
+export function chooseScheme(choice: Scheme) {
+  setSchemeChoice(choice);
+  try { localStorage.setItem(SCHEME_KEY, choice); } catch { /* as for the theme: this visit still gets it */ }
+  showScheme(choice);
 }
 
 /** The draft configuration. Pages only render once it has loaded. */

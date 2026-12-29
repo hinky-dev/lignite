@@ -5,7 +5,9 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ArrowRight } from 'lucide-solid';
-import { zoneColor, type ZoneInfo } from './topology';
+import type { ZoneInfo } from './topology';
+import { SCHEME_INFO, zoneColor } from './schemes';
+import { scheme } from './store';
 import type { Rule } from './policy';
 import { connectionCurve } from './topologyGeometry';
 import { ANY_RADIUS, NODE_BASE, NODE_TOP, areaCaption, areaLabelPoint, connectionEnds, mapLayout, nodeShape, nodeStatus, ruleDestination, ruleLines, ruleSource, ruleTouches, type MapNode, type NodeShape } from './map';
@@ -13,9 +15,6 @@ import { kindName } from './devices';
 
 /** A predicted connection to point out: the rule that decides it, or none for the default block. */
 export type Trace = { source: string; destination: string; rule?: string };
-
-// Allowed, and blocked: the two colours on the map that say something, kept apart from the networks' own.
-const ALLOW = '#8fe36b', BLOCK = '#ff3b30';
 
 /** The solid for a machine's shape, standing on the ground. */
 function solid(shape: NodeShape): THREE.BufferGeometry {
@@ -64,7 +63,9 @@ export default function NetworkMap(props: {
 
   const layout = createMemo(() => mapLayout(props.zones, props.nodes));
   const lines = createMemo(() => ruleLines(props.rules, layout()));
-  const colorOf = (zone: string) => zoneColor(Math.max(0, props.zones.findIndex(z => z.name === zone)));
+  // Every colour on the map comes from the colour scheme in use, and the map is redrawn when that changes.
+  const look = () => SCHEME_INFO[scheme()].map;
+  const colorOf = (zone: string) => zoneColor(Math.max(0, props.zones.findIndex(z => z.name === zone)), scheme());
   const showAny = () => !!props.offerAny || props.rules.some(r => r.source === 'Any' || r.destination === 'Any');
   const node = (id: string | null | undefined) => (id ? props.nodes.find(n => n.id === id) : undefined);
   const tracedRule = () => (props.trace?.rule ? props.rules.find(r => r.id === props.trace!.rule) : undefined);
@@ -130,7 +131,7 @@ export default function NetworkMap(props: {
   const endpointAt = (x: number, y: number): string | undefined => pointerRay(x, y).intersectObjects(pickable)[0]?.object.userData.endpoint;
 
   onMount(() => {
-    scene = new THREE.Scene(); scene.background = new THREE.Color('#15100c');
+    scene = new THREE.Scene();
     camera = new THREE.PerspectiveCamera(42, 1, 0.1, 400); camera.position.set(0, 15, 17);
     try { renderer = new THREE.WebGLRenderer({ antialias: true }); } catch { setFailed(true); return; }
     const gl = renderer;
@@ -138,9 +139,16 @@ export default function NetworkMap(props: {
     gl.domElement.setAttribute('aria-label', 'Network map. Drag to orbit, scroll to zoom. Networks can also be selected with the buttons on the map; devices and rules are listed in the tables on this page.');
     controls = new OrbitControls(camera, gl.domElement); controls.enableDamping = true; controls.minDistance = 6; controls.maxPolarAngle = Math.PI / 2.3;
     controls.addEventListener('start', () => { moved = true; });
-    scene.add(new THREE.AmbientLight('#f0e6d6', 2.5));
-    const light = new THREE.DirectionalLight('#fff2d8', 3); light.position.set(3, 12, 5); scene.add(light);
-    const grid = new THREE.GridHelper(160, 160, '#33291f', '#231b14'); grid.position.y = -0.06; scene.add(grid);
+    const ambient = new THREE.AmbientLight('#ffffff', 2.5); scene.add(ambient);
+    const light = new THREE.DirectionalLight('#ffffff', 3); light.position.set(3, 12, 5); scene.add(light);
+    // The ground, the light and the grid take the scheme's colours, now and whenever it is changed.
+    let grid: THREE.GridHelper | undefined;
+    createEffect(() => {
+      const c = look();
+      scene.background = new THREE.Color(c.background); ambient.color.set(c.ambient); light.color.set(c.sun);
+      if (grid) { scene.remove(grid); grid.geometry.dispose(); (grid.material as THREE.Material).dispose(); }
+      grid = new THREE.GridHelper(160, 160, c.gridMajor, c.gridMinor); grid.position.y = -0.06; scene.add(grid);
+    });
     objects = new THREE.Group(); scene.add(objects);
 
     let framed = false;
@@ -234,12 +242,12 @@ export default function NetworkMap(props: {
 
     if (showAny()) {
       const lit = props.selected === 'zone:Any';
-      const ring = add(new THREE.Mesh(new THREE.RingGeometry(ANY_RADIUS - 0.22, ANY_RADIUS + 0.22, 64), new THREE.MeshBasicMaterial({ color: '#d9cdb8', transparent: true, opacity: lit ? 0.5 : 0.16, side: THREE.DoubleSide, depthWrite: false })));
+      const ring = add(new THREE.Mesh(new THREE.RingGeometry(ANY_RADIUS - 0.22, ANY_RADIUS + 0.22, 64), new THREE.MeshBasicMaterial({ color: look().ring, transparent: true, opacity: lit ? 0.5 : 0.16, side: THREE.DoubleSide, depthWrite: false })));
       ring.rotation.x = -Math.PI / 2; ring.position.y = 0.02; ring.userData.endpoint = 'zone:Any'; pickable.push(ring);
     }
 
     // The router: the one machine every network meets at.
-    const router = add(new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 0.6, 6), new THREE.MeshStandardMaterial({ color: '#f3ead8', metalness: 0.35, roughness: 0.45 })));
+    const router = add(new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 0.6, 6), new THREE.MeshStandardMaterial({ color: look().device, metalness: 0.35, roughness: 0.45 })));
     router.position.set(0, 0.33, 0); router.userData.hover = 'router'; hoverable.push(router);
 
     for (const n of props.nodes) {
@@ -250,7 +258,7 @@ export default function NetworkMap(props: {
       // Solid: online. A faint outline: seen before, not there now. Greyed: configured, never observed.
       const material = n.state === 'offline'
         ? new THREE.MeshStandardMaterial({ color, transparent: true, opacity: picked ? 0.5 : 0.2, depthWrite: false })
-        : new THREE.MeshStandardMaterial({ color: n.state === 'unseen' ? color.clone().lerp(new THREE.Color('#857a6c'), 0.7) : color, emissive: picked ? '#5a2a1c' : '#000000', roughness: 0.5 });
+        : new THREE.MeshStandardMaterial({ color: n.state === 'unseen' ? color.clone().lerp(new THREE.Color(look().unseen), 0.7) : color, emissive: picked ? look().picked : '#000000', roughness: 0.5 });
       const mesh = add(new THREE.Mesh(box, material));
       mesh.position.set(p[0], NODE_BASE + shape.h / 2, p[2]); mesh.userData.endpoint = n.id; mesh.userData.hover = n.id;
       if (picked) mesh.scale.setScalar(1.2);
@@ -260,13 +268,13 @@ export default function NetworkMap(props: {
         outline.position.copy(mesh.position); outline.scale.copy(mesh.scale);
       }
       if (picked) {
-        const mark = add(new THREE.Mesh(new THREE.RingGeometry(0.62, 0.7, 40), new THREE.MeshBasicMaterial({ color: '#ffffb3', side: THREE.DoubleSide })));
+        const mark = add(new THREE.Mesh(new THREE.RingGeometry(0.62, 0.7, 40), new THREE.MeshBasicMaterial({ color: look().mark, side: THREE.DoubleSide })));
         mark.rotation.x = -Math.PI / 2; mark.position.set(p[0], 0.03, p[2]);
       }
     }
 
     for (const line of lines()) {
-      const r = line.rule, color = r.action === 'Allow' ? ALLOW : BLOCK, weight = emphasis(r);
+      const r = line.rule, color = r.action === 'Allow' ? look().allow : look().block, weight = emphasis(r);
       const opacity = !r.enabled ? 0.14 : weight === 'strong' ? 1 : weight === 'faint' ? 0.12 : 0.7;
       const curve = connectionCurve(line.a, line.b, line.lane);
       add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(curve.getPoints(48)), new THREE.LineBasicMaterial({ color, transparent: true, opacity })));
@@ -279,7 +287,7 @@ export default function NetworkMap(props: {
     if (trace && !tracedRule()) {
       const ends = connectionEnds(`zone:${trace.source}`, `zone:${trace.destination}`, l);
       if (ends) {
-        const dashed = add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(connectionCurve(ends.a, ends.b, 0).getPoints(64)), new THREE.LineDashedMaterial({ color: BLOCK, dashSize: 0.3, gapSize: 0.22 })));
+        const dashed = add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(connectionCurve(ends.a, ends.b, 0).getPoints(64)), new THREE.LineDashedMaterial({ color: look().block, dashSize: 0.3, gapSize: 0.22 })));
         dashed.computeLineDistances();
       }
     }
