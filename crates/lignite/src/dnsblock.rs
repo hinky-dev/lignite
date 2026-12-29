@@ -177,7 +177,12 @@ impl Stats {
     /// `Dec 13 12:00:01 dnsmasq[812]: config ads.example is NXDOMAIN`.
     pub fn feed(&mut self, line: &str, time: u64) {
         let Some((_, msg)) = line.split_once("]: ") else { return };
-        let words: Vec<&str> = msg.split_whitespace().collect();
+        let mut words: Vec<&str> = msg.split_whitespace().collect();
+        // With `log-queries=extra` each line starts with the request's number
+        // and who asked: `1234 192.168.10.30/51234 query[A] ...`.
+        if words.len() > 2 && words[0].bytes().all(|b| b.is_ascii_digit()) && words[1].contains('/') {
+            words.drain(..2);
+        }
         match words.as_slice() {
             [q, domain, "from", client] if q.starts_with("query[") => {
                 self.total += 1;

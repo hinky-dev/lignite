@@ -19,6 +19,7 @@ import Networks from './pages/Networks';
 import Dns from './pages/Dns';
 import Vpn from './pages/Vpn';
 import Ids from './pages/Ids';
+import Traffic from './pages/Traffic';
 import Sharing from './pages/Sharing';
 import Drives, { setMountRequest } from './pages/Drives';
 import Portal from './pages/Portal';
@@ -37,6 +38,7 @@ const headings: Record<string, { title: string; tagline: string }> = {
   'DNS & blocking': { title: 'Names you can trust.', tagline: 'Your own resolver, with ads and trackers filtered out.' },
   'VPN': { title: 'Home, from anywhere.', tagline: 'WireGuard tunnels for your devices and other sites.' },
   'Intrusion detection': { title: 'Eyes on the wire.', tagline: 'Suricata watches traffic for known threats.' },
+  'Traffic': { title: 'Who talked to whom.', tagline: 'Every connection through this router: by machine, country, site and company.' },
   'File sharing': { title: 'Folders for the household.', tagline: 'SMB shares served from this router.' },
   'Drives': { title: 'Plug in, unlock, mount.', tagline: 'External drives attached to this router, encrypted or not.' },
   'Guest portal': { title: 'A proper welcome.', tagline: 'Ask guests to accept your terms before they get online.' },
@@ -55,6 +57,7 @@ const core: Array<NavItem & { page: Page; draw: () => JSX.Element }> = [
   { id: 'dns', label: 'DNS & blocking', page: 'DNS & blocking', section: 'workspace', draw: () => <Globe size={18} /> },
   { id: 'vpn', label: 'VPN', page: 'VPN', section: 'workspace', draw: () => <KeyRound size={18} /> },
   { id: 'ids', label: 'Intrusion detection', page: 'Intrusion detection', section: 'workspace', draw: () => <ShieldAlert size={18} /> },
+  { id: 'traffic', label: 'Traffic', page: 'Traffic', section: 'workspace', draw: () => <Activity size={18} /> },
   { id: 'sharing', label: 'File sharing', page: 'File sharing', section: 'workspace', draw: () => <FolderOpen size={18} /> },
   { id: 'drives', label: 'Drives', page: 'Drives', section: 'workspace', draw: () => <HardDrive size={18} /> },
   { id: 'portal', label: 'Guest portal', page: 'Guest portal', section: 'workspace', draw: () => <Wifi size={18} /> },
@@ -275,6 +278,7 @@ function Console() {
             <Match when={page() === 'DNS & blocking'}><Dns /></Match>
             <Match when={page() === 'VPN'}><Vpn /></Match>
             <Match when={page() === 'Intrusion detection'}><Ids /></Match>
+            <Match when={page() === 'Traffic'}><Traffic /></Match>
             <Match when={page() === 'File sharing'}><Sharing /></Match>
             <Match when={page() === 'Drives'}><Drives /></Match>
             <Match when={page() === 'Guest portal'}><Portal /></Match>

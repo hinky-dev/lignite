@@ -48,6 +48,17 @@ jobs:
       - name: Device list and Wake-on-LAN test
         run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/devices.sh target/debug/lignite
 
+  traffic-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables iproute2 python3 conntrack iputils-ping util-linux gzip
+      - name: Build lignite
+        run: cargo build --locked -p lignite
+      - name: Connection history test
+        run: sudo SANDBOX_REQUIRED=1 GITHUB_ACTIONS=true tests/sandbox/traffic.sh target/debug/lignite
+
   ipv6-sandbox:
     runs-on: ubuntu-latest
     steps:
@@ -148,7 +159,7 @@ jobs:
 
   # One binary per processor, each built and tested on a machine of that kind.
   build:
-    needs: [tor-sandbox, s3-sandbox, devices-sandbox, ipv6-sandbox, ssh-sandbox, media-sandbox, ddns-sandbox, drives-sandbox, dns-sandbox, shares-sandbox]
+    needs: [tor-sandbox, s3-sandbox, devices-sandbox, traffic-sandbox, ipv6-sandbox, ssh-sandbox, media-sandbox, ddns-sandbox, drives-sandbox, dns-sandbox, shares-sandbox]
     name: build-${{ matrix.arch }}
     strategy:
       matrix:

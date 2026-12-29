@@ -83,6 +83,7 @@ fn everything_on() -> Config {
     c.samba.networks = vec!["LAN".into()];
     c.media.enabled = true;
     c.devices.identify = true;
+    c.traffic.enabled = true;
     c.media.networks = vec!["LAN".into(), "IoT".into()];
     c.media.folders = vec![MediaFolder { path: "/srv/media".into(), kind: MediaKind::All }];
     c.vpn.wireguard = vec![WgTunnel { name: "VPN".into(), interface: "wg0".into(), address: "10.90.0.1/24".into(), listen_port: 51820, management: true, peers: vec![] }];
@@ -157,6 +158,9 @@ fn kernel_accepts_generated_rulesets() {
     let cfg = everything_on();
     let rt = Runtime { flow_devices: vec!["enp1s0f0".into(), "enp1s0f1".into(), "enp1s0f1.30".into()], portal_sessions: vec![("192.168.20.50".parse().unwrap(), 900), ("192.168.20.51".parse().unwrap(), 5)] };
     let listed = load(&nft::render(&plain(&cfg), &rt), &["enp1s0f0", "enp1s0f1", "enp1s0f1.30"]).unwrap_or_else(|e| panic!("{e}"));
+    // With the history of connections on, the fast path counts what passes.
+    let fast_path = listed.split("flowtable ft {").nth(1).and_then(|rest| rest.split('}').nth(1).map(|_| rest.split("\n\t}").next().unwrap_or(""))).unwrap_or("");
+    assert!(fast_path.contains("counter"), "the flowtable does not count:\n{listed}");
     for needle in ["flowtable ft", "flow add @ft", "192.168.20.50", "dnat ip to 192.168.10.20:443", "masquerade", "redirect to :8480", "rule:fw-game"] {
         assert!(listed.contains(needle), "kernel listing lacks {needle}:\n{listed}");
     }

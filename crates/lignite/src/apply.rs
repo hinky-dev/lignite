@@ -277,6 +277,10 @@ fn precheck(sys: &Sys, cfg: &Resolved) -> Result<()> {
     if cfg.ids.enabled {
         ensure_packages(sys, platform, "suricata", &["suricata"])?;
     }
+    // The history of connections is read from the firewall's own tracking with this.
+    if cfg.traffic.enabled {
+        ensure_packages(sys, platform, "conntrack", &["conntrack"])?;
+    }
     // Debian starts a service the moment its package is installed, with the
     // package's stock settings: MiniDLNA's announce it on every interface,
     // the upstream one included. These two are held back until Lignite's

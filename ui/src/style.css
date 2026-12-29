@@ -433,3 +433,39 @@ tr.picked-row>td:first-child{box-shadow:inset 3px 0 0 var(--brand)}
 .ports-table td:first-child .text-button{display:inline-flex;align-items:center;white-space:nowrap}
 .ports-table b.amber{font-weight:500;color:light-dark(#a56300,#e99737)}
 @media(max-width:900px){.ports-layout{grid-template-columns:1fr}.case-view{height:340px}}
+/* The Traffic page: the history of connections through the router. */
+.traffic-page{display:flex;flex-direction:column;gap:20px}
+.traffic-page>.surface,.traffic-page>.metrics{margin-top:0}
+.traffic-controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.span-choice{display:inline-flex;border:1px solid light-dark(var(--l-e8e2d3),var(--d-3d332b));border-radius:7px;padding:2px;gap:1px;background:var(--surface)}
+.span-choice button{font-size:11px;padding:6px 13px;border-radius:5px;color:light-dark(var(--l-7e6c59),var(--d-af9e8a))}
+.span-choice button:hover{color:light-dark(var(--l-33261e),var(--d-ded4c9))}
+.span-choice button[aria-checked=true]{background:var(--brand);color:var(--on-brand)}
+.site-search{flex:0 1 230px;min-width:150px;font-size:11px;padding:7px 10px;border:1px solid light-dark(var(--l-e8e2d3),var(--d-3d332b));border-radius:7px;background:var(--surface);color:light-dark(var(--l-33261e),var(--d-ded4c9))}
+.filter-chips{display:flex;flex-wrap:wrap;gap:6px;flex:1;min-width:0}
+.traffic-graph{position:relative;margin-top:14px;padding-top:16px}
+.traffic-graph svg{display:block;width:100%;height:150px;border-bottom:1px solid light-dark(var(--l-e8e2d3),var(--d-3d332b))}
+.graph-bar{fill:var(--brand);opacity:.82}
+.graph-bar.picked{opacity:1;fill:var(--brand-strong)}
+.graph-top{position:absolute;top:0;left:0;font-size:9px;color:light-dark(var(--l-7e6c59),var(--d-af9e8a))}
+.graph-axis{display:flex;justify-content:space-between;margin-top:6px;font-size:9px;color:light-dark(var(--l-7e6c59),var(--d-af9e8a));font-variant-numeric:tabular-nums}
+.traffic-graph .spark-tip{bottom:auto;top:-8px}
+.traffic-page .top-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.top-list ol{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-direction:column;gap:3px}
+.top-list li button{position:relative;display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:7px 9px;border-radius:5px;text-align:left;overflow:hidden}
+.top-list li button:hover:not(:disabled){background:light-dark(var(--l-f8f6f2),var(--d-1e1712))}
+.top-list li button.picked{box-shadow:inset 0 0 0 1px var(--brand)}
+.top-bar{position:absolute;left:0;top:0;bottom:0;border-radius:4px 0 0 4px;background:var(--brand);opacity:.13;pointer-events:none}
+.top-name{position:relative;min-width:0;font-size:11px;color:light-dark(var(--l-33261e),var(--d-ded4c9));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.top-name small{margin-left:8px;font-size:9px;color:light-dark(var(--l-7e6c59),var(--d-af9e8a))}
+.top-figures{position:relative;flex:none;text-align:right;font-variant-numeric:tabular-nums}
+.top-figures b{font-size:11px;font-weight:550;color:light-dark(var(--l-33261e),var(--d-ded4c9))}
+.top-figures small{display:inline-block;min-width:66px;margin-left:8px;font-size:9px;color:light-dark(var(--l-7e6c59),var(--d-af9e8a))}
+.traffic-table td small{display:block;font-size:9px;color:light-dark(var(--l-7e6c59),var(--d-af9e8a))}
+.traffic-table th.number,.traffic-table td.number{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.traffic-table td .text-button{text-align:left}
+.open-mark{font-size:9px;letter-spacing:.5px;text-transform:uppercase;padding:2px 6px;border-radius:3px;color:light-dark(#2f7d3a,#8fe36b);border:1px solid currentColor}
+.section-note.padded{padding:0 22px 18px}
+.traffic-credit{margin:0}
+.traffic-credit a{color:var(--link)}
+@media(max-width:1150px){.traffic-page .top-grid{grid-template-columns:1fr}}

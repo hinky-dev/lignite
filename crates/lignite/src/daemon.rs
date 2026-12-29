@@ -7,7 +7,7 @@ use crate::sys::{now, Sys};
 use crate::{auth, devices, dnsblock, identify, plugins, portal, s3, telemetry, update, vpn};
 use anyhow::{Context, Result};
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -64,6 +64,8 @@ pub struct App {
     update_step: Mutex<Option<(String, std::time::Instant)>>,
     /// What the console's open pages are being kept up to date about.
     pub live: crate::live::Hub,
+    /// The history of connections through the router, and what feeds it.
+    pub traffic: crate::traffic::Traffic,
 }
 
 impl App {
@@ -88,6 +90,7 @@ impl App {
             update_check: Mutex::new(None),
             update_step: Mutex::new(None),
             live: crate::live::Hub::default(),
+            traffic: Default::default(),
         })
     }
 
@@ -199,6 +202,10 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/devices/forget", post(devices_forget))
         .route("/api/devices/kind", post(devices_kind))
         .route("/api/devices/ports", post(devices_ports))
+        .route("/api/traffic", get(get_traffic))
+        .route("/api/traffic/status", get(traffic_status))
+        .route("/api/traffic/clear", post(traffic_clear))
+        .route("/api/traffic/tables", post(traffic_tables))
         .route("/api/drives", get(get_drives))
         .route("/api/drives/mount", post(drives_mount))
         .route("/api/drives/unmount", post(drives_unmount))
@@ -250,7 +257,10 @@ async fn startup(app: &Arc<App>) -> Result<()> {
     tokio::task::spawn_blocking(move || -> Result<()> {
         let sys = &task.sys;
         if task.demo && !sys.exists(apply::CONFIG_PATH) {
-            apply::apply(sys, &Config::demo(), None).context("writing the demo configuration")?;
+            // The demo shows a week of invented connections, so its switch for recording them is on.
+            let mut demo = Config::demo();
+            demo.traffic.enabled = true;
+            apply::apply(sys, &demo, None).context("writing the demo configuration")?;
         }
         if !task.demo && !auth::password_is_set(sys) {
             err!("lignite: no console password is set; run `lignite passwd` to be able to sign in");
@@ -316,6 +326,27 @@ fn spawn_jobs(app: &Arc<App>) {
                 }
                 // There is a new traffic sample for whoever is watching.
                 a.live.poke("status");
+            })
+            .await;
+        }
+    });
+
+    // The history of connections: keeping the recorder in step with the
+    // configuration, and its chores.
+    let a = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let a = a.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let Ok(cfg) = apply::load_config(&a.sys) else { return };
+                if a.demo {
+                    crate::traffic::demo_tick(&a.traffic.state, &cfg, &telemetry::leases(&a.sys, &cfg, true));
+                } else {
+                    a.traffic.tick(&a.sys, &cfg);
+                }
             })
             .await;
         }
@@ -473,7 +504,8 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
 
 /// The live topics a change made through `path` can alter.
 fn topics_touched(path: &str) -> Vec<&'static str> {
-    let groups: [(&str, &[&'static str]); 10] = [
+    let groups: [(&str, &[&'static str]); 11] = [
+        ("/api/traffic/", &["trafficStatus"]),
         ("/api/system/ports/", &["systemPorts"]),
         ("/api/drives/", &["drives", "shareOwners"]),
         ("/api/devices/", &["devices"]),
@@ -516,6 +548,7 @@ pub(crate) async fn topic(app: &Arc<App>, name: &str) -> Result<Value, (u16, Str
         "pluginStatus" => plugin_statuses(state).await,
         "drives" => get_drives(state).await,
         "systemPorts" => get_system_ports(state).await,
+        "trafficStatus" => traffic_status(state).await,
         "updateProgress" => Ok(get_update_progress(state).await),
         _ => Err(ApiError::new(StatusCode::NOT_FOUND, "There is no such topic.")),
     };
@@ -940,6 +973,69 @@ fn login_accounts(passwd: &str) -> Vec<Value> {
         .collect();
     accounts.sort_by_key(|(uid, name)| (*uid == 0, name.to_string()));
     accounts.into_iter().map(|(uid, name)| json!({ "name": name, "uid": uid })).collect()
+}
+
+/// Answers a question about the history of connections: totals, a graph
+/// over time, the busiest machines, countries, sites and companies, and the
+/// newest single connections, all within the span and filters asked for.
+async fn get_traffic(State(app): State<Arc<App>>, Query(question): Query<crate::traffic::Query>) -> Api {
+    blocking(&app, move |a| {
+        if !a.demo {
+            // Connections still open are shown with their counts as of now.
+            a.traffic.refresh_open(&a.sys);
+        }
+        let state = a.traffic.state.lock().unwrap();
+        json!(state.ask(&question, now()))
+    })
+    .await
+    .map(Json)
+}
+
+async fn traffic_status(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        let mut status = a.traffic.state.lock().unwrap().status(&cfg);
+        if a.demo {
+            status["enabled"] = json!(true);
+        }
+        Ok(status)
+    })
+    .await?
+    .map(Json)
+}
+
+/// Forgets the whole history, in memory and on disk.
+async fn traffic_clear(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| {
+        let mut state = a.traffic.state.lock().unwrap();
+        if a.demo {
+            state.store.recs.clear();
+        } else {
+            state.store.clear(&a.sys);
+        }
+        json!({ "ok": true })
+    })
+    .await
+    .map(Json)
+}
+
+/// Downloads the tables of countries and companies now.
+async fn traffic_tables(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        if a.demo {
+            return Ok(json!({ "ok": true }));
+        }
+        let meta = crate::traffic::geo::refresh(&a.sys);
+        if let Some(problem) = &meta.error {
+            a.traffic.state.lock().unwrap().geo.meta = meta.clone();
+            return Err(ApiError::new(StatusCode::BAD_GATEWAY, format!("The tables could not be downloaded: {problem}")));
+        }
+        let fresh = crate::traffic::geo::Geo::load(&a.sys);
+        a.traffic.state.lock().unwrap().geo = fresh;
+        Ok(json!({ "ok": true, "month": meta.month }))
+    })
+    .await?
+    .map(Json)
 }
 
 /// The sockets on the router's case, as they are now.

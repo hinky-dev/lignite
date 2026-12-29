@@ -493,7 +493,10 @@ fn dnsmasq(cfg: &Resolved) -> String {
         }
     }
     if cfg.dns.query_log {
-        let _ = write!(s, "\nlog-queries\nlog-facility={DNS_LOG}\n");
+        // With the connection history on, each line also says which request it
+        // belongs to, so an answer can be tied to the machine that asked.
+        let extra = if cfg.traffic.enabled { "=extra" } else { "" };
+        let _ = write!(s, "\nlog-queries{extra}\nlog-facility={DNS_LOG}\n");
     }
     s
 }

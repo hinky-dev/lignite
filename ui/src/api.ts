@@ -1,6 +1,7 @@
 // Types and a thin fetch wrapper for the Lignite management API (docs/API.md).
 import type { Volume } from './drives';
 import type { Ports } from './ports';
+import type { Summary, TrafficStatus } from './traffic';
 import type { ShareOwner } from './shares';
 
 import type { PluginInfo, PluginState, PluginSummary } from './plugins';
@@ -97,6 +98,8 @@ export type Config = {
   ipv6: { enabled: boolean; order?: string[] };
   /** `identify`: work out what kind of thing each machine is from what it says about itself. */
   devices?: { identify: boolean };
+  /** A history of connections through the router, kept on the router. Off by default. */
+  traffic?: { enabled: boolean; networks: string[]; days: number; memoryMb: number };
 };
 
 export type PendingConfirm = null | { secondsLeft: number; previousGeneration: number | null };
@@ -326,6 +329,11 @@ export const api = {
   pluginsResolve: (config: Config) => post<PluginSummary>('/api/plugins/resolve', { config }),
   /** Accounts on the router a person can log in to: ordinary ones first, root last. */
   accounts: () => get<{ accounts: Array<{ name: string; uid: number }> }>('/api/system/accounts'),
+  /** `query` is what `question()` in traffic.ts builds. */
+  traffic: (query: string) => get<Summary>(`/api/traffic?${query}`),
+  trafficStatus: () => get<TrafficStatus>('/api/traffic/status'),
+  trafficClear: () => post<{ ok: boolean }>('/api/traffic/clear', {}),
+  trafficTables: () => post<{ ok: boolean }>('/api/traffic/tables', {}),
   systemPorts: () => get<{ ports: Ports; panels: string[] }>('/api/system/ports'),
   placeSocket: (id: string, panel: string | null) => post<{ ok: boolean }>('/api/system/ports/place', { id, panel }),
   power: (action: 'reboot' | 'poweroff') => post<{ ok: boolean; action: string; scheduled: boolean }>('/api/system/power', { action }),

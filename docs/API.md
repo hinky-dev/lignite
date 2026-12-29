@@ -124,6 +124,7 @@ A topic is the answer of one `GET` request, under these names:
 | `pluginStatus` | `/api/plugins/status` |
 | `drives` | `/api/drives` |
 | `systemPorts` | `/api/system/ports` |
+| `trafficStatus` | `/api/traffic/status` |
 | `updateProgress` | `/api/update/progress` |
 
 From the client:
@@ -202,6 +203,34 @@ configuration is applied and when a drive is mounted.
 |---|---|---|---|
 | GET | `/api/media/status` | | `{installed, active, folders: [{path, state}]}` — `state`: `ok`, `missing`, `unreadable` (by the account `minidlna`) or `unknown` (not installed yet, or under `/home`, which the service cannot see) |
 | POST | `/api/media/rescan` | | `{ok}` or `409 {error}` — restarts MiniDLNA, which goes through every folder again |
+
+## Traffic history
+
+The history of connections through the router (see "Traffic history" in the
+README). Recording follows `traffic.enabled` in the configuration; what was
+recorded can be asked about whether or not recording is on.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/traffic?from=&to=&device=&network=&country=&site=&owner=&dir=&limit=` | | `Summary`. `from`, `to`: seconds since 1970 (`to` left out: now). `device`: a hardware address or an address. `country`: two letters. `site`: part of a name. `owner`: a network (AS) number. `dir`: `out`, `in` or `local`. `limit`: single connections to list (200; at most 1000) |
+| GET | `/api/traffic/status` | | `{enabled, collecting, problem, connections, open, oldest, newest, memoryBytes, roomFor, days, names, events, unread, geo: {loaded, month, updated, error, countries, networks}}` |
+| POST | `/api/traffic/clear` | | `{ok}` — forgets everything, in memory and on disk |
+| POST | `/api/traffic/tables` | | `{ok, month}` — downloads the tables of countries and companies now; `502 {error}` when that fails |
+
+`Summary`: `{from, to, bucketSecs, connections, open, bytesOut, bytesIn,
+unnamed, timeline: [{time, connections, bytesOut, bytesIn}], devices: Top[],
+countries: Top[], sites: Top[], owners: Top[], flows: Flow[]}`. Bytes are
+from the local machine's side: `bytesOut` is what it sent. `timeline` has
+about a hundred steps of `bucketSecs`; a connection is counted in the step it
+ended in. The four lists hold the fifteen busiest by bytes; countries, sites
+and owners leave out connections between local networks. `unnamed` counts
+connections with no site name. `Top`: `{key, label, connections, bytesOut,
+bytesIn}` — `key` is a hardware address (or an address), a country code, a
+site, or a network number; `label` is the company's name for an owner. An
+empty `key` stands for "not known". `Flow`: `{end, secs, open, device, local,
+remote, port, proto, dir, network, name, site, country, owner, ownerName,
+bytesOut, bytesIn}` — newest first, open connections before the rest;
+`port` is the port that was connected to and `proto` the IP protocol number.
 
 ## The sockets on the router's case
 
@@ -473,6 +502,10 @@ type Config = {
                                              //    networks: string[],             used when scope is 'networks'
                                              //    routerTraffic: 'direct'|'tor',  the router's own traffic
                                              //    directNtp: boolean}             keep time sync direct
+  traffic: {enabled: boolean;                // off by default: keep a history of connections
+            networks: string[];              // the local networks recorded; empty: all of them
+            days: number;                    // forget what is older (30)
+            memoryMb: number};               // the most memory it may take (1024); see "Traffic history"
   devices: {identify: boolean};              // off by default: work out what each machine is from its
                                              // request for an address and its Bonjour and UPnP
                                              // announcements, which the firewall then lets in from

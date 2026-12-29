@@ -71,6 +71,7 @@ pub fn validate(resolved: &Resolved) -> Vec<Issue> {
     ids(cfg, &zone_names, &mut r);
     samba(cfg, &zones, &mut r);
     media(cfg, &zones, &mut r);
+    traffic(cfg, &zones, &mut r);
     on_this_system(resolved, &mut r);
     ddns(resolved, &zones, &mut r);
     portal(cfg, &zones, &mut r);
@@ -648,6 +649,26 @@ fn on_this_system(resolved: &Resolved, r: &mut Report) {
                 r.warn(format!("media.folders[{i}].path"), "Arch's media server is kept out of home directories, so it will find nothing in this folder. Use one outside /home, such as a folder on an attached drive.");
             }
         }
+    }
+}
+
+fn traffic(cfg: &Config, zones: &[Zone], r: &mut Report) {
+    let t = &cfg.traffic;
+    for (i, z) in t.networks.iter().enumerate() {
+        match zones.iter().find(|x| &x.name == z) {
+            None => r.error(format!("traffic.networks[{i}]"), format!("Unknown network {z}.")),
+            Some(x) if x.kind == ZoneKind::Wan => r.error(format!("traffic.networks[{i}]"), "Connections are recorded for the machines of local networks, not for a WAN network."),
+            _ => {}
+        }
+    }
+    if t.days == 0 || t.days > TRAFFIC_MAX_DAYS {
+        r.error("traffic.days", format!("Keep connections for between 1 and {TRAFFIC_MAX_DAYS} days."));
+    }
+    if !(TRAFFIC_MIN_MEMORY_MB..=TRAFFIC_MAX_MEMORY_MB).contains(&t.memory_mb) {
+        r.error("traffic.memoryMb", format!("Give the history between {TRAFFIC_MIN_MEMORY_MB} and {TRAFFIC_MAX_MEMORY_MB} megabytes of memory."));
+    }
+    if t.enabled && !cfg.dns.query_log {
+        r.warn("traffic.enabled", "The DNS query log is switched off, so connections will be shown by address only: the names of sites come from what machines look up.");
     }
 }
 

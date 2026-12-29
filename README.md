@@ -417,6 +417,71 @@ machine which stops answering stays listed, that exactly the usual web ports
 are tried and the open ones reported, and that nothing leaves on the upstream
 port; it runs on every push and before every release.
 
+## Traffic history
+
+**Traffic** keeps a history of the connections that pass through the router
+and answers questions about it: which machines talked to which countries,
+sites and companies, when, and how much. Pick a span (an hour, a day, a week,
+a month); click a country, a site, a company or a machine to see only that;
+type part of a site's name to search. Below the lists is every single
+connection, newest first, with the machine, the name it asked for, the
+address, what the port is usually for, the bytes each way and how long it
+lasted. Connections still open are shown as open.
+
+It is off by default, because it is a record of what everyone on the network
+does online. Switch it on for all local networks or only some, say how many
+days to keep (30) and how much memory it may use (1 GB holds about ten
+million connections; when it is full the oldest make room). It stays on the
+router: nothing is sent anywhere.
+
+No packet is copied or opened. The pieces come from what the router already
+does:
+
+* **Connections** from the firewall's own tracking (`conntrack`), with byte
+  counts. A connection is recorded when the kernel lets go of it, up to two
+  minutes after its last packet, so "lasted" runs a little long.
+* **Names** from the router's DNS server: its log says which machine asked
+  for which name and which addresses it was given, so a connection gets the
+  name its machine had in mind, not a guess from the address. The DNS query
+  log has to be on (it is by default).
+* **Machines** by hardware address, so a machine keeps its history when its
+  address changes. The names shown are the ones on the Devices list.
+  A machine that comes in over a WireGuard tunnel has no hardware address
+  there and is listed by its tunnel address.
+* **Countries and companies** from tables of address ranges that the router
+  downloads once a month from [DB-IP](https://db-ip.com) (their free "Lite"
+  tables, Creative Commons Attribution 4.0). Lookups happen on the router.
+
+What it cannot tell you:
+
+* **What was said.** Nearly everything is encrypted; only who, where, when
+  and how much is visible. Not the pages, not the addresses within a site.
+* **The name, sometimes.** A machine that looks names up somewhere else (its
+  own encrypted DNS) or is given an address directly shows by address only.
+  The page counts these.
+* **Where a server really is.** The country is where an address is
+  registered. A large network may register addresses in one country and use
+  them in another, and a site behind a delivery network shows as that
+  network's nearest machines. The company is often the better clue.
+* **What a machine's own VPN carries.** Only the VPN's server shows. Networks
+  sent through Tor show the destination the machine asked for, not how it
+  got there.
+
+The history is held in memory and written to `/var/lib/lignite/traffic`, one
+file of connections and one of names a day, readable by root only; a restart
+loses at most a few seconds. **Forget the history** deletes all of it. From a
+shell, `lignite traffic` prints the busiest machines, countries, sites and
+companies of the last day (`--hours N`, `--device X`, `--json`), and
+`sudo lignite traffic --tables` downloads the tables now.
+
+`tests/sandbox/traffic.sh` checks this against the kernel's own connection
+tracking, with real address translation between a machine and a server: that
+a connection out and one let in are recorded from the local machine's side
+with name, country, company and bytes, that what goes to the router itself is
+left out, that the history survives on disk and is gone when cleared, and
+that switching it off stops it. It runs on every push and before every
+release.
+
 ## Media server
 
 **File sharing → Media server** runs MiniDLNA (Debian's `minidlna` package,
@@ -843,6 +908,8 @@ lignite apply [FILE]           activate, then wait for confirmation
 lignite confirm | rollback
 lignite update [--check]       update Lignite itself, or only look for a newer release
 lignite os [check|upgrade]     the operating system underneath, and its package updates
+lignite traffic [--hours N] [--device X]
+                               the history of connections: busiest machines, countries, sites
 lignite passwd                 set the console password
 lignite blocklists             download the DNS blocklists now
 lignite smb-user add NAME      create a file-sharing account

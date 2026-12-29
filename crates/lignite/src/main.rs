@@ -40,6 +40,7 @@ mod s3;
 mod shares;
 mod sys;
 mod telemetry;
+mod traffic;
 mod update;
 mod vpn;
 
@@ -225,6 +226,22 @@ enum Command {
         /// What the DHCP server passes: the action, hardware address, address and name.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// The history of connections through the router: the busiest machines,
+    /// countries, sites and companies over the last hours.
+    Traffic {
+        /// How many hours back to look.
+        #[arg(long, default_value_t = 24)]
+        hours: u32,
+        /// Only this machine: its hardware address or its address.
+        #[arg(long)]
+        device: Option<String>,
+        /// Download the tables of countries and companies now.
+        #[arg(long)]
+        tables: bool,
+        /// Print everything as JSON, as the console gets it.
+        #[arg(long)]
+        json: bool,
     },
     /// The sockets on the router's case: USB, network and video, what is
     /// plugged into each and how fast it can go.
@@ -641,6 +658,54 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !plugins::os::run_job(&sys, &kind) {
                 bail!("the package manager did not finish; see {}", plugins::os::LOG);
+            }
+            Ok(())
+        }
+        Command::Traffic { hours, device, tables, json } => {
+            if tables {
+                require_root(&sys)?;
+                err!("Downloading the tables of countries and companies from db-ip.com");
+                let meta = traffic::geo::refresh(&sys);
+                if let Some(problem) = meta.error {
+                    bail!("the tables could not be downloaded: {problem}");
+                }
+                err!("The tables of {} are in place.", meta.month.unwrap_or_default());
+            }
+            // The daemon holds the history in memory; this reads what it has written to disk, which is at most a few seconds behind.
+            let cfg = apply::load_config(&sys)?;
+            let time = sys::now();
+            let state = traffic::State::from_disk(&sys, &cfg, time);
+            let question = traffic::Query { from: (time as u32).saturating_sub(hours.saturating_mul(3600)), to: time as u32, device: device.unwrap_or_default(), ..Default::default() };
+            let answer = state.ask(&question, time + 3600);
+            if json {
+                out!("{}", serde_json::to_string_pretty(&answer)?);
+                return Ok(());
+            }
+            let size = |bytes: u64| match bytes {
+                b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+                b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+                b if b >= 1 << 10 => format!("{:.1} kB", b as f64 / 1024.0),
+                b => format!("{b} B"),
+            };
+            out!("Recording:    {}", if cfg.traffic.enabled { "on" } else { "off (switch it on under Traffic in the console)" });
+            out!("Last {hours} h:    {} connections, {} sent, {} received", answer.connections, size(answer.bytes_out), size(answer.bytes_in));
+            let list = |title: &str, rows: &[traffic::Top], blank: &str| {
+                if rows.is_empty() {
+                    return;
+                }
+                out!("\n{title}");
+                for t in rows {
+                    let name = if t.key.is_empty() { blank.to_string() } else { t.key.clone() };
+                    let name = match &t.label { Some(l) => format!("{name}  {l}"), None => name };
+                    out!("  {:<44} {:>8} conn.  {:>10} sent  {:>10} received", name.chars().take(44).collect::<String>(), t.connections, size(t.bytes_out), size(t.bytes_in));
+                }
+            };
+            list("Machines", &answer.devices, "unknown");
+            list("Countries", &answer.countries, "unknown");
+            list("Sites", &answer.sites, "unknown");
+            list("Companies (network number and holder)", &answer.owners, "unknown");
+            if answer.unnamed > 0 {
+                out!("\n{} connections went to addresses no machine looked up a name for.", answer.unnamed);
             }
             Ok(())
         }

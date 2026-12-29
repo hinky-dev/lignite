@@ -82,6 +82,12 @@ pub fn render(resolved: &Resolved, rt: &Runtime) -> String {
     if offload {
         o.push_str("\tflowtable ft {\n\t\thook ingress priority filter\n");
         let _ = writeln!(o, "\t\tdevices = {}", quoted_set(&rt.flow_devices));
+        if cfg.traffic.enabled {
+            // Packets on the fast path skip the connection tracking that counts
+            // bytes. With this they are counted all the same, which the history
+            // of connections needs.
+            o.push_str("\t\tcounter\n");
+        }
         o.push_str("\t}\n\n");
     }
 
@@ -439,7 +445,10 @@ mod tests {
             flow_devices: vec!["enp1s0f0".into(), "enp1s0f1".into()],
             portal_sessions: vec![("192.168.20.50".parse().unwrap(), 600)] };
         let text = render(&c, &rt);
-        assert!(text.contains("devices = { \"enp1s0f0\", \"enp1s0f1\" }"));
+        assert!(text.contains("devices = { \"enp1s0f0\", \"enp1s0f1\" }\n\t}"), "the fast path counts nothing unless the history of connections is on");
+        let mut counted = c.clone();
+        counted.traffic.enabled = true;
+        assert_eq!(render(&counted, &rt), text.replace("devices = { \"enp1s0f0\", \"enp1s0f1\" }\n\t}", "devices = { \"enp1s0f0\", \"enp1s0f1\" }\n\t\tcounter\n\t}"), "with it on, only that changes");
         assert!(text.contains("elements = { 192.168.20.50 timeout 600s }"));
         assert!(text.contains("redirect to :8480"));
         assert!(text.contains("th dport 53 redirect to :53"));

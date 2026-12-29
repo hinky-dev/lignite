@@ -60,6 +60,7 @@ pub const TOPICS: &[(&str, u64)] = &[
     // The kernel says when something is plugged in or pulled out; a link
     // coming up on a network socket is not such an event, hence the timer.
     ("systemPorts", 5),
+    ("trafficStatus", 5),
     // Poked at every step of an update; the page counts the seconds itself.
     ("updateProgress", 10),
 ];

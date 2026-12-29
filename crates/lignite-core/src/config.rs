@@ -43,6 +43,7 @@ pub struct Config {
     pub ipv6: Ipv6,
     pub ddns: Ddns,
     pub devices: Devices,
+    pub traffic: Traffic,
     /// Plugins by id: whether each is switched on, and its own settings.
     /// Only the plugin itself knows what its settings mean.
     pub plugins: BTreeMap<String, PluginState>,
@@ -78,6 +79,7 @@ struct ConfigWire {
     ipv6: Ipv6,
     ddns: Ddns,
     devices: Devices,
+    traffic: Traffic,
     plugins: BTreeMap<String, PluginState>,
     tor: Option<Value>,
 }
@@ -101,6 +103,7 @@ impl Default for ConfigWire {
             ipv6: c.ipv6,
             ddns: c.ddns,
             devices: c.devices,
+            traffic: c.traffic,
             plugins: c.plugins,
             tor: None,
         }
@@ -138,6 +141,7 @@ impl From<ConfigWire> for Config {
             ipv6: w.ipv6,
             ddns: w.ddns,
             devices: w.devices,
+            traffic: w.traffic,
             plugins,
         }
     }
@@ -161,6 +165,7 @@ impl Default for Config {
             ipv6: Ipv6::default(),
             ddns: Ddns::default(),
             devices: Devices::default(),
+            traffic: Traffic::default(),
             plugins: BTreeMap::new(),
         }
     }
@@ -637,6 +642,33 @@ pub struct Devices {
     /// announces on the network (Bonjour, UPnP). Nothing is probed. Off by
     /// default, because the router has to let those announcements in.
     pub identify: bool,
+}
+
+/// A history of the connections that pass through the router: which machine
+/// talked to which address, when, and how much. Kept on the router only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Traffic {
+    /// Off by default: this is a record of what everyone on the network
+    /// connects to.
+    pub enabled: bool,
+    /// The local networks whose machines are recorded. Empty: all of them.
+    pub networks: Vec<String>,
+    /// Connections older than this many days are forgotten.
+    pub days: u32,
+    /// The most memory the history may take, in megabytes. When it is full
+    /// the oldest connections make room, whatever their age.
+    pub memory_mb: u32,
+}
+
+pub const TRAFFIC_MAX_DAYS: u32 = 3650;
+pub const TRAFFIC_MIN_MEMORY_MB: u32 = 16;
+pub const TRAFFIC_MAX_MEMORY_MB: u32 = 65_536;
+
+impl Default for Traffic {
+    fn default() -> Self {
+        Self { enabled: false, networks: vec![], days: 30, memory_mb: 1024 }
+    }
 }
 
 /// A DLNA media server (MiniDLNA): televisions, consoles and players on the
