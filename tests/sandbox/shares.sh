@@ -38,7 +38,7 @@ skip() { echo "skipped: $1"; annotate error "shares sandbox" "skipped: $1"; [ "$
 PATH="$PATH:/usr/sbin:/sbin"
 if [ "${SANDBOX_STAGE:-}" != "inside" ]; then
   [ "$(id -u)" -eq 0 ] || skip "it needs root: Samba changes who it acts as, and accounts are made"
-  for tool in smbd smbclient smbpasswd testparm smbcontrol useradd groupadd getent ip python3 unshare setsid pkill; do command -v "$tool" >/dev/null || skip "$tool is not installed"; done
+  for tool in smbd smbclient smbpasswd pdbedit testparm smbcontrol useradd userdel groupadd getent ip python3 unshare setsid pkill; do command -v "$tool" >/dev/null || skip "$tool is not installed"; done
   # A network of its own, so the server's port is free whatever runs here.
   SANDBOX_STAGE=inside exec unshare -n bash "$0" "$LIGNITE"
 fi
@@ -46,8 +46,13 @@ fi
 WORK="$(mktemp -d /srv/lignite-shares.XXXXXX 2>/dev/null || mktemp -d)"; chmod 755 "$WORK"
 R="$WORK/root"; REPORT="$WORK/report.txt"; FAILED=0; SMBD=""
 PERSON=lgtshare
+# Someone Lignite makes from nothing, further down.
+MADE=lgtmade
 # Made up for this run.
 SECRET="pw-$(head -c 9 /dev/urandom | base64 | tr -d '/+=')"
+SECRET2="pw-$(head -c 9 /dev/urandom | base64 | tr -d '/+=')"
+SECRET3="pw-$(head -c 9 /dev/urandom | base64 | tr -d '/+=')"
+hide() { sed -e "s/$SECRET/(hidden)/g" -e "s/$SECRET2/(hidden)/g" -e "s/$SECRET3/(hidden)/g"; }
 # Owner numbers no account here has: one drive's, then another's.
 U1=54321; G1=54322; U2=54400; G2=54401
 install -m 0755 "$LIGNITE" "$WORK/lignite"; LIGNITE="$WORK/lignite"
@@ -57,14 +62,15 @@ cleanup() {
   # The report first: stopping the server is the one thing here that has
   # taken the script down with it.
   if [ -s "$REPORT" ]; then
-    annotate notice "shares sandbox results" "$(sed "s/$SECRET/(hidden)/g" "$REPORT" | head -c 3500)"
-    [ "$status" -ne 0 ] && annotate error "shares sandbox failures" "$(grep -E 'FAIL|rror' "$REPORT" | sed "s/$SECRET/(hidden)/g" || echo "exited with status $status before any check failed")"
-    [ "$status" -ne 0 ] && annotate error "shares sandbox details" "$(sed -n '/FAILURES above/,$p' "$REPORT" | sed "s/$SECRET/(hidden)/g" | head -c 3500)"
+    annotate notice "shares sandbox results" "$(hide < "$REPORT" | head -c 3500)"
+    annotate notice "shares sandbox results, the people" "$(sed -n '/^== people/,$p' "$REPORT" | hide | head -c 3500)"
+    [ "$status" -ne 0 ] && annotate error "shares sandbox failures" "$(grep -E 'FAIL|rror' "$REPORT" | hide || echo "exited with status $status before any check failed")"
+    [ "$status" -ne 0 ] && annotate error "shares sandbox details" "$(sed -n '/FAILURES above/,$p' "$REPORT" | hide | head -c 3500)"
   else
     annotate error "shares sandbox" "no results were produced (exit status $status)"
   fi
   [ -n "$SMBD" ] && { kill "$SMBD" 2>/dev/null; pkill -s "$SMBD" 2>/dev/null; }
-  for u in "$PERSON" "lignite-u$U1" "lignite-u$U2"; do getent passwd "$u" >/dev/null && userdel "$u" 2>/dev/null; done
+  for u in "$PERSON" "$MADE" "lignite-u$U1" "lignite-u$U2"; do getent passwd "$u" >/dev/null && userdel "$u" 2>/dev/null; done
   for g in "lignite-g$G1" "lignite-g$G2"; do getent group "$g" >/dev/null && groupdel "$g" 2>/dev/null; done
   rm -rf "$WORK"
   exit "$status"
@@ -82,6 +88,13 @@ smb() {
 }
 owner_is() { [ "$(stat -c '%u:%g' "$1")" = "$2" ]; }
 # says <python expression over the list of owners, `os`>
+# signs_in <user%password>: the server takes the name and password. Its own service, which every
+# account may connect to, is asked for nothing more than that.
+signs_in() { ( cd "$WORK/scratch" && timeout 20 smbclient '//127.0.0.1/IPC$' -U "$1" -s "$CONF" -c 'quit' ) > "$WORK/signin.txt" 2>&1 && ! grep -q "NT_STATUS_LOGON_FAILURE\|NT_STATUS_ACCESS_DENIED" "$WORK/signin.txt"; }
+# people <python expression over Lignite's list of people by name, `ps`>
+people() { lignite smb-user list --json --smb-conf "$CONF" 2>/dev/null | python3 -I -c 'import json,sys
+ps={p["name"]: p for p in json.load(sys.stdin)}
+sys.exit(0 if eval(sys.argv[1]) else 1)' "$1"; }
 says() { lignite share-owners --json 2>/dev/null | python3 -I -c 'import json,sys
 os={o["share"]: o for o in json.load(sys.stdin)}
 sys.exit(0 if eval(sys.argv[1]) else 1)' "$1"; }
@@ -137,7 +150,9 @@ sed -e "s|/var/lib/lignite|$R/var/lib/lignite|g" -e "s|path = /mnt/|path = $R/mn
 testparm -s "$CONF" > "$WORK/testparm.txt" 2>&1
 check "Samba accepts the settings, and reads the owner from the share's file" sh -c "sed -n '/^\[backups\]/,/^\[plain\]/p' '$WORK/testparm.txt' | grep -q 'force user = lignite-u$U1'"
 refute "the other share is given no owner" sh -c "sed -n '/^\[plain\]/,\$p' '$WORK/testparm.txt' | grep -q 'force user'"
-printf '%s\n%s\n' "$SECRET" "$SECRET" | smbpasswd -c "$CONF" -s -a "$PERSON" > "$WORK/smbpasswd.txt" 2>&1
+# The person gets their password from Lignite, as the console's People page and `lignite smb-user` give it.
+printf '%s\n' "$SECRET" | lignite smb-user add "$PERSON" --password-stdin --smb-conf "$CONF" > "$WORK/smbpasswd.txt" 2>&1
+check "Lignite gives the person a password for the shares" people "ps['$PERSON']['state']=='ok' and not ps['$PERSON']['made']"
 # In a session of its own, made here: when Samba stops it signals its whole
 # process group, which would otherwise be this script. Told not to make one
 # itself, which it cannot do once it leads a session.
@@ -183,12 +198,40 @@ reload
 smb backups "$PERSON%$SECRET" 'mkdir asroot' > "$WORK/write3.txt" 2>&1
 refute "so the person who signs in cannot write there" test -d "$R/mnt/drive/backups/asroot"
 
+echo "== people: made, given a new password and removed by Lignite"
+check "the person from before signs in" signs_in "$PERSON%$SECRET"
+refute "and not with a wrong password" signs_in "$PERSON%not-$SECRET"
+refute "there is no account for the next person yet" getent passwd "$MADE"
+printf '%s\n' "$SECRET2" | lignite smb-user add "$MADE" --password-stdin --smb-conf "$CONF" > "$WORK/made.txt" 2>&1
+check "adding someone new makes their account" sh -c "getent passwd '$MADE' | grep -q ':Lignite file sharing:'"
+check "which cannot log in to the router" sh -c "getent passwd '$MADE' | grep -Eq ':(/usr)?/sbin/nologin\$'"
+check "Lignite lists them, and knows it made the account" people "ps['$MADE']['state']=='ok' and ps['$MADE']['made'] and len(ps)==2"
+check "they sign in with the password given" signs_in "$MADE%$SECRET2"
+refute "and with no other" signs_in "$MADE%$SECRET"
+refute "a second person of the same name is refused" sh -c "printf '%s\n' '$SECRET2' | '$LIGNITE' --root '$R' smb-user add '$MADE' --password-stdin --smb-conf '$CONF'"
+refute "so is a password that is too short" sh -c "printf 'short\n' | '$LIGNITE' --root '$R' smb-user add lgtother --password-stdin --smb-conf '$CONF'"
+refute "and a name that is no account name" sh -c "printf '%s\n' '$SECRET2' | '$LIGNITE' --root '$R' smb-user add 'Not A Name' --password-stdin --smb-conf '$CONF'"
+refute "an account the system uses cannot be made a person" sh -c "printf '%s\n' '$SECRET2' | '$LIGNITE' --root '$R' smb-user add daemon --password-stdin --smb-conf '$CONF'"
+refute "none of that left an account behind" getent passwd lgtother
+printf '%s\n' "$SECRET3" | lignite smb-user password "$MADE" --password-stdin --smb-conf "$CONF" > "$WORK/changed.txt" 2>&1
+check "a new password works" signs_in "$MADE%$SECRET3"
+refute "and the old one no longer does" signs_in "$MADE%$SECRET2"
+check "Lignite's own file holds no password" sh -c "[ -s '$R/var/lib/lignite/people.json' ] && ! grep -q -e '$SECRET' -e '$SECRET2' -e '$SECRET3' '$R/var/lib/lignite/people.json'"
+check "and only root can read it" sh -c "[ \"\$(stat -c '%a' '$R/var/lib/lignite/people.json')\" = 600 ]"
+lignite smb-user remove "$MADE" --smb-conf "$CONF" > "$WORK/removed.txt" 2>&1
+refute "someone who was removed cannot sign in" signs_in "$MADE%$SECRET3"
+refute "the account made for them is gone" getent passwd "$MADE"
+lignite smb-user remove "$PERSON" --smb-conf "$CONF" >> "$WORK/removed.txt" 2>&1
+refute "the first person can no longer sign in either" signs_in "$PERSON%$SECRET"
+check "but their account, which was there before, stays" getent passwd "$PERSON"
+check "nobody is left on the list" people "len(ps)==0"
+
 echo
 if [ "$FAILED" -eq 0 ]; then
   echo "shares sandbox: all checks passed"
 else
   echo "shares sandbox: FAILURES above"
-  for f in apply refresh read write write2 write3 smbpasswd; do echo "--- $f:"; tail -n 8 "$WORK/$f.txt" 2>/dev/null; done
+  for f in apply refresh read write write2 write3 smbpasswd made changed removed signin; do echo "--- $f:"; tail -n 8 "$WORK/$f.txt" 2>/dev/null | hide; done
   echo "--- the share's file:"; cat "$R/var/lib/lignite/samba/owner-backups.conf" 2>/dev/null
   echo "--- the settings Samba read:"; sed -n '/^\[backups\]/,$p' "$WORK/testparm.txt" 2>/dev/null | head -n 24
   echo "--- the folders:"; ls -lnR "$R/mnt/drive" 2>/dev/null | head -n 30

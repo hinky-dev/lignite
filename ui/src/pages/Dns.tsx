@@ -1,21 +1,26 @@
 import { createSignal, For, Index, Show } from 'solid-js';
 import { Plus, RefreshCw, X } from 'lucide-solid';
 import { api, type Counted } from '../api';
+import { RuleLink, type Subject } from '../QuickRule';
+import { siteOf } from '../quickrule';
 import { applied, cfg, message, toast, update } from '../store';
 import { entryProblem, hostResult, newId, providers, secretProblem, splitNames, type DdnsEntry, type DdnsProvider } from '../ddns';
 import { clock, count, dateTime, percent } from '../format';
 import { validIPv4 } from '../topology';
 import { Modal, Setting, StringList, Toggle, useLive, validDomain } from '../ui';
 
+/** What a rule could be made from: an address for a client the log names by address, a name for anything else. */
+const subjectOf = (text: string, kind: 'client' | 'name', refused = false): Subject => (kind === 'client' ? { address: text, direction: 'from' } : { name: text, site: siteOf(text), refused });
+
 const domainCheck = (value: string) => (validDomain(value) ? '' : 'Enter a domain name such as ads.example.com.');
 
-function TopList(props: { title: string; items: Counted[]; empty: string }) {
+function TopList(props: { title: string; items: Counted[]; empty: string; kind: 'client' | 'name'; refused?: boolean }) {
   const max = () => Math.max(1, ...props.items.map(i => i.count));
   return (
     <div class="top-list">
       <span class="eyebrow">{props.title}</span>
       <For each={props.items.slice(0, 8)}>
-        {item => <div class="top-row"><code title={item.name}>{item.name}</code><span class="bar"><i style={{ width: `${(item.count / max()) * 100}%` }} /></span><b>{count(item.count)}</b></div>}
+        {item => <div class="top-row"><code title={item.name}>{item.name}</code><span class="bar"><i style={{ width: `${(item.count / max()) * 100}%` }} /></span><b>{count(item.count)}</b><RuleLink subject={subjectOf(item.name, props.kind, props.refused)} /></div>}
       </For>
       <Show when={!props.items.length}><span class="muted-note">{props.empty}</span></Show>
     </div>
@@ -235,9 +240,9 @@ export default function Dns() {
         <section class="surface">
           <div class="section-title"><h2>Top activity</h2><span class="tiny-tag">SINCE START</span></div>
           <div class="top-grid">
-            <TopList title="MOST BLOCKED" items={stats.data()?.topBlocked || []} empty="Nothing blocked yet." />
-            <TopList title="MOST QUERIED" items={stats.data()?.topDomains || []} empty="No queries seen yet." />
-            <TopList title="BUSIEST CLIENTS" items={stats.data()?.topClients || []} empty="No clients seen yet." />
+            <TopList title="MOST BLOCKED" kind="name" refused items={stats.data()?.topBlocked || []} empty="Nothing blocked yet." />
+            <TopList title="MOST QUERIED" kind="name" items={stats.data()?.topDomains || []} empty="No queries seen yet." />
+            <TopList title="BUSIEST CLIENTS" kind="client" items={stats.data()?.topClients || []} empty="No clients seen yet." />
           </div>
         </section>
       </div>
@@ -249,7 +254,7 @@ export default function Dns() {
             <thead><tr><th>TIME</th><th>CLIENT</th><th>DOMAIN</th><th>RESULT</th></tr></thead>
             <tbody>
               <For each={[...(stats.data()?.recent || [])].sort((a, b) => b.time - a.time).slice(0, 100)}>
-                {q => <tr><td><code>{clock(q.time)}</code></td><td><code>{q.client}</code></td><td>{q.domain}</td><td><span class={`action-badge ${q.blocked ? 'block' : 'allow'}`}>{q.blocked ? 'Blocked' : 'Answered'}</span></td></tr>}
+                {q => <tr><td><code>{clock(q.time)}</code></td><td><code>{q.client}</code><RuleLink subject={subjectOf(q.client, 'client')} /></td><td>{q.domain}<RuleLink subject={subjectOf(q.domain, 'name', q.blocked)} /></td><td><span class={`action-badge ${q.blocked ? 'block' : 'allow'}`}>{q.blocked ? 'Blocked' : 'Answered'}</span></td></tr>}
               </For>
             </tbody>
           </table>

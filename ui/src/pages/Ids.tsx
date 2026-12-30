@@ -3,6 +3,8 @@ import { api } from '../api';
 import { cfg, update, zones } from '../store';
 import { clock } from '../format';
 import { Setting, StringList, Toggle, useLive, ZoneChecks } from '../ui';
+import { RuleLink } from '../QuickRule';
+import { serviceOf } from '../quickrule';
 
 const expression = (value: string) => (/^[A-Za-z0-9:._*\-\/ ]{1,120}$/.test(value) ? '' : 'Use a suricata-update match such as group:emerging-malware.rules or a rule id.');
 
@@ -51,8 +53,8 @@ export default function Ids() {
                     <td><span class="zone-chip" classList={{ 'sev-high': a.severity <= 1 }}>{severity(a.severity)}</span></td>
                     <td><span class="rule-name plain">{a.signature}</span><small class="host-address">{a.category}</small></td>
                     <td>{a.network ? <span class="zone-chip">{a.network}</span> : <span class="muted-note">—</span>}</td>
-                    <td><code>{a.source}</code></td>
-                    <td><code>{a.destination}</code></td>
+                    <td><code>{a.source}</code><RuleLink subject={{ address: a.sourceAddress, peer: { address: a.destinationAddress }, service: serviceOf(a.protocol, a.destinationPort), direction: 'from' }} /></td>
+                    <td><code>{a.destination}</code><RuleLink subject={{ address: a.destinationAddress, peer: { address: a.sourceAddress }, service: serviceOf(a.protocol, a.destinationPort), direction: 'to' }} /></td>
                     <td>{a.protocol}</td>
                     <td><span class={`action-badge ${/block|drop|reject/i.test(a.action) ? 'block' : 'allow'}`}>{/block|drop|reject/i.test(a.action) ? 'Dropped' : 'Alert only'}</span></td>
                   </tr>

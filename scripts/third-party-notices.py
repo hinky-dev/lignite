@@ -103,7 +103,10 @@ def main():
                 bare.append(label)
             for file_name, text in files:
                 key = hashlib.sha256(re.sub(r"\s+", " ", text).encode()).hexdigest()
-                groups.setdefault(key, (file_name, text, []))[2].append(label)
+                # A package that ships the same text under two names is still one component.
+                labels = groups.setdefault(key, (file_name, text, []))[2]
+                if label not in labels:
+                    labels.append(label)
     rule = "=" * 78
     out = [
         "Lignite: notices for the software built into it",

@@ -374,8 +374,8 @@ fn rules(cfg: &Config, zones: &[Zone], r: &mut Report) {
             ("destination", &rule.destination_address, &rule.destination_host),
         ] {
             if let Some(a) = addr {
-                if parse_ipv4_or_cidr(a).is_none() {
-                    r.error(format!("{p}.{side}Address"), "Address must be IPv4 or IPv4 CIDR.");
+                if parse_ipv4_or_cidr(a).is_none() && parse_ipv6_or_cidr(a).is_none() {
+                    r.error(format!("{p}.{side}Address"), "Address must be an IPv4 or IPv6 address, or a network in CIDR form.");
                 }
             }
             if let Some(id) = host {
@@ -387,6 +387,11 @@ fn rules(cfg: &Config, zones: &[Zone], r: &mut Report) {
                         }
                     }
                 }
+            }
+        }
+        if let (Some(a), Some(b)) = (&rule.source_address, &rule.destination_address) {
+            if is_ipv6(a) != is_ipv6(b) {
+                r.error(format!("{p}.destinationAddress"), "One address is IPv4 and the other IPv6, so no connection can match both.");
             }
         }
         let ports = Ports::parse(&rule.port);
@@ -410,6 +415,9 @@ fn rules(cfg: &Config, zones: &[Zone], r: &mut Report) {
             }
             if !rule.destination_address.as_deref().is_some_and(|a| parse_ipv4(a).is_some()) {
                 r.error(&np, "A port forward needs a single destination host address.");
+            }
+            if rule.source_address.as_deref().is_some_and(is_ipv6) {
+                r.error(format!("{p}.sourceAddress"), "A port forward is for IPv4, so its source address must be an IPv4 one.");
             }
             if !matches!(ports, Some(Ports::Single(_))) {
                 r.error(format!("{p}.port"), "A port forward needs a single internal port.");
@@ -828,6 +836,7 @@ fn ipv6(resolved: &Resolved, zones: &[Zone], r: &mut Report) {
     let takes = |name: &str| name == ANY || takers.contains(&name);
     for (i, rule) in cfg.rules.iter().enumerate().filter(|(_, rule)| rule.enabled) {
         let by_address = rule.source_address.is_some() || rule.destination_address.is_some();
+        let by_ipv4 = [&rule.source_address, &rule.destination_address].into_iter().flatten().any(|a| !is_ipv6(a));
         let from_outside = rule.source == ANY || kind(&rule.source) == Some(ZoneKind::Wan);
         if rule.action == Action::Allow && !by_address && from_outside && takes(&rule.destination) && !takers.is_empty() {
             r.warn(
@@ -835,7 +844,7 @@ fn ipv6(resolved: &Resolved, zones: &[Zone], r: &mut Report) {
                 format!("With IPv6 on, rule \"{}\" lets the internet open connections to devices on {}: they have public IPv6 addresses, with no address translation in front of them.", rule.name, if rule.destination == ANY { "every local network".to_string() } else { rule.destination.clone() }),
             );
         }
-        if rule.action == Action::Block && by_address && (takes(&rule.source) || takes(&rule.destination)) && !takers.is_empty() {
+        if rule.action == Action::Block && by_ipv4 && (takes(&rule.source) || takes(&rule.destination)) && !takers.is_empty() {
             r.warn(
                 format!("rules[{i}]"),
                 format!("Rule \"{}\" blocks by IPv4 address. With IPv6 on it does not stop the same device's IPv6 traffic, which the rules after it decide.", rule.name),
@@ -1097,6 +1106,24 @@ mod tests {
         c.rules.last_mut().unwrap().source = ANY.into();
         c.rules.last_mut().unwrap().destination = ANY.into();
         assert!(warned(&c, "devices on every local network"));
+        c.rules.pop();
+
+        // A rule can name an IPv6 address, as long as both ends are of one kind and it is no port forward.
+        let mut six = inbound.clone();
+        six.id = "six".into();
+        six.name = "One address".into();
+        six.source = "LAN".into();
+        six.destination = "WAN".into();
+        six.action = Action::Block;
+        six.destination_address = Some("2001:db8::1".into());
+        c.rules.push(six.clone());
+        assert_eq!(errors(&c), Vec::<String>::new());
+        assert!(!warned(&c, "\"One address\" blocks by IPv4 address"), "an IPv6 address is not an IPv4 one");
+        c.rules.last_mut().unwrap().source_address = Some("192.168.10.102".into());
+        assert!(errors(&c).iter().any(|e| e.contains("One address is IPv4 and the other IPv6")), "{:?}", errors(&c));
+        c.rules.last_mut().unwrap().source_address = None;
+        c.rules.last_mut().unwrap().destination_address = Some("2001:db8::1/129".into());
+        assert!(errors(&c).iter().any(|e| e.contains("Address must be an IPv4 or IPv6 address")), "{:?}", errors(&c));
         c.rules.pop();
 
         // A block by IPv4 address no longer covers everything that device sends.

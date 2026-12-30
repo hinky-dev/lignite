@@ -11,6 +11,8 @@
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
+    "@dicebear/core": "11.2.1",
+    "@dicebear/styles": "11.2.1",
     "@fontsource-variable/dm-sans": "^5.3.1",
     "@fontsource-variable/manrope": "^5.3.2",
     "lucide-solid": "^0.468.0",

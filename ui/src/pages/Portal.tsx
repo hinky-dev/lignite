@@ -3,6 +3,7 @@ import { api } from '../api';
 import { cfg, message, toast, update, zones } from '../store';
 import { duration } from '../format';
 import { Toggle, useLive, ZoneChecks } from '../ui';
+import { RuleLink } from '../QuickRule';
 
 export default function Portal() {
   const sessions = useLive('portalSessions');
@@ -43,7 +44,7 @@ export default function Portal() {
             <thead><tr><th>DEVICE ADDRESS</th><th>TIME LEFT</th><th /></tr></thead>
             <tbody>
               <For each={sessions.data()?.sessions || []}>
-                {s => <tr><td><code>{s.address}</code></td><td>{duration(s.secondsLeft)}</td><td><button class="text-button" disabled={busy() === s.address} onClick={() => revoke(s.address)}>{busy() === s.address ? 'Revoking…' : 'Revoke'}</button></td></tr>}
+                {s => <tr><td><code>{s.address}</code><RuleLink subject={{ address: s.address, direction: 'from' }} /></td><td>{duration(s.secondsLeft)}</td><td><button class="text-button" disabled={busy() === s.address} onClick={() => revoke(s.address)}>{busy() === s.address ? 'Revoking…' : 'Revoke'}</button></td></tr>}
               </For>
             </tbody>
           </table>

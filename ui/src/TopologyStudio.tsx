@@ -5,6 +5,7 @@ import DropRuleModal from './DropRuleModal';
 import { dragPointer, endpoint, ruleFromConnection, validIPv4, validPort, validPortSpec, validMac, type Host, type ZoneInfo } from './topology';
 import { adoptEndpoints, nodeStatus, type MapNode } from './map';
 import { covers, shadowed, type Rule } from './policy';
+import { addressFamily } from './quickrule';
 
 export default function TopologyStudio(props: {
   zones: ZoneInfo[];
@@ -66,10 +67,19 @@ export default function TopologyStudio(props: {
     setFeedback('');
   }
   function update(p: Partial<Rule>) { setDraft({ ...draft()!, ...p }); setError(''); setFeedback(''); }
+  /** An address typed for a side that is a whole network narrows the rule to it. Emptied, the rule is about the whole network again. */
+  function narrow(side: 'source' | 'destination', value: string) {
+    const next = { ...draft()! };
+    if (value.trim()) next[`${side}Address`] = value.trim(); else delete next[`${side}Address`];
+    if (side === 'destination' && !value.trim()) next.nat = undefined;
+    setDraft(next); setError(''); setFeedback('');
+  }
   const natAllowed = (r: Rule) => outside(r.source) && !outside(r.destination) && r.destination !== 'Any' && !!r.destinationAddress && r.action === 'Allow' && ['TCP', 'UDP'].includes(r.protocol);
   function validate(r: Rule) {
     if (!r.name.trim()) return 'Give this connection a name.';
     if (!validPortSpec(r.port)) return 'Port must be Any, a port from 1–65535, or a range such as 8000-8100.';
+    for (const a of [r.sourceAddress, r.destinationAddress]) if (a && !addressFamily(a)) return `${a} is not an address. Use an IPv4 or IPv6 address, or a network such as 203.0.113.0/24.`;
+    if (r.sourceAddress && r.destinationAddress && addressFamily(r.sourceAddress) !== addressFamily(r.destinationAddress)) return 'One address is IPv4 and the other IPv6, and no connection has one of each.';
     if (r.nat && (!natAllowed(r) || (r.nat.publicAddress !== 'Any' && !validIPv4(r.nat.publicAddress)) || !validPort(r.nat.publicPort) || !validPort(r.port)))
       return 'Port forwarding needs an outside (WAN) source, an internal host, TCP or UDP, Allow, a public address of Any or an IPv4 address, and single numeric public and internal ports.';
     return '';
@@ -209,8 +219,10 @@ export default function TopologyStudio(props: {
                 <form onSubmit={e => { e.preventDefault(); commit(); }}>
                   <label class="inspector-label">Connection name<input required maxlength={100} value={r().name} onInput={e => update({ name: e.currentTarget.value })} /></label>
                   <label class="inspector-label">From<select value={sourceId(r())} onChange={e => updateEndpoint('source', e.currentTarget.value)}><For each={options()}>{o => <option value={o.id}>{o.name}</option>}</For></select></label>
+                  <Show when={!r().sourceHost}><label class="inspector-label narrow-address">Only this address there <span class="optional">optional</span><input placeholder="203.0.113.9, 2001:db8::/32" value={r().sourceAddress || ''} onInput={e => narrow('source', e.currentTarget.value)} /></label></Show>
                   <div class="direction-label"><ArrowRight size={14} /> Direction of initiated traffic</div>
                   <label class="inspector-label">To<select value={destinationId(r())} onChange={e => updateEndpoint('destination', e.currentTarget.value)}><For each={options()}>{o => <option value={o.id}>{o.name}</option>}</For></select></label>
+                  <Show when={!r().destinationHost}><label class="inspector-label narrow-address">Only this address there <span class="optional">optional</span><input placeholder="203.0.113.9, 2001:db8::/32" value={r().destinationAddress || ''} onInput={e => narrow('destination', e.currentTarget.value)} /></label></Show>
                   <div class="form-grid">
                     <label class="inspector-label">Protocol<select value={r().protocol} onChange={e => update({ protocol: e.currentTarget.value as Rule['protocol'], port: ['Any', 'ICMP'].includes(e.currentTarget.value) ? 'Any' : r().port, nat: ['Any', 'ICMP'].includes(e.currentTarget.value) ? undefined : r().nat })}><option>TCP</option><option>UDP</option><option>ICMP</option><option>Any</option></select></label>
                     <label class="inspector-label">Internal port<input required disabled={['Any', 'ICMP'].includes(r().protocol)} value={r().port} placeholder="443, 8000-8100 or Any" onInput={e => update({ port: e.currentTarget.value })} /></label>

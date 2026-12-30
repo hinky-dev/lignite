@@ -357,10 +357,65 @@ enum S3Key {
 
 #[derive(Subcommand)]
 enum SmbUser {
+    /// List the accounts that can sign in to the file shares.
+    List {
+        /// Print the list as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        samba: SambaConf,
+    },
     /// Create the account if needed and set its password.
-    Add { name: String },
-    /// Remove the account's file-sharing access.
-    Remove { name: String },
+    Add {
+        name: String,
+        #[command(flatten)]
+        password: PasswordFrom,
+        #[command(flatten)]
+        samba: SambaConf,
+    },
+    /// Set a new password for an account.
+    Password {
+        name: String,
+        #[command(flatten)]
+        password: PasswordFrom,
+        #[command(flatten)]
+        samba: SambaConf,
+    },
+    /// Remove the account's file-sharing access, and the account itself if Lignite made it.
+    Remove {
+        name: String,
+        #[command(flatten)]
+        samba: SambaConf,
+    },
+}
+
+#[derive(clap::Args)]
+struct PasswordFrom {
+    /// Read the password from standard input (one line) instead of asking for it.
+    #[arg(long)]
+    password_stdin: bool,
+}
+
+impl PasswordFrom {
+    fn read(&self, name: &str) -> Result<String> {
+        if self.password_stdin {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            return Ok(line.trim_end_matches(['\n', '\r']).to_string());
+        }
+        let first = rpassword::prompt_password(format!("Password for {name}: "))?;
+        if first != rpassword::prompt_password("Repeat: ")? {
+            bail!("the two did not match");
+        }
+        Ok(first)
+    }
+}
+
+#[derive(clap::Args)]
+struct SambaConf {
+    /// Use this Samba settings file instead of the system's. For tests.
+    #[arg(long, hide = true, value_name = "FILE")]
+    smb_conf: Option<String>,
 }
 
 fn main() {
@@ -1072,29 +1127,33 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::SmbUser { action } => {
             require_root(&sys)?;
-            let (SmbUser::Add { name } | SmbUser::Remove { name }) = &action;
-            if !lignite_core::net::valid_user(name) {
-                bail!("not a valid account name");
-            }
+            use plugins::people::Samba;
+            let fail = |e: String| anyhow!(e);
             match action {
-                SmbUser::Add { name } => {
-                    if !sys.run("id", &["-u", &name]).ok {
-                        let out = sys.run("useradd", &["--no-create-home", "--shell", "/usr/sbin/nologin", &name]);
-                        if !out.ok {
-                            bail!("could not create the account: {}", out.reason());
+                SmbUser::List { json, samba } => {
+                    let people = Samba { sys: &sys, conf: samba.smb_conf.as_deref() }.list().map_err(fail)?;
+                    if json {
+                        out!("{}", serde_json::to_string_pretty(&people)?);
+                    } else if people.is_empty() {
+                        out!("Nobody yet. Add someone with: lignite smb-user add NAME");
+                    } else {
+                        for p in people {
+                            out!("{:<32}  {}", p.name, match p.state { "ok" => "can sign in", "disabled" => "switched off", _ => "has no password" });
                         }
                     }
-                    // smbpasswd asks for the password on the terminal itself.
-                    let status = std::process::Command::new("smbpasswd").args(["-a", &name]).status().context("running smbpasswd (is samba installed?)")?;
-                    if !status.success() {
-                        bail!("smbpasswd failed");
-                    }
                 }
-                SmbUser::Remove { name } => {
-                    let out = sys.run("smbpasswd", &["-x", &name]);
-                    if !out.ok {
-                        bail!("{}", out.reason());
-                    }
+                SmbUser::Add { name, password, samba } => {
+                    let secret = password.read(&name)?;
+                    Samba { sys: &sys, conf: samba.smb_conf.as_deref() }.add(&name, &secret, None).map_err(fail)?;
+                    out!("{name} can sign in to the file shares that name them, and to those open to any account.");
+                }
+                SmbUser::Password { name, password, samba } => {
+                    let secret = password.read(&name)?;
+                    Samba { sys: &sys, conf: samba.smb_conf.as_deref() }.password(&name, &secret).map_err(fail)?;
+                    out!("The password of {name} is changed.");
+                }
+                SmbUser::Remove { name, samba } => {
+                    Samba { sys: &sys, conf: samba.smb_conf.as_deref() }.remove(&name).map_err(fail)?;
                     out!("Removed file-sharing access for {name}.");
                 }
             }

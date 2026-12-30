@@ -271,7 +271,13 @@ async fn startup(app: &Arc<App>) -> Result<()> {
             // A share and a media folder on the demo's drive, so that mounting it shows what restarts.
             demo.samba.enabled = true;
             demo.samba.networks = vec!["LAN".into()];
-            demo.samba.shares = serde_json::from_value(json!([{ "name": "archive", "path": "/mnt/archive/shared", "comment": "", "readOnly": false, "guest": true, "users": [] }])).unwrap_or_default();
+            demo.samba.shares = serde_json::from_value(json!([
+                { "name": "archive", "path": "/mnt/archive/shared", "comment": "", "readOnly": false, "guest": true, "users": [] },
+                { "name": "household", "path": "/srv/household", "comment": "Papers and photos", "readOnly": false, "guest": false, "users": ["ada", "grace"] }
+            ]))
+            .unwrap_or_default();
+            // The people who sign in to that second share are the People plugin's, so it is on.
+            demo.plugins.insert(plugins::people::ID.into(), lignite_core::config::PluginState { enabled: true, settings: json!({}) });
             demo.media.enabled = true;
             demo.media.networks = vec!["LAN".into()];
             demo.media.folders = serde_json::from_value(json!([{ "path": "/mnt/archive/films", "kind": "video" }])).unwrap_or_default();

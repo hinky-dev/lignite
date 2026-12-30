@@ -191,7 +191,7 @@ navigation, in the place it names; one that is off takes no room there and
 runs nothing. Like every other change, switching one on or off is part of your
 draft and takes effect when you apply it.
 
-* **Two ship with Lignite:** Tor, and Operating system (below). A router that
+* **Three ship with Lignite:** Tor, Operating system and People (all below). A router that
   was already using Tor keeps using it after an update: the plugin is switched
   on for it.
 * **Anyone can write one.** A plugin is a folder under
@@ -211,6 +211,38 @@ draft and takes effect when you apply it.
 From the command line: `lignite plugins` lists them, `lignite plugins enable
 ID` and `lignite plugins disable ID` change the stored configuration, and
 `lignite apply` puts that into effect.
+
+## People
+
+**People** is a plugin that ships with Lignite: switch it on under System →
+Plugins and a **People** page appears under File sharing. It makes the
+accounts that sign in to the router's file shares, so nobody has to open a
+terminal on the router for it.
+
+* **Add a person** with a name and a password. Change a password or remove a
+  person from their card. All three happen at once, on the router: people are
+  not part of the draft, because a configuration never holds a password.
+* **Where a password goes.** From the console to the router over the console's
+  encrypted connection, then straight to Samba on the standard input of
+  `smbpasswd`. Samba keeps a scrambled form of it. Lignite keeps it nowhere:
+  not in the configuration, not in an export, not in a file or a log of its own.
+* **Each person has a picture**, drawn in the browser from their name by
+  [DiceBear](https://www.dicebear.com) in one of eight styles, all in the
+  public domain. Nothing is uploaded: the router remembers only the name of the
+  style. The pictures also show on the File sharing page, where a share's
+  editor offers the people to tick.
+* **What is made on the router.** Samba needs a system account of the same
+  name. If there is none, Lignite makes one that cannot log in to anything
+  and has no home folder, and removes it again when the person is removed.
+  An account that was already there is given access to the shares and is left
+  in place afterwards. Accounts the system itself uses cannot be made people.
+* **Which shares a person may open** is still set on each share. A share whose
+  list of accounts is empty is open to every person, so take care when
+  removing the last name from one.
+* It needs Samba, which the router installs when File sharing is first applied.
+
+The same from the command line, for a router without the plugin:
+`lignite smb-user list`, `add NAME`, `password NAME` and `remove NAME`.
 
 ## Operating system
 
@@ -661,6 +693,35 @@ with passwords switched off the server stops offering them while keys still
 log in.
 It runs on every push and before every release.
 
+## A rule from anything you see
+
+Wherever the console shows an address or a site's name, a small shield button
+beside it makes a rule about it: on the Traffic page (each connection, and the
+Sites and Machines lists), the intrusion alerts, the DNS query log and its top
+lists, the device list on Networks and the guest portal's sessions.
+
+* **For an address** it offers a firewall rule: block or allow, connections to
+  it or from it, and who is on the other side. That starts as the machine the
+  address was seen talking to, and can be widened to its network or to every
+  network. Where the place knows what the connection was for, the rule can be
+  kept to that one port.
+* **It goes where it works.** Rules are read from the top and the first match
+  decides, so a new block is put in front of the rule that would have let the
+  connection through, and the dialog says which rule that is. If an existing
+  rule already does all of it, it says so and adds nothing.
+* **For a name** it offers the DNS lists instead: always block (with every name
+  under it) or always allow, which is the way out for a name a block list
+  refuses by mistake. That is not a firewall rule and applies to every machine
+  that asks the router for names. A connection that has both an address and a
+  name offers both.
+* **Nothing changes until you apply.** The rule or the name is added to your
+  draft. "Add and fine-tune" opens it in the rule editor on the Firewall page.
+* **IPv6.** A rule can name an IPv6 address or network as well as an IPv4 one
+  (the rule editor has a field for it). A rule about an IPv6 address cannot
+  name one local machine, because the router knows machines by their IPv4
+  addresses; it covers the machine's network.
+* Connections that are open when a block is applied carry on until they end.
+
 ## Console extras
 
 * **Adding a network offers its internet rule.** A new local network can reach
@@ -934,7 +995,8 @@ lignite traffic [--hours N] [--device X]
                                the history of connections: busiest machines, countries, sites
 lignite passwd                 set the console password
 lignite blocklists             download the DNS blocklists now
-lignite smb-user add NAME      create a file-sharing account
+lignite smb-user list          the accounts that sign in to the file shares
+lignite smb-user add NAME      create one (also: password NAME, remove NAME)
 lignite s3-key set SHARE       store the access key of an S3-backed share
 lignite ddns status            what dynamic DNS last published for each name
 lignite ddns secret NAME       store (or --remove) the password or token of NAME's account
@@ -1013,7 +1075,13 @@ first boot there. Known gaps:
 * **Tor** has been tested against a stand-in, not by carrying real traffic
   through the Tor network from a router. Bridges and pluggable transports for
   censored networks are not configurable yet.
-* **Samba accounts** are created with `lignite smb-user`, not from the console.
+* **People** (accounts for the file shares) are made against a real Samba
+  server in the automated tests, not yet on a router. Switching an account
+  off without removing it is not offered.
+* **A rule made from an address** names that one address. A site that
+  answers from many addresses needs its name blocked instead, which the same
+  dialog offers; whole countries and companies cannot be blocked yet. A rule
+  about an IPv6 address covers a network, not one machine.
 * **S3 shares and discovery** have not run on a router. The mount is tested
   with real `rclone` against a stand-in, not against AWS and not through
   Samba; the discovery daemons' configuration is untested.

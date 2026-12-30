@@ -1,6 +1,6 @@
 import { render } from 'solid-js/web';
 import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, type JSX } from 'solid-js';
-import { Activity, ArrowUpRight, Blocks, Check, ChevronRight, CircleHelp, Cpu, Download, EyeOff, FolderOpen, Globe, HardDrive, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Network, Plus, Puzzle, RotateCcw, Settings, Shield, ShieldAlert, Sun, Terminal, TriangleAlert, VenetianMask, Wifi } from 'lucide-solid';
+import { Activity, ArrowUpRight, Blocks, Check, ChevronRight, CircleHelp, Cpu, Download, EyeOff, FolderOpen, Globe, HardDrive, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Network, Plus, Puzzle, RotateCcw, Settings, Shield, ShieldAlert, Sun, Terminal, TriangleAlert, Users, VenetianMask, Wifi } from 'lucide-solid';
 import { THEMES, themeName, type ThemeChoice } from './theme';
 import { api, ApiError, type Status } from './api';
 import { live } from './liveData';
@@ -26,6 +26,8 @@ import Portal from './pages/Portal';
 import System, { exportConfig } from './pages/System';
 import Tor from './pages/Tor';
 import Os from './pages/Os';
+import People from './pages/People';
+import QuickRuleDialog from './QuickRule';
 // Fonts are bundled so the console never calls out to the internet.
 import '@fontsource-variable/dm-sans';
 import '@fontsource-variable/manrope';
@@ -79,10 +81,11 @@ const pluginIcons: Record<string, () => JSX.Element> = {
   'key': () => <KeyRound size={18} />,
   'activity': () => <Activity size={18} />,
   'cpu': () => <Cpu size={18} />,
+  'users': () => <Users size={18} />,
 };
 
 /** Pages that ship inside the console for plugins that ship with Lignite. Any other plugin gets the plain page. */
-const pluginPages: Record<string, () => JSX.Element> = { tor: () => <Tor />, os: () => <Os /> };
+const pluginPages: Record<string, () => JSX.Element> = { tor: () => <Tor />, os: () => <Os />, people: () => <People /> };
 
 /** What each plugin asked of the firewall for this draft, in the router's words. */
 function PluginRequests() {
@@ -293,6 +296,7 @@ function Console() {
       <ApplyBar />
       <Simulator />
       <TraceResult />
+      <QuickRuleDialog />
       <Show when={reviewOpen()}><ReviewDialog /></Show>
       <Show when={confirming()}><ConfirmDialog /></Show>
       <Show when={help()}>

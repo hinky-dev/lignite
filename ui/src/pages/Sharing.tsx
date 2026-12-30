@@ -1,7 +1,9 @@
 import { createSignal, For, Index, Show } from 'solid-js';
 import { Cloud, Plus, RefreshCw, X } from 'lucide-solid';
 import { api, type S3Backing, type S3ShareStatus, type Share } from '../api';
-import { applied, cfg, message, toast, update, zones } from '../store';
+import { applied, cfg, message, plugins, setPage, pluginPage, toast, update, zones } from '../store';
+import Face from '../Face';
+import { strangers, toggleUser, type PeopleStatus, type Person } from '../people';
 import { folderProblem, folderStatus, kindLabels, serverState, type MediaKind } from '../media';
 import { bytes } from '../format';
 import { s3Policy } from '../s3';
@@ -21,6 +23,12 @@ export default function Sharing() {
   const media = () => cfg().media;
   const mediaLive = useLive('mediaStatus');
   const owners = useLive('shareOwners');
+  // The people who can sign in, when the People plugin is running: shares then offer them by face.
+  const pluginLive = useLive('pluginStatus');
+  const peopleOn = () => !!applied()?.plugins.people?.enabled;
+  const peopleKnown = (): Person[] | null => { const s = pluginLive.data()?.people as PeopleStatus | undefined; return peopleOn() && s && !s.error && s.ready ? s.people : null; };
+  const lookOf = (name: string) => peopleKnown()?.find(p => p.name === name)?.look;
+  const hasPeoplePlugin = () => plugins().some(p => p.id === 'people' && !p.problem);
   /** What to say under a share that acts as its folder's owner. */
   const ownerLine = (share: Share) => ownerNote(!!applied()?.samba.enabled && !!applied()?.samba.shares.some(a => a.name === share.name && a.asOwner && a.path === share.path), owners.data()?.owners.find(o => o.share === share.name));
   const [folder, setFolder] = createSignal<{ path: string; kind: MediaKind }>({ path: '', kind: 'all' });
@@ -126,7 +134,11 @@ export default function Sharing() {
           <Setting title="Show up in network browsers" note="Announces the file server on the chosen networks so it appears in Windows Explorer and macOS Finder without typing an address.">
             <Toggle label="Show up in network browsers" checked={samba().discovery} onChange={v => update(c => { c.samba.discovery = v; })} />
           </Setting>
-          <div class="config-info"><div><strong>Accounts are created on the router</strong><p>Passwords never pass through this console. On the router, run <code>lignite smb-user add &lt;name&gt;</code> for each person, then list the account on the shares they may open.</p></div></div>
+          <Show when={peopleOn()} fallback={
+            <div class="config-info"><div><strong>Accounts are created on the router</strong><p>On the router, run <code>lignite smb-user add &lt;name&gt;</code> for each person, then list the account on the shares they may open.<Show when={hasPeoplePlugin()}> To make accounts here in the console instead, switch on the People plugin on the <button class="text-button" onClick={() => setPage('Plugins')}>Plugins</button> page.</Show></p></div></div>
+          }>
+            <div class="config-info"><div><strong>{peopleKnown()?.length ?? 0} {peopleKnown()?.length === 1 ? 'person' : 'people'} can sign in</strong><p>Add people and change their passwords on the <button class="text-button" onClick={() => setPage(pluginPage('people'))}>People</button> page, then list them on the shares they may open.</p></div></div>
+          </Show>
         </section>
         <section class="surface">
           <div class="section-title"><h2>Reachable from</h2><span class="tiny-tag">TCP 445</span></div>
@@ -147,7 +159,7 @@ export default function Sharing() {
                     <td><button class="rule-name" onClick={() => open(i)}>{s().name}</button><small class="host-address">{s().comment}</small></td>
                     <td><Show when={s().s3} fallback={<code>{s().path}</code>}><span class="zone-chip"><Cloud size={11} /> S3</span> <code>{where(s())}</code></Show></td>
                     <td><span class="zone-chip">{s().readOnly ? 'Read only' : 'Read & write'}</span></td>
-                    <td>{s().guest ? 'Anyone, no password' : s().users.length ? <For each={s().users}>{u => <span class="zone-chip spaced">{u}</span>}</For> : 'Any account'}<Show when={s().asOwner && !ownerBlocked(s())}><small class="host-address share-owner" classList={{ amber: ownerLine(s()).tone !== 'up' }}>{ownerLine(s()).text}</small></Show></td>
+                    <td>{s().guest ? 'Anyone, no password' : s().users.length ? <><For each={s().users}>{u => <span class="zone-chip spaced" classList={{ 'with-face': !!peopleKnown()?.some(p => p.name === u) }}><Show when={peopleKnown()?.some(p => p.name === u)}><Face name={u} look={lookOf(u)} size={16} /></Show>{u}</span>}</For><Show when={peopleKnown() && !s().guest && strangers(s().users, peopleKnown()!).length}><small class="host-address share-owner amber">{strangers(s().users, peopleKnown()!).join(', ')} {strangers(s().users, peopleKnown()!).length === 1 ? 'is nobody who can sign in' : 'are nobody who can sign in'}</small></Show></> : 'Any account'}<Show when={s().asOwner && !ownerBlocked(s())}><small class="host-address share-owner" classList={{ amber: ownerLine(s()).tone !== 'up' }}>{ownerLine(s()).text}</small></Show></td>
                     <td><Show when={s().s3} fallback={<span class="muted-note">On the router’s disk</span>}>{liveText(s())}<Show when={liveFor(s().name)?.bufferedBytes}><small class="host-address">{bytes(liveFor(s().name)!.bufferedBytes)} buffered on the router</small></Show></Show></td>
                     <td><button class="text-button" onClick={() => open(i)}>Edit</button></td>
                   </tr>
@@ -263,6 +275,14 @@ export default function Sharing() {
               </Show>
               <label>Description (optional)<input maxlength={80} value={state().share.comment} onInput={e => patch({ comment: e.currentTarget.value })} /></label>
               <label>Accounts allowed (comma separated, empty = any account)<input disabled={state().share.guest} placeholder="alice, bob" value={state().users} onInput={e => set({ users: e.currentTarget.value })} /></label>
+              <Show when={!state().share.guest && peopleKnown()?.length}>
+                <div class="people-picks" role="group" aria-label="People to allow">
+                  <For each={peopleKnown()!}>{p => {
+                    const on = () => state().users.split(/[\s,]+/).includes(p.name);
+                    return <button type="button" aria-pressed={on()} classList={{ on: on() }} onClick={() => set({ users: toggleUser(state().users, p.name) })}><Face name={p.name} look={p.look} size={22} />{p.name}</button>;
+                  }}</For>
+                </div>
+              </Show>
               <label class="inspector-check"><input type="checkbox" checked={state().share.readOnly} onChange={e => patch({ readOnly: e.currentTarget.checked })} />Read only</label>
               <label class="inspector-check"><input type="checkbox" checked={state().share.guest} onChange={e => patch(e.currentTarget.checked ? { guest: true, asOwner: undefined } : { guest: false })} />Allow access without a password</label>
               <Show when={!state().share.s3}>

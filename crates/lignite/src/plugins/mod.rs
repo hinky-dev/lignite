@@ -13,6 +13,7 @@
 
 pub mod elf;
 pub mod os;
+pub mod people;
 pub mod tor;
 pub mod tor_control;
 
@@ -66,7 +67,7 @@ fn refuse_nested(inside: Option<std::ffi::OsString>) -> Result<(), String> {
 
 /// The plugins that ship inside this binary.
 fn shipped() -> Vec<Manifest> {
-    vec![tor::manifest(), os::manifest()]
+    vec![tor::manifest(), os::manifest(), people::manifest()]
 }
 
 /// A shipped plugin's answer. This is what `lignite plugin-run` prints.
@@ -74,6 +75,7 @@ pub fn answer_shipped(id: &str, request: &Request) -> Option<Answer> {
     match id {
         tor::ID => Some(tor::answer(request)),
         os::ID => Some(os::answer(request)),
+        people::ID => Some(people::answer(request)),
         _ => None,
     }
 }

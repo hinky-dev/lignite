@@ -107,6 +107,10 @@ pub fn render(resolved: &Resolved, rt: &Runtime) -> String {
         let proto = if r.protocol == Protocol::Udp { "udp" } else { "tcp" };
         let mut line = format!("iifname \"{}\" meta nfproto ipv4", src.ifname);
         if let Some(a) = &r.source_address {
+            if crate::net::is_ipv6(a) {
+                // Validation refuses this; a port forward is IPv4 only.
+                continue;
+            }
             let _ = write!(line, " ip saddr {a}");
         }
         if nat.public_address != ANY {
@@ -377,11 +381,13 @@ fn rule_line(r: &Rule, zones: &[Zone]) -> Option<String> {
     if let Some(z) = dst {
         m.push(format!("oifname \"{}\"", z.ifname));
     }
+    // An address says which family the rule is about: `ip6` for one with colons.
+    let family = |a: &str| if crate::net::is_ipv6(a) { "ip6" } else { "ip" };
     if let Some(a) = &r.source_address {
-        m.push(format!("ip saddr {a}"));
+        m.push(format!("{} saddr {a}", family(a)));
     }
     if let Some(a) = &r.destination_address {
-        m.push(format!("ip daddr {a}"));
+        m.push(format!("{} daddr {a}", family(a)));
     }
     let ports = Ports::parse(&r.port)?.nft();
     match (r.protocol, ports) {
@@ -593,5 +599,27 @@ mod tests {
         let text = render(&c, &Runtime::default());
         assert!(text.contains("iifname \"enp1s0f0\" meta nfproto ipv4 ip saddr 198.51.100.10 fib daddr type local tcp dport 8443 dnat ip to 192.168.10.20:443 comment \"rule:fw\""));
         assert!(text.contains("iifname \"enp1s0f0\" oifname \"enp1s0f1\" ip saddr 198.51.100.10 ip daddr 192.168.10.20 tcp dport 443 counter log prefix \"lignite fw: \" accept comment \"rule:fw\""));
+    }
+
+    #[test]
+    fn a_rule_can_name_an_ipv6_address() {
+        let mut c = Config::demo();
+        let mut block = c.rules[0].clone();
+        block.id = "v6".into();
+        block.source = "LAN".into();
+        block.destination = "WAN".into();
+        block.protocol = Protocol::Any;
+        block.port = ANY.into();
+        block.action = Action::Block;
+        block.destination_address = Some("2001:db8:85a3::8a2e:370:7334".into());
+        c.rules.insert(0, block.clone());
+        block.id = "v6net".into();
+        block.source = ANY.into();
+        block.destination_address = None;
+        block.source_address = Some("2001:db8::/32".into());
+        c.rules.insert(1, block);
+        let text = render(&c, &Runtime::default());
+        assert!(text.contains("iifname \"enp1s0f1\" oifname \"enp1s0f0\" ip6 daddr 2001:db8:85a3::8a2e:370:7334 counter"), "{text}");
+        assert!(text.contains("oifname \"enp1s0f0\" ip6 saddr 2001:db8::/32 counter"), "{text}");
     }
 }

@@ -113,6 +113,8 @@ installed under the names it gives, so it names them as that family does.
 accounts and services of the core's that a plugin may need. A plugin's `status` and `action` may each take 30
 seconds at most; work that takes longer has to be started and left running, the
 way the Operating system plugin starts its package job as a unit of its own.
+An action may take arguments: whatever JSON the console posts with it arrives
+as `args`. The People plugin's actions take a name and a password that way.
 
 ### `plan`
 

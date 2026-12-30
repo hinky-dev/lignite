@@ -57,7 +57,7 @@ the API at all proves the change did not lock them out.
 | GET | `/api/firewall/ruleset` | `{text}` — the live `nft list table inet lignite` |
 | GET | `/api/dns/stats` | see `DnsStats` |
 | POST | `/api/dns/refresh` | `{ok, entries, lists:[{url, entries, error}]}` — re-download blocklists |
-| GET | `/api/ids/alerts` | `{alerts:[{time, signature, category, severity, source, destination, protocol, action, network}]}` — `network` names the local network either address belongs to (by IPv4 range, or by the IPv6 block the network holds now), `A → B` between two of them, else the network Suricata captured it on; null when none applies |
+| GET | `/api/ids/alerts` | `{alerts:[{time, signature, category, severity, source, destination, sourceAddress, destinationAddress, destinationPort?, protocol, action, network}]}` — `source` and `destination` are for reading (`address:port`); the two addresses and the port that was connected to are also given by themselves. `network` names the local network either address belongs to (by IPv4 range, or by the IPv6 block the network holds now), `A → B` between two of them, else the network Suricata captured it on; null when none applies |
 | GET | `/api/vpn/status` | `{tunnels:[{name, interface, publicKey, listenPort, peers:[{publicKey, endpoint, latestHandshake, rxBytes, txBytes}]}]}` |
 | POST | `/api/vpn/keypair` | `{privateKey, publicKey}` — for a new client; the private key is not stored |
 | GET | `/api/portal/sessions` | `{sessions:[{address, secondsLeft}]}` |
@@ -388,7 +388,7 @@ is, and how to write one, is in [PLUGINS.md](PLUGINS.md).
 | GET | `/api/plugins` | `{plugins: [...], folder}` — every plugin the router knows about: its manifest, plus `origin` (`shipped` or `local`), `enabled` (in the applied configuration), `problem` (why it cannot be used, or null) and `note` |
 | GET | `/api/plugins/status` | `{<id>: <status>}` for each switched-on plugin that reports one; `{error}` in place of a status that could not be had |
 | GET | `/api/plugins/{id}/status` | that plugin's status; `409 {error}` when it cannot be asked |
-| POST | `/api/plugins/{id}/actions/{name}` | `{ok}` — presses one of the plugin's buttons; `409 {error}` when it fails, or the plugin is off or has no such action |
+| POST | `/api/plugins/{id}/actions/{name}` | `{ok}` — presses one of the plugin's buttons; the body, if any, is handed to the plugin as the action's arguments. `409 {error}` when it fails, or the plugin is off or has no such action |
 | POST | `/api/plugins/resolve` | body `{config}` — what the plugins change about that draft: `{effects, ipv6OffBy, noIpv6By, firewall: [{plugin, text}], failed: [{plugin, why}]}` |
 
 `/api/validate`, `/api/preview` and `/api/apply` ask the plugins too: their
@@ -410,6 +410,28 @@ the plugin on if Tor was in use.
 `bootstrap` is 0–100 and Tor carries traffic at 100. `mode` is the applied
 arrangement: `off`, `networks`, `router`, `paranoid`, or `router-traffic` (only
 the router's own traffic). `networks` lists the zones currently behind Tor.
+
+### People
+
+People is the plugin `people`. It has no settings. Its status is `{ready,
+problem, people: [{name, state, look?, made}], limits: {passwordMin,
+passwordMax}}`: `ready` is false, with the reason in `problem`, while Samba is
+not installed; `state` is `ok`, `disabled` or `no-password`; `look` is the
+console's word for the person's picture; `made` says the router made the
+system account and removes it with the person.
+
+Its actions take a JSON body:
+
+| Action | Body | Effect |
+|---|---|---|
+| `add` | `{name, password, look?}` | makes the person; the system account too if there is none of that name |
+| `password` | `{name, password}` | sets a new password |
+| `remove` | `{name}` | takes the person off Samba's list, and removes the system account if the router made it |
+| `look` | `{name, look}` | remembers which picture the person has |
+
+A password is 8 to 127 characters without control characters. It is handed to
+`smbpasswd` on its standard input and is never stored, logged or returned.
+People are not part of `Config`: these actions take effect at once.
 
 ## Accounts
 
@@ -563,7 +585,7 @@ type Rule = {
   action: 'Allow'|'Block';
   enabled: boolean;
   sourceHost?: string; destinationHost?: string;       // host ids (for drawing)
-  sourceAddress?: string; destinationAddress?: string; // IPv4 or CIDR
+  sourceAddress?: string; destinationAddress?: string; // an IPv4 or IPv6 address, or a network in CIDR form; both of one family
   nat?: {publicAddress: string; publicPort: string};   // publicAddress may be 'Any'
   log: boolean;
 };

@@ -186,6 +186,10 @@ export type Alert = {
   severity: number;
   source: string;
   destination: string;
+  /** The two addresses without their ports, and the port that was connected to. */
+  sourceAddress?: string;
+  destinationAddress?: string;
+  destinationPort?: number;
   protocol: string;
   action: string;
   /** The local network the alert concerns, when one can be named; `A → B` between two of them. */
@@ -327,7 +331,8 @@ export const api = {
   plugins: () => get<{ plugins: PluginInfo[]; folder: string }>('/api/plugins'),
   /** What each switched-on plugin observes, by plugin id. */
   pluginStatus: () => get<Record<string, any>>('/api/plugins/status'),
-  pluginAction: (id: string, action: string) => post<{ ok: boolean }>(`/api/plugins/${encodeURIComponent(id)}/actions/${encodeURIComponent(action)}`),
+  /** Presses one of a plugin's buttons. `args` is whatever that action takes. */
+  pluginAction: (id: string, action: string, args?: unknown) => post<{ ok: boolean }>(`/api/plugins/${encodeURIComponent(id)}/actions/${encodeURIComponent(action)}`, args),
   /** What the plugins change about a draft. */
   pluginsResolve: (config: Config) => post<PluginSummary>('/api/plugins/resolve', { config }),
   /** Accounts on the router a person can log in to: ordinary ones first, root last. */

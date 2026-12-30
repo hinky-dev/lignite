@@ -493,10 +493,14 @@ pub struct Alert {
     /// network either address belongs to, else the one Suricata captured it
     /// on. `A → B` when the two ends are on different local networks.
     pub network: Option<String>,
-    #[serde(skip)]
+    /// The two addresses by themselves, and the port that was connected to,
+    /// for whoever wants to act on them: `source` and `destination` are for reading.
+    #[serde(rename = "sourceAddress")]
     src_ip: String,
-    #[serde(skip)]
+    #[serde(rename = "destinationAddress")]
     dest_ip: String,
+    #[serde(rename = "destinationPort", skip_serializing_if = "Option::is_none")]
+    dest_port: Option<u64>,
     /// The interface Suricata captured the packet on, and its VLAN tag.
     #[serde(skip)]
     in_iface: String,
@@ -567,6 +571,7 @@ pub fn parse_alerts(text: &str, limit: usize) -> Vec<Alert> {
                 network: None,
                 src_ip: text(&v["src_ip"]),
                 dest_ip: text(&v["dest_ip"]),
+                dest_port: v["dest_port"].as_u64().filter(|p| (1..=65535).contains(p)),
                 in_iface: text(&v["in_iface"]),
                 vlan: v["vlan"].as_array().and_then(|tags| tags.first()).and_then(Value::as_u64),
             }
@@ -696,10 +701,13 @@ mod tests {
         name_networks(&mut alerts, &cfg, &blocks);
         let named: Vec<Option<&str>> = alerts.iter().map(|a| a.network.as_deref()).collect();
         assert_eq!(named, [Some("LAN"), Some("Guest"), Some("LAN → IoT"), Some("WAN"), Some("IoT"), None, None]);
-        // Nothing but the name is added to what the console receives.
+        // The console receives the name, and the addresses and port by themselves; not where Suricata heard it.
         let json = serde_json::to_value(&alerts[0]).unwrap();
         assert_eq!(json["network"], "LAN");
         assert!(json.get("in_iface").is_none() && json.get("src_ip").is_none());
+        assert_eq!(json["destinationPort"], 443);
+        assert!(json["sourceAddress"].is_string() && json["destinationAddress"].is_string());
+        assert_eq!(format!("{}:1", json["sourceAddress"].as_str().unwrap()), json["source"]);
     }
 
     #[test]

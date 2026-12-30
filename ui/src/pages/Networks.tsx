@@ -12,6 +12,7 @@ import { validCidr, validIPv4 } from '../topology';
 import { Field, Modal, Setting, Toggle, toNumber, useLive } from '../ui';
 import { ipv6Order, ipv6Part, makeFirst, ordinal } from '../ipv6';
 import { internetOffer, internetRule } from '../newnet';
+import { RuleLink } from '../QuickRule';
 
 type Editing = { original: string | null; network: Network; vlan: string; mtu: string; lease: string };
 
@@ -365,7 +366,7 @@ export default function Networks() {
                         </select>
                         <Show when={kindNote(d)}><small class="host-address">{kindNote(d)}</small></Show>
                       </td>
-                      <td><code>{d.address || '—'}</code><small class="host-address">{d.mac}</small></td>
+                      <td><code>{d.address || '—'}</code><RuleLink subject={{ address: d.address, name: d.name, direction: 'from' }} /><small class="host-address">{d.mac}</small></td>
                       <td>{d.zone ? <span class="zone-chip">{d.zone}</span> : <span class="muted-note">—</span>}</td>
                       <td><span class="up-badge" classList={{ down: state().tone === 'down', pending: state().tone === 'pending' }}>{state().text}</span></td>
                       <td>

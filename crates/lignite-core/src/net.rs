@@ -2,7 +2,7 @@
 //! config file is checked by one of these first, so user input can never inject
 //! extra directives into nftables, dnsmasq, unbound, samba or systemd files.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// An IPv4 address with a prefix length, e.g. `192.168.10.1/24`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +86,35 @@ pub fn parse_ipv4_or_cidr(s: &str) -> Option<String> {
         return Some(ip.to_string());
     }
     Cidr4::parse(s).map(|c| format!("{}/{}", c.addr, c.prefix))
+}
+
+/// A single IPv6 address or an IPv6 network; returned in its shortest form.
+/// An address with a zone (`fe80::1%eth0`) is not one a rule can name.
+pub fn parse_ipv6_or_cidr(s: &str) -> Option<String> {
+    let (addr, prefix) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (s, None),
+    };
+    if !addr.contains(':') {
+        return None;
+    }
+    let ip: Ipv6Addr = addr.parse().ok()?;
+    match prefix {
+        None => Some(ip.to_string()),
+        Some(p) => {
+            if p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let bits: u8 = p.parse().ok()?;
+            (bits <= 128).then(|| format!("{ip}/{bits}"))
+        }
+    }
+}
+
+/// Whether an address a rule names is an IPv6 one. Anything that is not is
+/// matched as IPv4.
+pub fn is_ipv6(address: &str) -> bool {
+    address.contains(':')
 }
 
 /// Longest interface name the kernel accepts (IFNAMSIZ minus the terminator).
@@ -267,5 +296,16 @@ mod tests {
         assert!(!valid_path("/srv/../etc"));
         assert!(!valid_path("/srv/x\n[evil]"));
         assert_eq!(safe_text("Guest \"web\"\naccess", 40), "Guest webaccess");
+    }
+
+    #[test]
+    fn ipv6_addresses_and_networks() {
+        assert_eq!(parse_ipv6_or_cidr("2001:0db8:0000:0000:0000:0000:0000:0001").as_deref(), Some("2001:db8::1"));
+        assert_eq!(parse_ipv6_or_cidr("2606:4700::/32").as_deref(), Some("2606:4700::/32"));
+        assert_eq!(parse_ipv6_or_cidr("::1/128").as_deref(), Some("::1/128"));
+        for bad in ["192.0.2.1", "192.0.2.0/24", "2001:db8::1/129", "2001:db8::1/", "2001:db8::1/6x", "2001:db8::1/0064", "fe80::1%eth0", "2001:db8::g", "::1 ", "::1; drop", ""] {
+            assert!(parse_ipv6_or_cidr(bad).is_none(), "{bad}");
+        }
+        assert!(is_ipv6("2001:db8::1") && !is_ipv6("192.0.2.1"));
     }
 }

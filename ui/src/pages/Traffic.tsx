@@ -7,12 +7,14 @@ import { cfg, toast, update } from '../store';
 import { bytes, count, dateTime } from '../format';
 import { Setting, Toggle, useLive, ZoneChecks } from '../ui';
 import { zonesOf } from '../topology';
+import { RuleLink, type Subject } from '../QuickRule';
+import { serviceOf } from '../quickrule';
 import { barAt, bars, countryName, destination, filterLabels, fullness, lasted, machineName, NO_FILTERS, question, serviceName, share, shouldAskAgain, SPANS, stepLabel, type Bar, type Filters, type Summary, type Top } from '../traffic';
 
 const WIDTH = 900, HEIGHT = 150;
 
 /** One of the four lists: the busiest of a kind, each row a bar as wide as its share, and a click away from a filter. */
-function TopList(props: { title: string; rows: Top[]; name: (row: Top) => { name: string; detail?: string }; onPick: (row: Top) => void; picked: string; empty: string }) {
+function TopList(props: { title: string; rows: Top[]; name: (row: Top) => { name: string; detail?: string }; onPick: (row: Top) => void; picked: string; empty: string; rule?: (row: Top) => Subject | null }) {
   return (
     <section class="surface top-list">
       <div class="section-title"><h2>{props.title}</h2></div>
@@ -27,6 +29,7 @@ function TopList(props: { title: string; rows: Top[]; name: (row: Top) => { name
                   <span class="top-name">{n.name}<Show when={n.detail}><small>{n.detail}</small></Show></span>
                   <span class="top-figures"><b>{bytes(row.bytesOut + row.bytesIn)}</b><small>{count(row.connections)} conn.</small></span>
                 </button>
+                <Show when={props.rule?.(row)}>{s => <RuleLink subject={s()} />}</Show>
               </li>
             );
           }}</For>
@@ -81,6 +84,14 @@ export default function Traffic() {
   const labels = () => filterLabels(filters(), devices(), data()?.owners || []);
   const graph = createMemo(() => bars(data()?.timeline || [], WIDTH, HEIGHT));
   const machine = (key: string) => machineName(key, devices());
+  /** A machine's IPv4 address, which is what a rule knows it by: from its hardware address, or the address itself. */
+  const addressOf = (key: string | null | undefined) => (key ? devices().find(d => d.mac === key)?.address || (key.includes('.') ? key : null) : null);
+  /** What a rule about a connection's far end would start from. Incoming connections name the port the outside saw, which a rule does not. */
+  const ruleFor = (f: Summary['flows'][number]): Subject => ({
+    address: f.remote, name: f.name, site: f.site,
+    peer: { address: addressOf(f.device) || f.local, name: machine(f.device || f.local).name },
+    service: f.dir === 'in' ? null : serviceOf(f.proto, f.port), direction: f.dir === 'in' ? 'from' : 'to',
+  });
   const recording = () => !!status.data()?.enabled;
   const has = () => (status.data()?.connections ?? 0) > 0 || (status.data()?.open ?? 0) > 0;
 
@@ -162,16 +173,16 @@ export default function Traffic() {
 
           <div class="top-grid">
             <TopList title="Countries" rows={d().countries} picked={filters().country} empty="No connections in this span." name={r => ({ name: countryName(r.key), detail: r.key })} onPick={r => pick('country', r.key)} />
-            <TopList title="Sites" rows={d().sites} picked={filters().site} empty="No names in this span." name={r => ({ name: r.key })} onPick={r => pick('site', r.key)} />
+            <TopList title="Sites" rows={d().sites} picked={filters().site} empty="No names in this span." name={r => ({ name: r.key })} onPick={r => pick('site', r.key)} rule={r => (r.key ? { name: r.key, site: r.key } : null)} />
             <TopList title="Companies" rows={d().owners} picked={filters().owner} empty="No connections in this span." name={r => ({ name: r.label || (r.key ? `Network ${r.key}` : 'Not known'), detail: r.key ? `AS${r.key}` : undefined })} onPick={r => pick('owner', r.key)} />
-            <TopList title="Machines" rows={d().devices} picked={filters().device} empty="No connections in this span." name={r => machine(r.key)} onPick={r => pick('device', r.key)} />
+            <TopList title="Machines" rows={d().devices} picked={filters().device} empty="No connections in this span." name={r => machine(r.key)} onPick={r => pick('device', r.key)} rule={r => (addressOf(r.key) ? { address: addressOf(r.key), name: machine(r.key).name, direction: 'from' } : null)} />
           </div>
 
           <section class="surface rule-surface">
             <div class="section-title"><div class="rule-title"><h2>Connections</h2><span class="count-badge">{count(d().connections)}</span></div><span class="tiny-tag">NEWEST FIRST</span></div>
             <div class="table-scroll">
               <table class="traffic-table">
-                <thead><tr><th>ENDED</th><th>MACHINE</th><th>TO</th><th>FOR</th><th>COUNTRY</th><th>COMPANY</th><th class="number">SENT</th><th class="number">RECEIVED</th><th class="number">LASTED</th></tr></thead>
+                <thead><tr><th>ENDED</th><th>MACHINE</th><th>TO</th><th>FOR</th><th>COUNTRY</th><th>COMPANY</th><th class="number">SENT</th><th class="number">RECEIVED</th><th class="number">LASTED</th><th /></tr></thead>
                 <tbody>
                   <For each={d().flows}>{f => (
                     <tr>
@@ -184,6 +195,7 @@ export default function Traffic() {
                       <td class="number">{bytes(f.bytesOut)}</td>
                       <td class="number">{bytes(f.bytesIn)}</td>
                       <td class="number">{lasted(f.secs)}</td>
+                      <td><RuleLink subject={ruleFor(f)} /></td>
                     </tr>
                   )}</For>
                 </tbody>

@@ -138,6 +138,38 @@ fn everything_on() -> Config {
         nat: None,
         log: false,
     });
+    c.rules.push(Rule {
+        id: "v6-block".into(),
+        name: "One address out there".into(),
+        source: "LAN".into(),
+        destination: "WAN".into(),
+        protocol: Protocol::Tcp,
+        port: "443".into(),
+        action: Action::Block,
+        enabled: true,
+        source_host: None,
+        destination_host: None,
+        source_address: None,
+        destination_address: Some("2001:db8:85a3::8a2e:370:7334".into()),
+        nat: None,
+        log: false,
+    });
+    c.rules.push(Rule {
+        id: "v6-net".into(),
+        name: "A network out there".into(),
+        source: "WAN".into(),
+        destination: ANY.into(),
+        protocol: Protocol::Any,
+        port: ANY.into(),
+        action: Action::Block,
+        enabled: true,
+        source_host: None,
+        destination_host: None,
+        source_address: Some("2001:db8::/32".into()),
+        destination_address: None,
+        nat: None,
+        log: true,
+    });
     let issues = lignite_core::validate(&plain(&c));
     assert!(!lignite_core::has_errors(&issues), "{issues:?}");
     c
