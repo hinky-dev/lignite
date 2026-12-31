@@ -292,8 +292,8 @@ impl Tracker {
         // A lease is worth remembering too: it runs out long before a machine
         // that sleeps for a week wakes up.
         let mut leased: HashSet<String> = HashSet::new();
-        for lease in leases {
-            let (Some(mac), Some(zone)) = (normalise_mac(&lease.mac), lease.zone.as_ref()) else { continue };
+        for (mac, lease) in self.leases_in_use(leases) {
+            let Some(zone) = lease.zone.as_ref() else { continue };
             if !zones.iter().any(|z| &z.name == zone) {
                 continue;
             }
@@ -331,6 +331,25 @@ impl Tracker {
             }
         }
         self.prune(time);
+    }
+
+    /// The lease each network card is using. A card can hold several at once:
+    /// an installer and the system it installs ask under different identities
+    /// and are given an address each, and the first stays on the books until
+    /// it runs out. The lease in use is the one for the address the card
+    /// answers at now; while it is away, the one that runs out last, which is
+    /// the one given last.
+    fn leases_in_use<'a>(&self, leases: &'a [Lease]) -> Vec<(String, &'a Lease)> {
+        let mut chosen: BTreeMap<String, &'a Lease> = BTreeMap::new();
+        for lease in leases {
+            let Some(mac) = normalise_mac(&lease.mac) else { continue };
+            let answers_at = self.live.contains_key(&mac).then(|| self.seen.get(&mac).map(|s| s.address.as_str())).flatten();
+            let rank = |l: &Lease| (answers_at == Some(l.address.as_str()), l.expires);
+            if chosen.get(&mac).is_none_or(|old| rank(lease) > rank(old)) {
+                chosen.insert(mac, lease);
+            }
+        }
+        chosen.into_iter().collect()
     }
 
     /// The machine last seen at an address.
@@ -446,8 +465,7 @@ impl Tracker {
             })
             .collect();
         let blank = |mac: &str| Device { mac: mac.to_string(), name: None, address: None, zone: None, online: false, last_seen: None, addressing: "static", lease_expires: None, remembered: false, vendor: None, ports: None, ports_checked: None, kind: None, kind_from: None, detail: None, label: None, clues: vec![], heard: None };
-        for lease in leases {
-            let Some(mac) = normalise_mac(&lease.mac) else { continue };
+        for (mac, lease) in self.leases_in_use(leases) {
             let d = devices.entry(mac.clone()).or_insert_with(|| blank(&mac));
             d.address = Some(lease.address.clone());
             d.zone = lease.zone.clone().or(d.zone.take());
@@ -966,6 +984,47 @@ mod tests {
         let d = later.iter().find(|d| d.mac == "aa:bb:cc:00:00:50").unwrap();
         assert_eq!((d.name.as_deref(), d.address.as_deref(), d.addressing, d.lease_expires, d.online), (Some("phone"), Some("192.168.11.150"), "dhcp", None, false));
         assert!(!later.iter().any(|d| d.online));
+    }
+
+    #[test]
+    fn a_card_with_two_leases_is_listed_with_the_one_it_uses() {
+        // An installer and the system it installed were each given an address. The
+        // installer's lease is still on the books, and comes last in the file.
+        let cfg = cfg();
+        let zones = local_zones(&cfg);
+        let mac = "0c:7a:15:00:00:e0";
+        let installed = Lease { expires: 9_000, ..lease(mac, "192.168.11.198", "optiplex") };
+        let installer = Lease { expires: 7_000, ..lease(mac, "192.168.11.197", "archiso") };
+        let answers_at = |address: &str, other: &str| {
+            parse_neighbours(&format!(
+                r#"[{{"dst":"{address}","dev":"lan0","lladdr":"{mac}","used":2,"confirmed":1,"updated":2,"state":["REACHABLE"]}},
+                    {{"dst":"{other}","dev":"lan0","used":4,"confirmed":900,"updated":1,"probes":6,"state":["FAILED"]}}]"#
+            ))
+        };
+        let row = |t: &Tracker, leases: &[Lease]| {
+            let list = t.list(10_000, &cfg, leases);
+            assert_eq!(list.len(), 1, "one card, one row");
+            (list[0].name.clone().unwrap(), list[0].address.clone().unwrap(), list[0].online, list[0].lease_expires)
+        };
+        let now = ("optiplex".to_string(), "192.168.11.198".to_string(), true, Some(9_000));
+
+        // Whichever way round the file has them, and however often it is looked at.
+        for leases in [[installed.clone(), installer.clone()], [installer.clone(), installed.clone()]] {
+            let mut t = Tracker::default();
+            for _ in 0..2 {
+                t.observe(10_000, &zones, &answers_at("192.168.11.198", "192.168.11.197"), &leases);
+                assert_eq!(row(&t, &leases), now);
+                assert_eq!(t.seen[mac].hostname.as_deref(), Some("optiplex"), "the name kept is the one in use, not each in turn");
+            }
+            // Away: no address to go by, so the lease given last, with its name.
+            let mut away = Tracker::default();
+            away.observe(10_000, &zones, &[], &leases);
+            assert_eq!(row(&away, &leases), ("optiplex".to_string(), "192.168.11.198".to_string(), false, Some(9_000)));
+            // Back in the installer: the address it answers at decides, not the later date.
+            let mut t = Tracker::default();
+            t.observe(10_000, &zones, &answers_at("192.168.11.197", "192.168.11.198"), &leases);
+            assert_eq!(row(&t, &leases), ("archiso".to_string(), "192.168.11.197".to_string(), true, Some(7_000)));
+        }
     }
 
     #[test]
