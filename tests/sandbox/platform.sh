@@ -8,6 +8,8 @@
 # about the system it is on, and holds each answer against the system itself:
 #   - every service it would start or stop exists here under that name;
 #   - every account it names in the firewall exists;
+#   - the programs every apply runs are here, and the router's name can be set
+#     the way apply sets it;
 #   - every package it would install is one the package manager knows, and so
 #     is every package the installer lists for this system;
 #   - the files it generates for a configuration with most features switched
@@ -87,6 +89,19 @@ done < <(pairs accounts)
 check "the program that announces shares to Windows is $(value programs.wsDiscovery)" command -v "$(value programs.wsDiscovery)"
 check "ddclient reads $(value files.ddclient)" sh -c "ddclient --help 2>&1 | grep -q -- '$(value files.ddclient)' || test -e '$(value files.ddclient)'"
 check "the list of network-card vendors is where Lignite looks for it" sh -c 'for f in /var/lib/ieee-data/oui.txt /usr/share/ieee-data/oui.txt /usr/share/hwdata/oui.txt /usr/share/misc/oui.txt; do [ -s "$f" ] && exit 0; done; exit 1'
+
+echo "== programs every apply runs, and the wait at start-up it shortens"
+# A plain install has to have these: Lignite does not install anything to get them.
+for program in sysctl nft ip ethtool; do
+  check "$program is here" command -v "$program"
+done
+check "the wait for the network at start-up is systemd-networkd-wait-online.service" unit_exists systemd-networkd-wait-online.service
+if [ "$(id -u)" -eq 0 ] && unshare -u true 2>/dev/null; then
+  # The way apply sets the router's name, tried on a name of its own so this machine keeps its.
+  check "the name is set through the kernel setting, with no hostname program" unshare -u sh -c 'sysctl -q -w kernel.hostname=lignite-name-test && test "$(cat /proc/sys/kernel/hostname)" = lignite-name-test'
+else
+  note "setting the name was not tried: it needs root and a private name space"
+fi
 
 echo "== packages Lignite may install, by this system's names"
 while read -r debian native; do

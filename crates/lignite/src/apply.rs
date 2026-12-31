@@ -669,7 +669,9 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
         run.step("reloading systemd units", "systemctl", &["daemon-reload"]);
     }
     if changed.contains(&Subsystem::System) {
-        run.step("setting hostname", "hostname", &["-F", render::HOSTNAME_FILE]);
+        // Through the kernel setting: the `hostname` program is not part of
+        // every system (Arch has it in a package a plain install leaves out).
+        run.step("setting hostname", "sysctl", &["-q", "-w", &format!("kernel.hostname={}", cfg.system.hostname)]);
     }
     if !run.step("loading firewall", "nft", &["-f", render::NFTABLES_CONF]) {
         run.note("The firewall was NOT loaded; fix this before trusting the router.");
@@ -925,10 +927,12 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
     if sys.remove(render::SSHD_DROPIN).unwrap_or(false) && sys.exec && sys.run("sshd", &["-t"]).ok {
         let _ = sys.run("systemctl", &["reload", platform.unit(Unit::Ssh)]);
     }
-    let _ = sys.remove(render::LINK_DROPIN);
-    if let Some(dir) = sys.path(render::LINK_DROPIN).parent() {
-        // Only goes if nothing else was put there.
-        let _ = std::fs::remove_dir(dir);
+    for dropin in [render::LINK_DROPIN, render::WAIT_ONLINE_DROPIN] {
+        let _ = sys.remove(dropin);
+        if let Some(dir) = sys.path(dropin).parent() {
+            // Only goes if nothing else was put there.
+            let _ = std::fs::remove_dir(dir);
+        }
     }
     let restored = restore_backup(sys, INTERFACES);
     restore_backup(sys, render::RESOLV_CONF);

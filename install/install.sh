@@ -67,6 +67,7 @@ PACKAGES=(
   cryptsetup-bin      # unlocking encrypted (LUKS) drives that are plugged in
   avahi-daemon wsdd2  # optional: announce file shares to Finder and Explorer
   ethtool irqbalance conntrack iproute2 tcpdump   # NIC tuning and diagnostics
+  procps                                          # sysctl: kernel settings and the router's name
   ieee-data                                       # who makes which network cards, for the Devices list
   chrony              # time
   curl ca-certificates logrotate
@@ -79,6 +80,7 @@ PACKAGES_ARCH=(
   rclone fuse3 cryptsetup
   avahi wsdd
   ethtool irqbalance conntrack-tools iproute2 tcpdump
+  procps-ng
   hwdata
   chrony
   curl ca-certificates logrotate

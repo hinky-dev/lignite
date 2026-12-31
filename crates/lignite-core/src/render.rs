@@ -41,7 +41,8 @@ pub enum Subsystem {
     Discovery,
     /// The DLNA media server.
     Media,
-    /// Hardware settings of the network ports, applied by udev at boot.
+    /// Read when the system starts rather than applied now: hardware settings of
+    /// the network ports (udev), and how long start-up waits for the upstream.
     Link,
     /// SSH keys added in the console, and the setting that makes the SSH
     /// server read them.
@@ -75,6 +76,15 @@ pub const NETWORKD_PREFIX: &str = "10-lignite-";
 /// Added to systemd's own `99-default.link`, which names every port: a
 /// drop-in changes one setting and leaves the naming rules alone.
 pub const LINK_DROPIN: &str = "/etc/systemd/network/99-default.link.d/10-lignite.conf";
+/// Added to systemd's own `systemd-networkd-wait-online.service`, which holds
+/// back everything that asks to start once the network is online. Left alone
+/// it waits two minutes for the upstream port; with the upstream down, a
+/// router would start its resolver (Arch's Unbound asks for the network to be
+/// online) and its S3 shares that much later.
+pub const WAIT_ONLINE_DROPIN: &str = "/etc/systemd/system/systemd-networkd-wait-online.service.d/10-lignite.conf";
+/// How long start-up waits for the upstream port before going on without it.
+/// A port with a cable and a working provider is online well within this.
+pub const WAIT_ONLINE_SECS: u32 = 30;
 /// Slots in a port's receive ring. Card defaults (512 on Intel X710) overflow
 /// when a burst arrives while the processor is in a deep idle state.
 pub const RX_RING: u32 = 4096;
@@ -142,6 +152,11 @@ pub fn render(resolved: &Resolved, rt: &Runtime) -> Vec<RenderedFile> {
         file(RESOLV_CONF, format!("{HEADER}nameserver {}\nsearch {}\n", resolved.ext.effects.router_resolver.as_deref().unwrap_or("127.0.0.1"), cfg.system.domain), Subsystem::System),
         file(HOSTNAME_FILE, format!("{}\n", cfg.system.hostname), Subsystem::System),
         file(LINK_DROPIN, format!("{HEADER}# A receive ring large enough for a burst that arrives while the processor\n# is in a deep idle state. Applied by udev when a port appears; ports that\n# cannot do it keep what they have.\n[Link]\nRxBufferSize={RX_RING}\n"), Subsystem::Link),
+        file(
+            WAIT_ONLINE_DROPIN,
+            format!("{HEADER}# Start-up waits this long for the upstream port to come online, then goes\n# on without it: the local networks need their resolver whether or not the\n# provider is there. systemd's own limit is two minutes.\n[Service]\nTimeoutStartSec={WAIT_ONLINE_SECS}\n"),
+            Subsystem::Link,
+        ),
     ];
     if resolved.platform.is_arch() {
         files.push(file(DNSMASQ_MAIN, format!("{HEADER}# Arch's dnsmasq reads this file only; Lignite's settings are in the directory.\nconf-dir=/etc/dnsmasq.d/,*.conf\n"), Subsystem::Dnsmasq));
@@ -760,6 +775,25 @@ mod tests {
 
     fn get<'a>(files: &'a [RenderedFile], path: &str) -> &'a str {
         files.iter().find(|f| f.path == path).map(|f| f.content.as_str()).unwrap_or_else(|| panic!("{path} not rendered"))
+    }
+
+    #[test]
+    fn start_up_does_not_wait_two_minutes_for_a_dead_upstream() {
+        use crate::platform::Platform;
+        let c = Config::demo();
+        for platform in [Platform::debian(), Platform::arch_linux()] {
+            let files = super::render(&Resolved { cfg: &c, ext: Default::default(), platform }, &Runtime::default());
+            // systemd's own wait, cut short: a setting added to its unit, not a unit of Lignite's.
+            assert!(WAIT_ONLINE_DROPIN.starts_with("/etc/systemd/system/systemd-networkd-wait-online.service.d/"));
+            let dropin = files.iter().find(|f| f.path == WAIT_ONLINE_DROPIN).expect("the limit on waiting for the upstream");
+            assert!(dropin.content.ends_with("[Service]\nTimeoutStartSec=30\n"), "{}", dropin.content);
+            // Read at the next start; writing it restarts and reloads nothing by itself.
+            assert_eq!(dropin.subsystem, Subsystem::Link);
+            // The upstream port is still the one thing that counts as online: local ports never hold start-up back.
+            let lan = files.iter().filter(|f| f.path.ends_with(".network") && f.content.contains("RequiredForOnline=no")).count();
+            let all = files.iter().filter(|f| f.path.ends_with(".network")).count();
+            assert_eq!(all - lan, 1, "every port but the upstream one is left out of the wait");
+        }
     }
 
     #[test]

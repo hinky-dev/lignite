@@ -750,6 +750,13 @@ lists, the device list on Networks and the guest portal's sessions.
   two). Card defaults of a few hundred overflow when a burst arrives while
   the processor is in a deep idle state, which shows as `rx_missed_errors`
   in `ip -s link`.
+* **Starting without the provider.** When the system starts, anything that
+  asks for the network to be online waits for the upstream port, and only
+  for that one. Lignite limits that wait to 30 seconds (a drop-in for
+  `systemd-networkd-wait-online.service`; systemd's own limit is two
+  minutes), so with the cable out or the provider down the local networks
+  still get their resolver and their shares promptly. This matters most on
+  Arch Linux, whose Unbound waits for the network to be online.
 * **System → Power** restarts or powers off the router.
 * **System → Services** lists the services Lignite runs on this router and
   has in use (the firewall, DNS and DHCP, the resolver, file sharing, the
