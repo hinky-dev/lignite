@@ -72,7 +72,9 @@ export type Config = {
   version: number;
   system: { hostname: string; domain: string; adminPort: number; sshPort: number; sshKeys?: SshKey[];
     /** False: the SSH server accepts keys only. The console is not affected. */
-    sshPasswordLogin?: boolean };
+    sshPasswordLogin?: boolean;
+    /** Interfaces outside the networks that may still reach SSH and the console, such as a Wi-Fi link. */
+    managementInterfaces?: string[] };
   networks: Network[];
   hosts: Host[];
   rules: Rule[];

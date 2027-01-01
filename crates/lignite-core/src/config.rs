@@ -187,6 +187,12 @@ pub struct System {
     /// as the only way in over SSH; the console and a keyboard and screen on
     /// the router itself are not affected.
     pub ssh_password_login: bool,
+    /// Interfaces that are not one of the networks here but may still reach
+    /// SSH, the console and the router's ping: a Wi-Fi link the machine was
+    /// set up over, say. Lignite does not configure them; it only lets
+    /// them in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub management_interfaces: Vec<String>,
 }
 
 /// One SSH public key and the account it logs in to. Public keys are not
@@ -211,6 +217,7 @@ impl Default for System {
             ssh_port: 22,
             ssh_keys: vec![],
             ssh_password_login: true,
+            management_interfaces: vec![],
         }
     }
 }

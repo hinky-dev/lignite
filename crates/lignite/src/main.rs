@@ -94,6 +94,10 @@ enum Command {
         /// The router's address on the local network.
         #[arg(long, default_value = "192.168.10.1/24")]
         lan_address: String,
+        /// An interface that is neither of those but may still reach SSH and the
+        /// console, such as the Wi-Fi link the machine is being set up over. May be given more than once.
+        #[arg(long = "manage-from", value_name = "INTERFACE")]
+        manage_from: Vec<String>,
         /// Replace an existing configuration.
         #[arg(long)]
         force: bool,
@@ -477,12 +481,13 @@ fn run(cli: Cli) -> Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             runtime.block_on(daemon::run(daemon::Options { sys, demo, http, listen }))
         }
-        Command::Init { wan, lan, lan_address, force } => {
+        Command::Init { wan, lan, lan_address, manage_from, force } => {
             require_root(&sys)?;
             if sys.exists(apply::CONFIG_PATH) && !force {
                 bail!("a configuration already exists; pass --force to replace it");
             }
             let mut cfg = Config::starter(&wan, &lan, &lan_address);
+            cfg.system.management_interfaces = manage_from;
             if let Some(name) = std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()).filter(|h| lignite_core::net::valid_hostname(h)) {
                 cfg.system.hostname = name;
             }

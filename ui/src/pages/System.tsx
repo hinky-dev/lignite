@@ -7,6 +7,7 @@ import { SCHEME_INFO, SCHEMES } from '../schemes';
 import { bytes, duration } from '../format';
 import { download } from '../ui';
 import { carryOver } from '../plugins';
+import { interfaceProblem, interfacesText, parseInterfaces } from '../management';
 import Ports from './Ports';
 import Services from './Services';
 import Power from './Power';
@@ -60,6 +61,21 @@ export default function System() {
           <label class="field">Console port (HTTPS)<input inputmode="numeric" value={String(sys().adminPort)} onInput={port('adminPort')} /></label>
           <label class="field">SSH port<input inputmode="numeric" value={String(sys().sshPort)} onInput={port('sshPort')} /></label>
         </div>
+        <label class="field">Also let in from these interfaces
+          <input
+            placeholder="none"
+            spellcheck={false}
+            autocapitalize="off"
+            value={interfacesText(sys().managementInterfaces)}
+            onChange={e => {
+              const names = parseInterfaces(e.currentTarget.value);
+              update(c => { if (names.length) c.system.managementInterfaces = names; else delete c.system.managementInterfaces; });
+              e.currentTarget.value = interfacesText(names);
+            }}
+          />
+          <small>For an interface that is not one of the networks here, such as the Wi-Fi link this machine was set up over (<code>wlan0</code>). Lignite does not configure it; it only lets SSH, the console and ping in through it.</small>
+        </label>
+        <For each={(sys().managementInterfaces || []).map(n => interfaceProblem(n, cfg().networks, cfg().vpn?.wireguard || [])).filter(Boolean)}>{problem => <div class="connection-warning">{problem}</div>}</For>
         <Show when={sys().adminPort !== applied()?.system.adminPort}><div class="connection-warning">After applying, this console moves to port {sys().adminPort}. Open the new address and confirm there before the rollback countdown ends.</div></Show>
         <p class="section-note">Which networks may reach the console and SSH is set per network on the Networks page. The SSH port here only opens the firewall; the SSH server’s own port is configured on the router. Keys that may log in are listed under SSH keys below.</p>
       </section>

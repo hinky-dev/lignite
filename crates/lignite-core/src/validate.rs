@@ -103,6 +103,31 @@ fn system(cfg: &Config, r: &mut Report) {
     if cfg.media.enabled && [s.admin_port, s.ssh_port].contains(&MEDIA_PORT) {
         r.error("media.enabled", format!("The media server uses port {MEDIA_PORT}, which the console or SSH is set to. Move that to another port first."));
     }
+    // Interfaces that are let in without being one of the networks.
+    let mut let_in: Vec<&str> = vec![];
+    for (i, name) in s.management_interfaces.iter().enumerate() {
+        let p = format!("system.managementInterfaces[{i}]");
+        if !valid_ifname(name) || name == "lo" {
+            r.error(p, "Give the interface's name as the system has it, such as wlan0.");
+        } else if let Some(n) = cfg.networks.iter().find(|n| n.interface == *name || n.ifname() == *name) {
+            r.error(p, format!("{name} carries the network {}. Switch on management access for that network instead.", n.name));
+        } else if cfg.vpn.wireguard.iter().any(|t| t.interface == *name) {
+            r.error(p, format!("{name} is a VPN tunnel here. Switch on management access for the tunnel instead."));
+        } else if let_in.contains(&name.as_str()) {
+            r.error(p, format!("{name} is listed twice."));
+        } else {
+            let_in.push(name);
+        }
+    }
+    if s.management_interfaces.len() > 8 {
+        r.error("system.managementInterfaces", "List at most 8 interfaces.");
+    } else if !let_in.is_empty() {
+        let (which, it) = if let_in.len() == 1 { ("is not one of the networks here", "it") } else { ("are not among the networks here", "them") };
+        r.warn(
+            "system.managementInterfaces",
+            format!("SSH and the console can be reached through {}, which {which}. Lignite does not configure {it}: whoever is on the other side can try to sign in.", let_in.join(", ")),
+        );
+    }
     let mut seen = HashSet::new();
     for (i, k) in s.ssh_keys.iter().enumerate() {
         let p = format!("system.sshKeys[{i}]");
@@ -1294,6 +1319,43 @@ mod tests {
         // Versions this Lignite does not know are refused.
         let future: Config = serde_json::from_str(r#"{"version":3}"#).unwrap();
         assert!(errors(&future).iter().any(|e| e.starts_with("version")));
+    }
+
+    #[test]
+    fn interfaces_let_in_from_outside_the_networks() {
+        let with = |names: &[&str]| {
+            let mut c = Config::demo();
+            c.system.management_interfaces = names.iter().map(|n| n.to_string()).collect();
+            c
+        };
+        let warnings = |c: &Config| -> Vec<String> { validate(c).into_iter().filter(|i| i.severity == Severity::Warning && i.path.starts_with("system.managementInterfaces")).map(|i| i.message).collect() };
+        // Nothing listed: nothing said.
+        assert!(warnings(&Config::demo()).is_empty());
+        // Accepted, and said out loud: Lignite knows nothing about what is behind it.
+        let c = with(&["wlan0"]);
+        assert_eq!(errors(&c), Vec::<String>::new());
+        assert_eq!(warnings(&c), ["SSH and the console can be reached through wlan0, which is not one of the networks here. Lignite does not configure it: whoever is on the other side can try to sign in."]);
+        assert!(warnings(&with(&["wlan0", "usb0"]))[0].contains("through wlan0, usb0, which are not among the networks here"));
+        // Not a way round a network's own switch, and not a name that is none.
+        let demo = Config::demo();
+        let lan = demo.networks.iter().find(|n| n.name == "LAN").unwrap();
+        assert!(errors(&with(&[&lan.interface])).iter().any(|e| e.starts_with("system.managementInterfaces[0]") && e.contains("carries the network")), "{:?}", errors(&with(&[&lan.interface])));
+        for bad in ["lo", "", "wlan 0", "wlan0\"; drop", "a-name-longer-than-the-kernel-allows"] {
+            assert!(errors(&with(&[bad])).iter().any(|e| e.starts_with("system.managementInterfaces[0]")), "{bad:?}");
+        }
+        assert!(warnings(&with(&[&lan.interface])).is_empty(), "a name that is refused is not also described as let in");
+        assert!(warnings(&with(&["wlan0", &lan.interface]))[0].contains("through wlan0, which is not one"));
+        assert!(errors(&with(&["wlan0", "wlan0"])).iter().any(|e| e.contains("listed twice")));
+        assert!(errors(&with(&["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"])).iter().any(|e| e.contains("at most 8")));
+        // It does not count as a way in: a router whose networks all refuse management is still locked out.
+        let mut c = with(&["wlan0"]);
+        for n in &mut c.networks {
+            n.management = false;
+        }
+        assert!(errors(&c).iter().any(|e| e.contains("locked out")));
+        // Left out of the file when empty, so a configuration that does not use it is written as before.
+        assert!(!serde_json::to_string(&Config::demo()).unwrap().contains("managementInterfaces"));
+        assert!(serde_json::to_string(&with(&["wlan0"])).unwrap().contains("\"managementInterfaces\":[\"wlan0\"]"));
     }
 
     #[test]

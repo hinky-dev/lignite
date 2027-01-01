@@ -294,6 +294,14 @@ pub fn render(resolved: &Resolved, rt: &Runtime) -> String {
             let _ = writeln!(o, "\t\tiifname \"{ifn}\" udp dport {} accept comment \"{} services\"", num_set(&udp), z.name);
         }
     }
+    // Interfaces outside the configuration that may still manage the router.
+    // Nothing else is opened to them, and nothing is routed for them.
+    if !cfg.system.management_interfaces.is_empty() {
+        let from = quoted_set(&cfg.system.management_interfaces);
+        let _ = writeln!(o, "\t\tiifname {from} tcp dport {} accept comment \"management from outside the networks\"", num_set(&[cfg.system.admin_port, cfg.system.ssh_port]));
+        let _ = writeln!(o, "\t\tiifname {from} icmp type echo-request accept");
+        let _ = writeln!(o, "\t\tiifname {from} icmpv6 type echo-request accept");
+    }
     if cfg.firewall.log_drops {
         o.push_str("\t\tlimit rate 5/second burst 10 packets log prefix \"lignite input drop: \"\n");
     }
@@ -599,6 +607,30 @@ mod tests {
         let text = render(&c, &Runtime::default());
         assert!(text.contains("iifname \"enp1s0f0\" meta nfproto ipv4 ip saddr 198.51.100.10 fib daddr type local tcp dport 8443 dnat ip to 192.168.10.20:443 comment \"rule:fw\""));
         assert!(text.contains("iifname \"enp1s0f0\" oifname \"enp1s0f1\" ip saddr 198.51.100.10 ip daddr 192.168.10.20 tcp dport 443 counter log prefix \"lignite fw: \" accept comment \"rule:fw\""));
+    }
+
+    #[test]
+    fn an_interface_outside_the_networks_can_be_let_in_to_manage() {
+        let mut c = Config::demo();
+        let plain = render(&c, &Runtime::default());
+        assert!(!plain.contains("management from outside the networks"), "nothing is opened unless asked for");
+
+        c.system.management_interfaces = vec!["wlan0".into()];
+        let text = render(&c, &Runtime::default());
+        // SSH, the console and ping, and those only.
+        assert!(text.contains("\t\tiifname { \"wlan0\" } tcp dport { 22, 8443 } accept comment \"management from outside the networks\"\n"), "{text}");
+        assert!(text.contains("\t\tiifname { \"wlan0\" } icmp type echo-request accept\n") && text.contains("\t\tiifname { \"wlan0\" } icmpv6 type echo-request accept\n"));
+        // Everything else about the firewall is as it was: three lines more, in the chain for traffic to the router.
+        let added: Vec<&str> = text.lines().filter(|l| l.contains("wlan0")).collect();
+        assert_eq!(added.len(), 3, "{added:?}");
+        assert_eq!(text.lines().filter(|l| !l.contains("wlan0")).collect::<Vec<_>>(), plain.lines().collect::<Vec<_>>());
+        let input = &text[text.find("chain input {").unwrap()..text.find("chain forward {").unwrap()];
+        assert!(added.iter().all(|l| input.contains(l)), "nothing is routed for it, and no address is translated");
+
+        // The ports follow the settings, and several interfaces share the lines.
+        c.system.ssh_port = 2222;
+        c.system.management_interfaces.push("usb0".into());
+        assert!(render(&c, &Runtime::default()).contains("iifname { \"wlan0\", \"usb0\" } tcp dport { 2222, 8443 } accept"));
     }
 
     #[test]

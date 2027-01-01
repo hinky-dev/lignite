@@ -88,6 +88,7 @@ fn everything_on() -> Config {
     c.media.folders = vec![MediaFolder { path: "/srv/media".into(), kind: MediaKind::All }];
     c.vpn.wireguard = vec![WgTunnel { name: "VPN".into(), interface: "wg0".into(), address: "10.90.0.1/24".into(), listen_port: 51820, management: true, peers: vec![] }];
     c.networks[0].ping = true;
+    c.system.management_interfaces = vec!["wlan0".into(), "usb0".into()];
     c.rules[3].port = "5000-5100".into();
     c.rules[4].log = true;
     c.rules.push(Rule {

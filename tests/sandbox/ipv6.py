@@ -2,10 +2,12 @@
 """Pushes real IPv6 (and IPv4) packets through Lignite's generated firewall,
 on a real kernel, for tests/sandbox/ipv6.sh.
 
-Inside a private network namespace four virtual Ethernet ports are created
+Inside a private network namespace five virtual Ethernet ports are created
 with their far ends held here: `wan0` (upstream), `lan0` (a local network
-that takes part in IPv6), `lab0` (a local network opted out of IPv6) and
-`guest0` (a local network behind the guest portal). The namespace is the
+that takes part in IPv6), `lab0` (a local network opted out of IPv6),
+`guest0` (a local network behind the guest portal) and `wifi0` (a port with
+an address that is none of Lignite's networks, like the Wi-Fi link a machine
+is set up over). The namespace is the
 router: it has forwarding on and the ruleset Lignite generated loaded.
 Packets are written into one port as if a machine had sent them, and every
 frame the kernel sends out of any port is read back, so each check is about
@@ -33,9 +35,10 @@ INTERNET6, UPSTREAM6, ROUTER_WAN6 = "2001:db8:9::9", "2001:db8:ffff::1", "2001:d
 LAN_DEV6, ROUTER_LAN6 = "2001:db8:1::50", "2001:db8:1::1"
 LAB_DEV6, ROUTER_LAB6 = "2001:db8:2::50", "2001:db8:2::1"
 GUEST_DEV6, ROUTER_GUEST6 = "2001:db8:3::50", "2001:db8:3::1"
+WIFI_DEV6, ROUTER_WIFI6 = "2001:db8:4::50", "2001:db8:4::1"
 INTERNET4, UPSTREAM4, ROUTER_WAN4 = "198.51.100.9", "203.0.113.1", "203.0.113.2"
 LAN_DEV4, ROUTER_LAN4 = "192.168.50.50", "192.168.50.1"
-MAC = {"upstream": "02:00:00:00:00:01", "lan": "02:00:00:00:01:50", "lab": "02:00:00:00:02:50", "guest": "02:00:00:00:03:50"}
+MAC = {"upstream": "02:00:00:00:00:01", "lan": "02:00:00:00:01:50", "lab": "02:00:00:00:02:50", "guest": "02:00:00:00:03:50", "wifi": "02:00:00:00:04:50"}
 
 failed = False
 
@@ -220,7 +223,7 @@ def configure(change):
 
 def main():
     sh("ip", "link", "set", "lo", "up")
-    for name in ("wan0", "lan0", "lab0", "guest0"):
+    for name in ("wan0", "lan0", "lab0", "guest0", "wifi0"):
         PORTS[name] = Port(name)
     open("/proc/sys/net/ipv6/conf/all/forwarding", "w").write("1")
     open("/proc/sys/net/ipv4/ip_forward", "w").write("1")
@@ -234,6 +237,10 @@ def main():
         sh("ip", "-6", "neigh", "add", addr, "lladdr", MAC[who], "dev", dev, "nud", "permanent")
     sh("ip", "neigh", "add", UPSTREAM4, "lladdr", MAC["upstream"], "dev", "wan0", "nud", "permanent")
     sh("ip", "neigh", "add", LAN_DEV4, "lladdr", MAC["lan"], "dev", "lan0", "nud", "permanent")
+    # The port Lignite is not given: up, with an address, and a machine on it.
+    sh("ip", "link", "set", "wifi0", "up")
+    sh("ip", "-6", "addr", "add", f"{ROUTER_WIFI6}/64", "dev", "wifi0", "nodad")
+    sh("ip", "-6", "neigh", "add", WIFI_DEV6, "lladdr", MAC["wifi"], "dev", "wifi0", "nud", "permanent")
     sh("ip", "-6", "route", "add", "default", "via", UPSTREAM6, "dev", "wan0")
     sh("ip", "route", "add", "default", "via", UPSTREAM4, "dev", "wan0")
 
@@ -346,6 +353,59 @@ def main():
     wan.send(tcp6(INTERNET6, LAN_DEV6, 50021, 22, 0x02), MAC["upstream"])
     out, seen = crossed("lan0", v=6, dst=LAN_DEV6, dport=22)
     check("while other ports stay closed", not out, str(seen["lan0"]))
+
+    print("== a port that is none of the networks, and letting it in to manage the router")
+    wifi = PORTS["wifi0"]
+
+    def knock(port, sport):
+        """Whether the router itself answers a connection attempt to one of its ports (nothing listens, so an answer is a refusal)."""
+        clear()
+        wifi.send(tcp6(WIFI_DEV6, ROUTER_WIFI6, sport, port, 0x02), MAC["wifi"])
+        return crossed("wifi0", v=6, src=ROUTER_WIFI6, dst=WIFI_DEV6, sport=port)
+
+    def pinged():
+        clear()
+        wifi.send(ping6(WIFI_DEV6, ROUTER_WIFI6), MAC["wifi"])
+        return crossed("wifi0", v=6, src=ROUTER_WIFI6, dst=WIFI_DEV6, type=129)
+
+    answered, seen = knock(22, 51000)
+    check("left alone, SSH through it gets no answer at all", not answered, str(seen["wifi0"]))
+    answered, seen = pinged()
+    check("nor does a ping", not answered, str(seen["wifi0"]))
+
+    def let_in(cfg):
+        cfg["system"]["managementInterfaces"] = ["wifi0"]
+
+    warnings = configure(let_in)
+    check("listing it is accepted, and the configuration check says what that means", "can be reached through wifi0, which is not one of the networks here" in warnings, warnings)
+    load_ruleset()
+    answered, seen = knock(22, 51001)
+    check("listed, a connection to the SSH port reaches the router", answered, str(seen["wifi0"]))
+    answered, seen = knock(8443, 51002)
+    check("and so does one to the console's port", answered, str(seen["wifi0"]))
+    answered, seen = pinged()
+    check("and a ping is answered", answered, str(seen["wifi0"]))
+    answered, seen = knock(445, 51003)
+    check("the router's other services stay closed to it", not answered, str(seen["wifi0"]))
+    clear()
+    wifi.send(udp6(WIFI_DEV6, ROUTER_WIFI6, 51004, 53), MAC["wifi"])
+    answered, seen = crossed("wifi0", v=6, src=ROUTER_WIFI6, dst=WIFI_DEV6)
+    check("its DNS among them", not answered, str(seen["wifi0"]))
+    clear()
+    wifi.send(tcp6(WIFI_DEV6, INTERNET6, 51005, 443, 0x02), MAC["wifi"])
+    out, seen = crossed("wan0", v=6, src=WIFI_DEV6)
+    check("nothing is routed for it to the internet", not out, str(seen["wan0"]))
+    wifi.send(tcp6(WIFI_DEV6, LAN_DEV6, 51006, 22, 0x02), MAC["wifi"])
+    out, seen = crossed("lan0", v=6, dst=LAN_DEV6)
+    check("or to the local networks", not out, str(seen["lan0"]))
+
+    def shut(cfg):
+        cfg["system"].pop("managementInterfaces")
+
+    configure(shut)
+    load_ruleset()
+    answered, seen = knock(22, 51007)
+    check("taken off the list, it is closed again", not answered, str(seen["wifi0"]))
 
     print("== IPv6 switched off")
 

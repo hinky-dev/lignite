@@ -131,6 +131,30 @@ itself on (`lignite platform` prints what it uses). What that changes:
   Lignite configures yet, so a Pi needs wired ports (its own, plus a USB
   adapter or VLANs on a managed switch).
 
+### Setting a machine up over Wi-Fi
+
+Once Lignite's firewall is up, the router's own SSH and console are open only
+to the networks that allow management access. An interface that is neither WAN
+nor LAN, which is what the Wi-Fi link is on a machine being set up over
+Wi-Fi, is closed: a session that is already open carries on, so the apply can
+still be confirmed from it, but the next connection is refused.
+
+Lignite can be told to let such an interface in without managing it:
+
+* **The installer asks** about every interface that has an address and will
+  be neither WAN nor LAN, and proposes "yes" for the one your SSH session
+  comes through (`LIGNITE_MANAGE_FROM="wlan0"` when nobody is there to ask).
+* **Later**, under **System → Management access → Also let in from these
+  interfaces**, or `system.managementInterfaces` in the configuration. From
+  the machine's own keyboard: add `"managementInterfaces": ["wlan0"]` to the
+  `system` section of `/etc/lignite/config.json` and run `lignite apply`.
+
+What it opens is SSH, the console and ping, through that interface, and
+nothing else: no DNS, no DHCP, nothing is routed for it. Lignite does not
+configure the interface and knows nothing about the network behind it, so
+every apply says so in a warning. It does not count as a way in when Lignite
+checks that a configuration cannot lock you out.
+
 ### Non-interactive install
 
 ```bash

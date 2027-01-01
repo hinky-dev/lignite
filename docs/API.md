@@ -496,7 +496,8 @@ type Config = {
            sshKeys?: Array<{name: string;    // label shown in the console
                             user: string;    // account on the router the key logs in to
                             key: string}>;   // "<type> <key>" from a .pub file, without its comment
-           sshPasswordLogin?: boolean};      // false: the SSH server accepts keys only (default true)
+           sshPasswordLogin?: boolean;       // false: the SSH server accepts keys only (default true)
+           managementInterfaces?: string[]}; // interfaces that are no network here but may reach SSH, the console and ping (e.g. "wlan0")
   networks: Network[];   // each network is also a firewall zone
   hosts: Host[];
   rules: Rule[];         // forwarding policy; first match wins; default is block

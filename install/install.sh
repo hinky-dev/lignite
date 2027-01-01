@@ -26,6 +26,8 @@
 #   LIGNITE_WAN        internet-facing interface         (default: ask)
 #   LIGNITE_LAN        local-network interface           (default: ask)
 #   LIGNITE_LAN_ADDR   router address on the LAN         (default: 192.168.10.1/24)
+#   LIGNITE_MANAGE_FROM  other interfaces that may reach SSH and the console, e.g. the
+#                      Wi-Fi link this machine is set up over (default: ask, else none)
 #   LIGNITE_PASSWORD   console password                  (default: ask)
 #   LIGNITE_FORCE=1    continue on an unsupported system
 
@@ -374,6 +376,45 @@ choose_interfaces() {
   done
 }
 
+# Interfaces that have an address but will be neither WAN nor LAN. Once the
+# firewall is up nothing reaches the router through them, which cuts off
+# whoever is setting the machine up over one (Wi-Fi, usually) at the next
+# connection. Lignite can be told to let SSH and the console in there.
+MANAGE_FROM=""
+choose_management() {
+  MANAGE_FROM="${LIGNITE_MANAGE_FROM:-}"
+  [ -z "$MANAGE_FROM" ] || return 0
+  local others sessions nic address via reply
+  # "name address" of every other interface that has an address.
+  others="$(ip -o -4 addr show scope global 2>/dev/null | awk -v wan="$WAN" -v lan="$LAN" '$2 != wan && $2 != lan && $2 != "lo" { sub(/\/.*/, "", $4); print $2, $4 }' || true)"
+  [ -n "$others" ] || return 0
+  # This machine's address in each SSH session open right now.
+  sessions="$(ss -Htnp state established 2>/dev/null | awk '/"sshd/ { a = $3; sub(/:[0-9]+$/, "", a); gsub(/^\[::ffff:|^\[|\]$/, "", a); print a }' || true)"
+  while read -r nic address; do
+    [ -n "$nic" ] || continue
+    via=no
+    if printf '%s\n' "$sessions" | grep -qxF "$address"; then via=yes; fi
+    if ! have_tty; then
+      if [ "$via" = yes ]; then
+        warn "an SSH session comes in through $nic ($address), which will be neither WAN nor LAN: once the firewall is up, new connections through it are refused. Set LIGNITE_MANAGE_FROM=$nic to keep SSH and the console reachable there."
+      fi
+      continue
+    fi
+    echo
+    if [ "$via" = yes ]; then
+      echo "You are connected through $nic ($address), which will be neither WAN nor LAN."
+      echo "Once the firewall is up, new connections through it are refused, unless"
+      echo "Lignite is told to let SSH and the console in there."
+      reply="$(ask "Keep SSH and the console reachable through $nic? (yes/no)" "yes")"
+    else
+      echo "$nic ($address) has an address but will be neither WAN nor LAN, so nothing"
+      echo "will reach this machine through it once the firewall is up."
+      reply="$(ask "Keep SSH and the console reachable through $nic? (yes/no)" "no")"
+    fi
+    case "$reply" in [Yy]|[Yy][Ee][Ss]) MANAGE_FROM="${MANAGE_FROM:+$MANAGE_FROM }$nic" ;; esac
+  done <<<"$others"
+}
+
 # Tells `lignite update` where this router's releases come from, when that is
 # not the default repository.
 record_release_source() {
@@ -394,8 +435,11 @@ write_configuration() {
     return
   fi
   choose_interfaces
-  say "Writing a starter configuration (WAN=$WAN, LAN=$LAN, $LAN_ADDR)"
-  "$BIN" init --wan "$WAN" --lan "$LAN" --lan-address "$LAN_ADDR"
+  choose_management
+  local nic extra=()
+  for nic in $MANAGE_FROM; do extra+=(--manage-from "$nic"); done
+  say "Writing a starter configuration (WAN=$WAN, LAN=$LAN, $LAN_ADDR${MANAGE_FROM:+, SSH and the console also from $MANAGE_FROM})"
+  "$BIN" init --wan "$WAN" --lan "$LAN" --lan-address "$LAN_ADDR" "${extra[@]}"
 }
 
 set_password() {
@@ -429,7 +473,7 @@ Lignite is installed. Nothing on your network has changed yet.
       Press Enter within 90 seconds to keep it. If you cannot (for example the
       change cut off your SSH session), the previous setup is restored.
 
-  After activation the console and SSH are reachable from the LAN side only:
+  After activation the console and SSH are reachable from the LAN side${MANAGE_FROM:+ and through $MANAGE_FROM} only:
       https://$(printf '%s' "${LAN_ADDR:-192.168.10.1/24}" | cut -d/ -f1):8443
 
   Update later with:               lignite update   (or System → Software in the console)
