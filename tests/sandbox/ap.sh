@@ -51,6 +51,8 @@ cleanup() {
   local status=$?
   if [ -s "$REPORT" ]; then
     annotate notice "ap sandbox results" "$(cat "$REPORT")"
+    # An annotation holds about 4000 characters: the end of a longer report goes in one of its own.
+    [ "$(wc -c < "$REPORT")" -gt 3900 ] && annotate notice "ap sandbox results, the end" "$(tail -c 3800 "$REPORT")"
     [ "$status" -ne 0 ] && annotate error "ap sandbox failures" "$(grep -E 'FAIL|rror|^            ' "$REPORT" || echo "exited with status $status before any check failed")"
   else
     annotate error "ap sandbox" "no results were produced (exit status $status)"
@@ -109,9 +111,12 @@ systemctl daemon-reload
 check "the service starts" systemctl enable --quiet --now "lignite-ap@$AP.service"
 on_air() { iw dev "$AP" info | grep -q 'type AP' && systemctl is-active --quiet "lignite-ap@$AP.service"; }
 check "and the radio becomes an access point" until_ok 20 on_air
-[ "$FAILED" -eq 0 ] || { echo "            what the service said:"; journalctl -u "lignite-ap@$AP.service" --no-pager -n 25 2>&1 | sed 's/^/            /'; }
-check "under the name that was configured" sh -c "iw dev '$AP' info | grep -qF 'ssid $NAME'"
-check "on the channel that was configured" sh -c "iw dev '$AP' info | grep -q 'channel 1 (2412 MHz)'"
+# The radio is an access point a moment before it is on the air: the country's rules are taken up first.
+named() { iw dev "$AP" info | grep -qF "ssid $NAME"; }
+on_channel() { iw dev "$AP" info | grep -q 'channel 1 (2412 MHz)'; }
+check "under the name that was configured" until_ok 20 named
+check "on the channel that was configured" until_ok 20 on_channel
+[ "$FAILED" -eq 0 ] || { echo "            what the radio and the service said:"; iw dev "$AP" info 2>&1 | sed 's/^/            /'; journalctl -u "lignite-ap@$AP.service" --no-pager -n 25 2>&1 | sed 's/^/            /'; }
 
 join() {  # join <passphrase>: a device tries to join with it
   [ -f "$WORK/sta.pid" ] && { kill "$(cat "$WORK/sta.pid")" 2>/dev/null; rm -f "$WORK/sta.pid"; sleep 1; }
@@ -125,8 +130,10 @@ join "$WRONG"
 check "one that does not know the passphrase is turned away" sh -c "sleep 12; ! iw dev '$STA' link | grep -q '^Connected to'"
 check "and the access point has nobody joined" sh -c "test \"\$(iw dev '$AP' station dump | grep -c '^Station ')\" = 0"
 join "$PASS"
+BEFORE="$FAILED"; FAILED=0
 check "one that knows it joins" until_ok 30 joined
 [ "$FAILED" -eq 0 ] || { echo "            what the device said:"; tail -n 20 "$WORK/sta.log" 2>/dev/null | sed 's/^/            /'; }
+[ "$BEFORE" -eq 0 ] || FAILED=1
 check "and the access point counts it" sh -c "test \"\$(iw dev '$AP' station dump | grep -c '^Station ')\" = 1"
 kill "$(cat "$WORK/sta.pid")" 2>/dev/null; rm -f "$WORK/sta.pid"
 

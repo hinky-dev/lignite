@@ -45,6 +45,8 @@ cleanup() {
   local status=$?
   if [ -s "$REPORT" ]; then
     annotate notice "platform sandbox results" "$(cat "$REPORT")"
+    # An annotation holds about 4000 characters: the end of a longer report goes in one of its own.
+    [ "$(wc -c < "$REPORT")" -gt 3900 ] && annotate notice "platform sandbox results, the end" "$(tail -c 3800 "$REPORT")"
     # A failed check is followed by what the program said, indented; that goes along.
     [ "$status" -ne 0 ] && annotate error "platform sandbox failures" "$(grep -E 'FAIL|rror|^            ' "$REPORT" || echo "exited with status $status before any check failed")"
   else
@@ -191,12 +193,12 @@ WAIT_ONLINE="$(sed -n 's/^ExecStart=\(\/[^ ]*\) --any$/\1/p' "$OUT/etc/systemd/s
 check "with two upstream networks, start-up is told that one of them online is enough" test -n "$WAIT_ONLINE"
 check "the program that waits is where Lignite says it is, and knows --any" sh -c "'$WAIT_ONLINE' --help 2>&1 | grep -q -- '--any'"
 # hostapd has no way of only checking its settings: it is started on each file, against a radio that
-# is not there. It reads the whole file first and says what it does not understand; failing to find
-# the radio afterwards is the expected end.
+# is not there. It reads the whole file first and says what it does not understand ("Line 7: ...",
+# "1 errors found in configuration file"); getting as far as not finding the radio is the expected end.
 hostapd_reads() {
   local said; said="$(timeout 20 hostapd "$1" 2>&1)"
   printf '%s\n' "$said"
-  printf '%s\n' "$said" | grep -q 'Configuration file' || return 1
+  printf '%s\n' "$said" | grep -Eq 'Could not read interface|driver initialization failed' || return 1
   ! printf '%s\n' "$said" | grep -Eqi 'errors? found in configuration|unknown configuration item|^Line [0-9]+:'
 }
 for port in wlan6 wlan7 wlan8; do
