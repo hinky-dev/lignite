@@ -161,6 +161,50 @@ fn system(cfg: &Config, r: &mut Report) {
     }
 }
 
+/// More than one way out: which one is used, and what Lignite does not do yet.
+fn several_upstreams(cfg: &Config, r: &mut Report) {
+    let mut ways: Vec<&Network> = cfg.networks.iter().filter(|n| n.default_route()).collect();
+    if ways.len() < 2 {
+        return;
+    }
+    ways.sort_by_key(|n| n.route_metric());
+    let tied: Vec<&str> = ways.iter().filter(|n| ways.iter().filter(|o| o.route_metric() == n.route_metric()).count() > 1).map(|n| n.name.as_str()).collect();
+    if !tied.is_empty() {
+        r.warn(
+            "networks",
+            format!("{} have the same metric ({}), so which of them carries the traffic is left to chance. Give each upstream network a metric of its own; the lowest is used first.", list(&tied), ways.iter().find(|n| n.name == tied[0]).map(|n| n.route_metric()).unwrap_or(0)),
+        );
+    } else {
+        let rest: Vec<&str> = ways[1..].iter().map(|n| n.name.as_str()).collect();
+        r.warn(
+            "networks",
+            format!(
+                "{} carries the traffic; {} {} over only when the link before it goes down. Lignite does not yet test whether the internet can be reached through a link that is up, so a provider that stops answering is not noticed.",
+                ways[0].name,
+                list(&rest),
+                if rest.len() == 1 { "takes" } else { "take" }
+            ),
+        );
+    }
+    // A rule names one network: what is allowed out through one upstream says
+    // nothing about another.
+    let open = |n: &Network| cfg.rules.iter().any(|rule| rule.enabled && rule.action == Action::Allow && rule.nat.is_none() && (rule.destination == n.name || rule.destination == ANY));
+    if ways.iter().any(|n| open(n)) {
+        for (i, n) in cfg.networks.iter().enumerate().filter(|(_, n)| n.default_route() && !open(n)) {
+            r.warn(format!("networks[{i}]"), format!("No rule allows anything out through {}. Rules that name another upstream network do not cover it: add one with {} as its destination for the networks that should use it.", n.name, n.name));
+        }
+    }
+}
+
+/// `A`, `A and B`, `A, B and C`.
+fn list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
 fn networks(cfg: &Config, r: &mut Report) {
     let mut names = HashSet::new();
     let mut ifnames = HashSet::new();
@@ -169,9 +213,7 @@ fn networks(cfg: &Config, r: &mut Report) {
     if !cfg.networks.iter().any(|n| n.kind == NetworkKind::Wan) {
         r.warn("networks", "No WAN network is defined; the router has no upstream.");
     }
-    if cfg.networks.iter().filter(|n| n.kind == NetworkKind::Wan && n.address.is_none() || n.gateway.is_some()).count() > 1 {
-        r.warn("networks", "More than one network provides a default route; multi-WAN failover is not managed yet.");
-    }
+    several_upstreams(cfg, r);
     if !cfg.networks.iter().any(|n| n.management) && !cfg.vpn.wireguard.iter().any(|t| t.management) {
         r.error("networks", "No network allows management access; you would be locked out of the console and SSH.");
     }
@@ -240,6 +282,13 @@ fn networks(cfg: &Config, r: &mut Report) {
         }
         if n.kind == NetworkKind::Lan && n.gateway.is_some() {
             r.error(format!("{p}.gateway"), "Only a WAN network takes a gateway.");
+        }
+        if let Some(m) = n.metric {
+            if n.kind == NetworkKind::Lan {
+                r.error(format!("{p}.metric"), "Only an upstream network takes a metric.");
+            } else if !(1..=65535).contains(&m) {
+                r.error(format!("{p}.metric"), "A metric is a number from 1 to 65535. Among several upstream networks the lowest is used first.");
+            }
         }
 
         if let Some(d) = &n.dhcp {
@@ -1023,7 +1072,7 @@ mod tests {
     fn long_interface_names_still_take_vlans() {
         // X710 ports (i40e) carry a port suffix: enp1s0f0np0 is 11 characters.
         let mut c = Config::starter("enp1s0f0np0", "enp1s0f1np1", "192.168.10.1/24");
-        let vlan = |name: &str, id: u16, third: u8| Network { name: name.into(), kind: NetworkKind::Lan, interface: "enp1s0f1np1".into(), vlan: Some(id), address: Some(format!("192.168.{third}.1/24")), gateway: None, mtu: None, dhcp: None, management: false, ping: true, ipv6: true };
+        let vlan = |name: &str, id: u16, third: u8| Network { name: name.into(), kind: NetworkKind::Lan, interface: "enp1s0f1np1".into(), vlan: Some(id), address: Some(format!("192.168.{third}.1/24")), gateway: None, mtu: None, dhcp: None, management: false, ping: true, ipv6: true, metric: None };
         c.networks.push(vlan("Guest", 20, 20));
         c.networks.push(vlan("Cameras", 1000, 30));
         assert_eq!(c.networks[2].ifname(), "enp1s0f1np1.20");
@@ -1319,6 +1368,61 @@ mod tests {
         // Versions this Lignite does not know are refused.
         let future: Config = serde_json::from_str(r#"{"version":3}"#).unwrap();
         assert!(errors(&future).iter().any(|e| e.starts_with("version")));
+    }
+
+    #[test]
+    fn several_upstream_networks_and_their_metrics() {
+        let warnings = |c: &Config| -> Vec<String> { validate(c).into_iter().filter(|i| i.severity == Severity::Warning && i.path.starts_with("networks")).map(|i| format!("{}: {}", i.path, i.message)).collect() };
+        let second = |c: &mut Config, metric: Option<u32>| {
+            let mut wifi = c.networks[0].clone();
+            wifi.name = "WIFI".into();
+            wifi.interface = "wlan0".into();
+            wifi.metric = metric;
+            c.networks.push(wifi);
+        };
+        // One upstream network: nothing to say, with or without a metric.
+        let mut c = Config::demo();
+        assert!(warnings(&c).is_empty(), "{:?}", warnings(&c));
+        c.networks[0].metric = Some(100);
+        assert_eq!(errors(&c), Vec::<String>::new());
+        assert!(warnings(&c).is_empty());
+
+        // Two with different metrics: which one goes first, and what is not done yet.
+        second(&mut c, Some(600));
+        assert_eq!(errors(&c), Vec::<String>::new());
+        let w = warnings(&c);
+        assert!(w.iter().any(|m| m.starts_with("networks: WAN carries the traffic; WIFI takes over only when the link before it goes down.") && m.contains("does not yet test whether the internet can be reached")), "{w:?}");
+        // A rule names one network: the new upstream carries nothing until one names it.
+        assert!(w.iter().any(|m| m.starts_with(&format!("networks[{}]: No rule allows anything out through WIFI.", c.networks.len() - 1))), "{w:?}");
+        let mut out = c.rules.iter().find(|r| r.destination == "WAN" && r.action == Action::Allow).cloned().expect("the demo lets something out");
+        out.id = "out-wifi".into();
+        out.destination = "WIFI".into();
+        c.rules.push(out);
+        assert!(!warnings(&c).iter().any(|m| m.contains("No rule allows anything out")), "{:?}", warnings(&c));
+        // The lower number goes first, whichever is listed first.
+        c.networks[0].metric = Some(700);
+        assert!(warnings(&c).iter().any(|m| m.starts_with("networks: WIFI carries the traffic; WAN takes over")));
+
+        // Left to the system, or given the same number: the order is chance, and that is said.
+        for (a, b, metric) in [(None, None, 1024), (Some(300), Some(300), 300), (None, Some(1024), 1024)] {
+            let mut c = Config::demo();
+            c.networks[0].metric = a;
+            second(&mut c, b);
+            assert!(warnings(&c).iter().any(|m| m.starts_with(&format!("networks: WAN and WIFI have the same metric ({metric}), so which of them carries the traffic is left to chance."))), "{a:?} {b:?}: {:?}", warnings(&c));
+        }
+
+        // The number itself.
+        let mut c = Config::demo();
+        for bad in [0, 65536, u32::MAX] {
+            c.networks[0].metric = Some(bad);
+            assert!(errors(&c).iter().any(|e| e.starts_with("networks[0].metric: A metric is a number from 1 to 65535")), "{bad}");
+        }
+        c.networks[0].metric = None;
+        c.networks[1].metric = Some(100);
+        assert!(errors(&c).iter().any(|e| e == "networks[1].metric: Only an upstream network takes a metric."));
+        // Left out of the file when there is none, so a configuration that does not use it is written as before.
+        assert!(!serde_json::to_string(&Config::demo()).unwrap().contains("metric"));
+        assert_eq!(serde_json::from_str::<Config>(&serde_json::to_string(&Config::demo()).unwrap()).unwrap(), Config::demo());
     }
 
     #[test]

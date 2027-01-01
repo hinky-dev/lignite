@@ -85,6 +85,8 @@ pub const WAIT_ONLINE_DROPIN: &str = "/etc/systemd/system/systemd-networkd-wait-
 /// How long start-up waits for the upstream port before going on without it.
 /// A port with a cable and a working provider is online well within this.
 pub const WAIT_ONLINE_SECS: u32 = 30;
+/// systemd's program for that wait, where Debian and Arch both keep it.
+pub const WAIT_ONLINE_PROGRAM: &str = "/usr/lib/systemd/systemd-networkd-wait-online";
 /// Slots in a port's receive ring. Card defaults (512 on Intel X710) overflow
 /// when a burst arrives while the processor is in a deep idle state.
 pub const RX_RING: u32 = 4096;
@@ -152,11 +154,7 @@ pub fn render(resolved: &Resolved, rt: &Runtime) -> Vec<RenderedFile> {
         file(RESOLV_CONF, format!("{HEADER}nameserver {}\nsearch {}\n", resolved.ext.effects.router_resolver.as_deref().unwrap_or("127.0.0.1"), cfg.system.domain), Subsystem::System),
         file(HOSTNAME_FILE, format!("{}\n", cfg.system.hostname), Subsystem::System),
         file(LINK_DROPIN, format!("{HEADER}# A receive ring large enough for a burst that arrives while the processor\n# is in a deep idle state. Applied by udev when a port appears; ports that\n# cannot do it keep what they have.\n[Link]\nRxBufferSize={RX_RING}\n"), Subsystem::Link),
-        file(
-            WAIT_ONLINE_DROPIN,
-            format!("{HEADER}# Start-up waits this long for the upstream port to come online, then goes\n# on without it: the local networks need their resolver whether or not the\n# provider is there. systemd's own limit is two minutes.\n[Service]\nTimeoutStartSec={WAIT_ONLINE_SECS}\n"),
-            Subsystem::Link,
-        ),
+        file(WAIT_ONLINE_DROPIN, wait_online(cfg), Subsystem::Link),
     ];
     if resolved.platform.is_arch() {
         files.push(file(DNSMASQ_MAIN, format!("{HEADER}# Arch's dnsmasq reads this file only; Lignite's settings are in the directory.\nconf-dir=/etc/dnsmasq.d/,*.conf\n"), Subsystem::Dnsmasq));
@@ -222,6 +220,19 @@ pub fn services(resolved: &Resolved) -> Vec<Service> {
     ]
 }
 
+/// What Lignite adds to systemd's wait for the network at start-up: a limit,
+/// and with several upstream networks, that one of them being online is
+/// enough. Left alone it waits for every one of them, so a second upstream
+/// that is not there (a phone that is not tethered) would hold every start up
+/// for the whole limit.
+fn wait_online(cfg: &Config) -> String {
+    let mut s = format!("{HEADER}# Start-up waits this long for the upstream port to come online, then goes\n# on without it: the local networks need their resolver whether or not the\n# provider is there. systemd's own limit is two minutes.\n[Service]\nTimeoutStartSec={WAIT_ONLINE_SECS}\n");
+    if cfg.networks.iter().filter(|n| n.kind == NetworkKind::Wan).count() > 1 {
+        let _ = write!(s, "# More than one upstream network: any one of them online will do.\nExecStart=\nExecStart={WAIT_ONLINE_PROGRAM} --any\n");
+    }
+    s
+}
+
 fn file(path: &str, content: String, subsystem: Subsystem) -> RenderedFile {
     RenderedFile { path: path.into(), content, mode: 0o644, subsystem, plugin: None }
 }
@@ -229,6 +240,7 @@ fn file(path: &str, content: String, subsystem: Subsystem) -> RenderedFile {
 fn sysctl(cfg: &Resolved) -> String {
     // IPv6 is only routed when it is switched on; the firewall decides what.
     let forward6 = u8::from(cfg.ipv6_active());
+    let several_upstreams = upstream_rp_filter(cfg);
     format!(
         "{HEADER}\
 net.ipv4.ip_forward = 1
@@ -245,8 +257,27 @@ net.ipv6.conf.all.accept_redirects = 0
 net.core.netdev_max_backlog = 16384
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
-"
+{several_upstreams}"
     )
+}
+
+/// With more than one upstream network, the kernel's strict check of where a
+/// packet came from is loosened on the upstream ports, and only there. Strict,
+/// it throws away everything that arrives on an upstream other than the one
+/// the router would itself use to answer: all of the second upstream's
+/// traffic while the first is up, and every open connection when they change
+/// places. Local ports keep the strict check.
+///
+/// The lines start with `-` so that a port which is not there (a USB adapter
+/// that is unplugged) is passed over; systemd applies them again when the port
+/// appears. Names are given with `/` between the parts, since a VLAN's own
+/// name has a dot in it.
+fn upstream_rp_filter(cfg: &Config) -> String {
+    let upstream: Vec<String> = cfg.networks.iter().filter(|n| n.kind == NetworkKind::Wan).map(|n| n.ifname()).collect();
+    if upstream.len() < 2 {
+        return String::new();
+    }
+    upstream.iter().map(|ifname| format!("-net/ipv4/conf/{ifname}/rp_filter = 2\n")).collect()
 }
 
 // ---- SSH keys ---------------------------------------------------------------
@@ -390,11 +421,22 @@ fn l3(cfg: &Resolved, n: &Network) -> String {
         (None, _) => {
             // The router resolves through its own dnsmasq, never the ISP's.
             let _ = writeln!(s, "DHCP=ipv4\n{v6_upstream_keys}\n\n[DHCPv4]\nUseDNS=no\nUseNTP=no\nUseHostname=no\nUseDomains=no");
+            // Where this upstream stands among several: the route learned
+            // here is preferred over one with a higher number.
+            if let Some(m) = n.metric {
+                let _ = writeln!(s, "RouteMetric={m}");
+            }
         }
         (Some(a), NetworkKind::Wan) => {
             let _ = writeln!(s, "Address={a}\n{v6_upstream_keys}");
-            if let Some(g) = &n.gateway {
-                let _ = writeln!(s, "Gateway={g}");
+            match (&n.gateway, n.metric) {
+                (Some(g), None) => {
+                    let _ = writeln!(s, "Gateway={g}");
+                }
+                (Some(g), Some(m)) => {
+                    let _ = writeln!(s, "\n[Route]\nGateway={g}\nMetric={m}");
+                }
+                (None, _) => {}
             }
         }
         (Some(a), NetworkKind::Lan) => {
@@ -417,7 +459,8 @@ fn l3(cfg: &Resolved, n: &Network) -> String {
         // DHCPv6 is started whatever the advertisement's flags say: providers
         // that delegate a block do not all set them. The hint asks for room
         // for sixteen networks; the provider may give less.
-        s.push_str("\n[IPv6AcceptRA]\nDHCPv6Client=always\nUseDNS=no\nUseDomains=no\n\n[DHCPv6]\nPrefixDelegationHint=::/60\nUseDNS=no\nUseNTP=no\nUseHostname=no\nUseDomains=no\n");
+        let metric = n.metric.map(|m| format!("RouteMetric={m}\n")).unwrap_or_default();
+        let _ = write!(s, "\n[IPv6AcceptRA]\nDHCPv6Client=always\nUseDNS=no\nUseDomains=no\n{metric}\n[DHCPv6]\nPrefixDelegationHint=::/60\nUseDNS=no\nUseNTP=no\nUseHostname=no\nUseDomains=no\n");
     }
     s
 }
@@ -775,6 +818,84 @@ mod tests {
 
     fn get<'a>(files: &'a [RenderedFile], path: &str) -> &'a str {
         files.iter().find(|f| f.path == path).map(|f| f.content.as_str()).unwrap_or_else(|| panic!("{path} not rendered"))
+    }
+
+    /// The demo with a second upstream network on Wi-Fi.
+    fn two_upstreams(first: Option<u32>, second: Option<u32>) -> Config {
+        let mut c = Config::demo();
+        c.networks[0].metric = first;
+        let mut wifi = c.networks[0].clone();
+        wifi.name = "WIFI".into();
+        wifi.interface = "wlan0".into();
+        wifi.metric = second;
+        c.networks.push(wifi);
+        c
+    }
+
+    #[test]
+    fn an_upstream_network_takes_its_metric_to_the_routes() {
+        let render = |c: &Config| super::render(&Resolved::without_plugins(c), &Runtime::default());
+        let wan = "/etc/systemd/network/10-lignite-enp1s0f0.network";
+        let wifi = "/etc/systemd/network/10-lignite-wlan0.network";
+
+        // None asked for: the file says nothing about it, as before.
+        let plain = render(&Config::demo());
+        assert!(!get(&plain, wan).contains("Metric"));
+
+        let files = render(&two_upstreams(Some(100), Some(600)));
+        // An address asked for by DHCP: the metric goes with what DHCP teaches.
+        assert!(get(&files, wan).contains("[DHCPv4]\nUseDNS=no\nUseNTP=no\nUseHostname=no\nUseDomains=no\nRouteMetric=100\n"), "{}", get(&files, wan));
+        assert!(get(&files, wifi).contains("[Match]\nName=wlan0\n") && get(&files, wifi).contains("DHCP=ipv4") && get(&files, wifi).contains("\nRouteMetric=600\n"));
+        // Only the metric is new in the first upstream's file.
+        assert_eq!(get(&files, wan).replace("RouteMetric=100\n", ""), get(&plain, wan));
+
+        // With IPv6 on, the route the provider's router advertises gets it too.
+        let mut v6 = two_upstreams(Some(100), Some(600));
+        v6.ipv6.enabled = true;
+        let text = get(&render(&v6), wifi).to_string();
+        assert!(text.contains("[IPv6AcceptRA]\nDHCPv6Client=always\nUseDNS=no\nUseDomains=no\nRouteMetric=600\n\n[DHCPv6]\n"), "{text}");
+
+        // A fixed address: the gateway becomes a route of its own, which can carry a metric.
+        let mut fixed = two_upstreams(None, Some(600));
+        fixed.networks[0].address = Some("203.0.113.2/24".into());
+        fixed.networks[0].gateway = Some("203.0.113.1".into());
+        assert!(get(&render(&fixed), wan).contains("\nGateway=203.0.113.1\n") && !get(&render(&fixed), wan).contains("[Route]"), "left as it was without a metric");
+        fixed.networks[0].metric = Some(50);
+        let text = get(&render(&fixed), wan).to_string();
+        assert!(text.contains("Address=203.0.113.2/24\n") && text.ends_with("\n[Route]\nGateway=203.0.113.1\nMetric=50\n"), "{text}");
+        assert_eq!(text.matches("Gateway=").count(), 1);
+    }
+
+    #[test]
+    fn several_upstream_networks_work_side_by_side() {
+        let render = |c: &Config| super::render(&Resolved::without_plugins(c), &Runtime::default());
+        let one = render(&Config::demo());
+        let two = render(&two_upstreams(Some(100), Some(600)));
+
+        // One upstream: strict everywhere, and the wait is for that one.
+        assert!(!get(&one, SYSCTL_CONF).contains("rp_filter = 2") && !get(&one, WAIT_ONLINE_DROPIN).contains("ExecStart"));
+
+        // Two: answers may arrive on the one that is not preferred, so the check of where a packet came
+        // from is loosened on the upstream ports, and on those only. A port that is not there is passed over.
+        let sysctl = get(&two, SYSCTL_CONF);
+        assert!(sysctl.contains("net.ipv4.conf.all.rp_filter = 1\nnet.ipv4.conf.default.rp_filter = 1\n"));
+        assert!(sysctl.ends_with("-net/ipv4/conf/enp1s0f0/rp_filter = 2\n-net/ipv4/conf/wlan0/rp_filter = 2\n"), "{sysctl}");
+        assert_eq!(sysctl.matches("rp_filter = 2").count(), 2, "no local port among them");
+        assert_eq!(sysctl.replace("-net/ipv4/conf/enp1s0f0/rp_filter = 2\n-net/ipv4/conf/wlan0/rp_filter = 2\n", ""), get(&one, SYSCTL_CONF));
+
+        // And one of them online is enough for start-up to go on.
+        let wait = get(&two, WAIT_ONLINE_DROPIN);
+        assert!(wait.contains("[Service]\nTimeoutStartSec=30\n") && wait.ends_with("ExecStart=\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any\n"), "{wait}");
+        // Both still count as upstream for that wait; local ports never do.
+        for port in ["enp1s0f0", "wlan0"] {
+            assert!(!get(&two, &format!("/etc/systemd/network/10-lignite-{port}.network")).contains("RequiredForOnline=no"));
+        }
+
+        // An upstream network on a VLAN is named with its dot, which is why the names are written with slashes.
+        let mut tagged = two_upstreams(None, None);
+        tagged.networks.last_mut().unwrap().interface = "enp1s0f0".into();
+        tagged.networks.last_mut().unwrap().vlan = Some(7);
+        assert!(get(&render(&tagged), SYSCTL_CONF).contains("-net/ipv4/conf/enp1s0f0.7/rp_filter = 2\n"));
     }
 
     #[test]

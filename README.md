@@ -127,9 +127,10 @@ itself on (`lignite platform` prints what it uses). What that changes:
 * **A Raspberry Pi needs the 64-bit Raspberry Pi OS.** There is no 32-bit
   build. Raspberry Pi OS manages the network with NetworkManager; the first
   apply hands the interfaces over to `systemd-networkd`, as it does from
-  Debian's `ifupdown`, and a rollback hands them back. Wi-Fi is not something
-  Lignite configures yet, so a Pi needs wired ports (its own, plus a USB
-  adapter or VLANs on a managed switch).
+  Debian's `ifupdown`, and a rollback hands them back. Lignite cannot run a
+  Wi-Fi access point, so a Pi needs wired ports for its local networks (its
+  own, plus a USB adapter or VLANs on a managed switch); its Wi-Fi can be an
+  upstream network, see below.
 
 ### Setting a machine up over Wi-Fi
 
@@ -154,6 +155,53 @@ nothing else: no DNS, no DHCP, nothing is routed for it. Lignite does not
 configure the interface and knows nothing about the network behind it, so
 every apply says so in a warning. It does not count as a way in when Lignite
 checks that a configuration cannot lock you out.
+
+### More than one upstream network, and Wi-Fi as one of them
+
+A router can have several upstream (WAN) networks: a provider's line and a
+tethered phone, or a cable and a Wi-Fi network it has joined. Each is a
+network of its own, with a **metric** that gives its place among them
+(**Networks → edit → Metric**, `metric` in the configuration):
+
+* **The lowest metric carries the traffic** for as long as its link is up.
+  When that link goes down its route goes with it and the next one takes
+  over; when it comes back, new connections use it again. Left empty, the
+  metric is the system's own (1024 for an address asked for by DHCP, 0 for a
+  fixed address with a gateway), and two upstream networks with the same
+  metric are called out: which one is used is then left to chance.
+* **The map shows the order.** With more than one upstream network, each
+  one's label on the 3D map carries its place (`1st`, `2nd`, …) and its
+  metric, and says which one is carrying the traffic right now, which is
+  standing by, and which has no route at the moment. The Networks table says
+  the same.
+* **A rule names one network.** What is allowed out through one upstream
+  network says nothing about another, so a new one carries nothing until
+  rules name it. Adding an upstream network offers to copy the rules that
+  let traffic out through the existing one, and the configuration check
+  warns while an upstream network has none.
+* **A Wi-Fi interface can be an upstream network**, and nothing else: Lignite
+  cannot run an access point. Lignite gives the interface its address and
+  its metric. Joining the Wi-Fi network, its name and passphrase, stays with
+  the program that does it on the router, `iwd` or `wpa_supplicant`; Lignite
+  keeps no Wi-Fi passphrases. The configuration check says so when nothing
+  is joining a network on that interface, when `iwd` is set to hand out the
+  address itself (two programs would then ask for one), and when
+  NetworkManager is the one running, because Lignite switches that off.
+* **What it does not do yet.** The switch is by link: Lignite does not test
+  whether the internet can be reached through a link that is up, so a
+  provider that stops answering is not noticed. The second upstream network
+  is for going out, not for being reached: an answer to something that came
+  in through it leaves by the preferred one. No load is shared between them.
+
+With several upstream networks, start-up waits until any one of them is
+online, not all, and the kernel's check of where a packet came from is
+loosened on the upstream ports only.
+
+`tests/sandbox/ipv6.sh` sends real packets through a router with two upstream
+networks: the one with the lower metric carries them behind its own address,
+nothing leaves through the other until a rule names it, it takes over when
+the first one's route goes, and the first gets new connections back when it
+returns.
 
 ### Non-interactive install
 
@@ -1102,7 +1150,13 @@ first boot there. Known gaps:
   wait has not been exercised against a real service restart yet.
 * **The release workflow has not run yet**, so there is no release for the
   installer to download until a `v*` tag is pushed and that build succeeds.
-* **One WAN.** No multi-WAN failover, no PPPoE, no hairpin NAT, no UPnP.
+* **Several upstream networks are ranked, not watched.** The one with the
+  lowest metric is used while its link is up; whether the internet can be
+  reached through it is not tested, and no load is shared. No PPPoE, no
+  hairpin NAT, no UPnP.
+* **Wi-Fi as an upstream network** has been tried with real packets in a
+  sandbox and in the console, not yet on a real Wi-Fi link. Lignite does not
+  join Wi-Fi networks and cannot run an access point.
 * **Tor** has been tested against a stand-in, not by carrying real traffic
   through the Tor network from a router. Bridges and pluggable transports for
   censored networks are not configurable yet.

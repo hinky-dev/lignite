@@ -263,9 +263,31 @@ pub struct Network {
     /// provider for addresses, a local one gets a subnet of what was delegated.
     #[serde(default = "yes")]
     pub ipv6: bool,
+    /// Where this upstream network stands among several: the one with the
+    /// lowest number carries the traffic for as long as its link is up, the
+    /// others wait their turn. `None` leaves what the system does by itself.
+    /// Upstream networks only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<u32>,
 }
 
+/// The metric a default route gets when none is asked for: what
+/// systemd-networkd gives a route learned by DHCP, and one written down.
+pub const METRIC_DHCP: u32 = 1024;
+pub const METRIC_STATIC: u32 = 0;
+
 impl Network {
+    /// Whether this network gives the router a way out: an upstream network
+    /// that asks for its address, or a fixed one that names a gateway.
+    pub fn default_route(&self) -> bool {
+        self.kind == NetworkKind::Wan && (self.address.is_none() || self.gateway.is_some())
+    }
+
+    /// The metric its default route ends up with.
+    pub fn route_metric(&self) -> u32 {
+        self.metric.unwrap_or(if self.address.is_none() { METRIC_DHCP } else { METRIC_STATIC })
+    }
+
     /// Kernel interface name carrying this network.
     ///
     /// A VLAN is normally `<parent>.<id>`. Linux caps interface names at 15
@@ -948,6 +970,7 @@ impl Config {
                     management: false,
                     ping: false,
                     ipv6: true,
+                    metric: None,
                 },
                 Network {
                     name: "LAN".into(),
@@ -961,6 +984,7 @@ impl Config {
                     management: true,
                     ping: true,
                     ipv6: true,
+                    metric: None,
                 },
             ],
             rules: vec![Rule {
@@ -1003,6 +1027,7 @@ impl Config {
             management: false,
             ping: true,
             ipv6: true,
+            metric: None,
         };
         c.networks.push(vlan("Guest", 20, 20));
         c.networks.push(vlan("IoT", 30, 30));

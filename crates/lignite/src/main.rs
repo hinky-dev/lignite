@@ -44,6 +44,7 @@ mod telemetry;
 mod traffic;
 mod update;
 mod vpn;
+mod wifi;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};

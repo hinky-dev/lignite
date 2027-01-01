@@ -23,6 +23,8 @@ export type Network = {
   ping: boolean;
   /** Takes part in IPv6 when it is switched on. */
   ipv6: boolean;
+  /** Upstream networks only: its place among several. The lowest carries the traffic while its link is up. */
+  metric?: number | null;
 };
 
 export type Host = {
@@ -126,6 +128,8 @@ export type StatusInterface = {
   txBytes: number;
   rxBps: number;
   txBps: number;
+  /** The metric of the default route through it right now, when there is one. */
+  defaultMetric?: number;
 };
 
 /** One half minute of the last hour: upstream traffic (average and highest rate), load, and memory in use. */
@@ -199,7 +203,9 @@ export type Alert = {
 };
 
 /** `enabled` is false for a port no network uses: it is switched off, so its link state is unknown. */
-export type PhysicalInterface = { name: string; driver: string | null; mac: string | null; speedMbps: number | null; up: boolean; enabled: boolean };
+export type PhysicalInterface = { name: string; driver: string | null; mac: string | null; speedMbps: number | null; up: boolean; enabled: boolean;
+  /** A Wi-Fi interface: it can be an upstream network, nothing else. */
+  wireless?: boolean };
 
 export type VpnStatus = {
   tunnels: Array<{

@@ -12,9 +12,10 @@ import { validCidr, validIPv4 } from '../topology';
 import { Field, Modal, Setting, Toggle, toNumber, useLive } from '../ui';
 import { ipv6Order, ipv6Part, makeFirst, ordinal } from '../ipv6';
 import { internetOffer, internetRule } from '../newnet';
+import { parseMetric, rulesForNewUpstream, upstreamCaption, upstreamMark, upstreamState, upstreams } from '../upstreams';
 import { RuleLink } from '../QuickRule';
 
-type Editing = { original: string | null; network: Network; vlan: string; mtu: string; lease: string };
+type Editing = { original: string | null; network: Network; vlan: string; mtu: string; lease: string; metric: string };
 
 const blank = (): Network => ({ name: '', kind: 'lan', interface: '', vlan: null, address: '', gateway: null, mtu: null, dhcp: null, management: false, ping: true, ipv6: true });
 
@@ -32,6 +33,7 @@ export default function Networks() {
   const [looking, setLooking] = createSignal(false);
   /** A local network just added, and the upstream network a rule could let it reach. */
   const [offer, setOffer] = createSignal<{ network: string; wan: string } | null>(null);
+  const [upstreamOffer, setUpstreamOffer] = createSignal<string | null>(null);
   /** Draft networks carried by a hardware port, tagged ones marked with their VLAN id. */
   const usedBy = (port: string) => cfg().networks.filter(n => n.interface === port);
   const openOn = (port: string) => {
@@ -39,11 +41,14 @@ export default function Networks() {
     patch({ interface: port });
   };
   const live = (zone: string) => status()?.interfaces.find(i => i.zone === zone);
+  // The upstream networks in the order they are used, and which one is carrying the traffic now.
+  const ways = createMemo(() => upstreams(cfg().networks, status()?.interfaces));
+  const wireless = (name: string) => !!nics.data()?.interfaces.find(i => i.name === name.trim())?.wireless;
   // Mirrors the router: Linux interface names stop at 15 characters, so a VLAN on a long parent name is vlan<id>.
   const ifname = (n: Network) => (!n.vlan ? n.interface : `${n.interface}.${n.vlan}`.length <= 15 ? `${n.interface}.${n.vlan}` : `vlan${n.vlan}`);
   const open = (n: Network | null) => {
     const network = structuredClone(n || blank());
-    setEditing({ original: n?.name ?? null, network, vlan: network.vlan ? String(network.vlan) : '', mtu: network.mtu ? String(network.mtu) : '', lease: String(network.dhcp?.leaseHours ?? 12) });
+    setEditing({ original: n?.name ?? null, network, vlan: network.vlan ? String(network.vlan) : '', mtu: network.mtu ? String(network.mtu) : '', lease: String(network.dhcp?.leaseHours ?? 12), metric: network.metric ? String(network.metric) : '' });
     setError('');
   };
   const patch = (p: Partial<Network>) => setEditing({ ...editing()!, network: { ...editing()!.network, ...p } });
@@ -81,6 +86,14 @@ export default function Networks() {
       n.mtu = mtu;
     } else n.mtu = null;
     if (n.kind === 'wan') n.dhcp = null;
+    // A place among the upstream networks is only for an upstream network.
+    delete n.metric;
+    if (n.kind === 'wan') {
+      const metric = parseMetric(state.metric);
+      if ('problem' in metric) return setError(metric.problem);
+      if (metric.metric !== null) n.metric = metric.metric;
+    }
+    if (wireless(n.interface) && n.kind === 'lan') return setError(`${n.interface} is a Wi-Fi interface. Lignite cannot run an access point yet, so a Wi-Fi interface can only be an upstream network.`);
     if (n.dhcp) {
       const lease = toNumber(state.lease);
       if (!validIPv4(n.dhcp.start) || !validIPv4(n.dhcp.end)) return setError('Enter the first and last address of the DHCP pool.');
@@ -97,7 +110,18 @@ export default function Networks() {
     if (!state.original) {
       const wan = internetOffer(cfg(), n.name);
       if (wan) setOffer({ network: n.name, wan });
+      // A new upstream network carries nothing until rules name it: offer the ones the other upstream has.
+      if (n.kind === 'wan' && rulesForNewUpstream(cfg(), n.name, () => '').length) setUpstreamOffer(n.name);
     }
+  }
+
+  const copies = (name: string) => rulesForNewUpstream(cfg(), name, () => crypto.randomUUID());
+  function addUpstreamRules() {
+    const name = upstreamOffer()!;
+    const rules = copies(name);
+    update(c => { c.rules.push(...(rules as typeof c.rules)); });
+    setUpstreamOffer(null);
+    toast(`${rules.length} ${rules.length === 1 ? 'rule now names' : 'rules now name'} ${name} too. They are on the Firewall page.`);
   }
 
   function addInternetRule() {
@@ -252,7 +276,7 @@ export default function Networks() {
                 {n => (
                   <tr>
                     <td><button class="rule-name" onClick={() => open(n)}>{n.name}</button></td>
-                    <td><span class="zone-chip">{n.kind === 'wan' ? 'Upstream (WAN)' : 'Local'}</span></td>
+                    <td><span class="zone-chip">{n.kind === 'wan' ? 'Upstream (WAN)' : 'Local'}</span><Show when={ways().find(u => u.name === n.name)}>{u => <small class="host-address">{[upstreamMark(u(), ways().length), upstreamCaption(u(), ways().length), upstreamState(u(), ways().length)].filter(Boolean).join(' · ')}</small>}</Show></td>
                     <td><code>{ifname(n)}</code><Show when={n.vlan}><small class="host-address">VLAN {n.vlan} on {n.interface}</small></Show></td>
                     <td><code>{n.address || 'DHCP client'}</code><small class="host-address">{live(n.name)?.addresses[0] && live(n.name)!.addresses[0] !== n.address ? `now ${live(n.name)!.addresses[0]}` : n.gateway ? `gateway ${n.gateway}` : ''}</small><Show when={live(n.name)?.addresses6?.[0]}><small class="host-address">{live(n.name)!.addresses6[0]}</small></Show></td>
                     <td>{n.dhcp ? <><code>{n.dhcp.start} – {n.dhcp.end}</code><small class="host-address">{n.dhcp.leaseHours} h leases</small></> : <span class="muted-note">Off</span>}</td>
@@ -402,6 +426,17 @@ export default function Networks() {
         <div class="table-footer"><span>Every machine the router has seen on its local networks, however it got its address. Machines that are off stay listed so they can be woken; click a column heading to sort. Scan looks on every local network for machines that are on but have not talked to the router. Find web pages has the router try the usual web ports on each machine that is online and links to the ones that answer; the links open in a new tab and only work from a network your firewall rules let reach that machine. Wake-on-LAN only works for a machine that has it switched on in its own settings and is connected by cable to the same network. To list a machine the router has never seen, add it as a host with its MAC address on the Firewall page.</span></div>
       </section>
 
+      <Show when={upstreamOffer()}>
+        {name => (
+          <Modal title={`Let the same traffic out through ${name()}?`} onClose={() => setUpstreamOffer(null)} intro={`${name()} is in your draft as another upstream network. A firewall rule names one network, so the rules that let your networks out today do not cover it.`}>
+            <p>This adds a copy of each of these rules to your draft, with <b>{name()}</b> as its destination:</p>
+            <ul class="plain-list"><For each={copies(name())}>{r => <li><b>{r.name.replace(` (${name()})`, '')}</b> <span class="muted-note">{r.source} → {name()}, {r.action.toLowerCase()}</span></li>}</For></ul>
+            <p class="muted-note">Say no to leave {name()} closed for now, or to write narrower rules yourself on the Firewall page. Until a rule names it, nothing is routed out through {name()}, even when it is the only upstream that is up.</p>
+            <div class="modal-actions"><button class="button" onClick={() => setUpstreamOffer(null)}>Not now</button><button class="button primary" onClick={addUpstreamRules}>Add the rules</button></div>
+          </Modal>
+        )}
+      </Show>
+
       <Show when={offer()}>
         {o => (
           <Modal title={`Let ${o().network} reach the internet?`} onClose={() => setOffer(null)} intro={`${o().network} is in your draft. A new network cannot reach anything until a firewall rule allows it.`}>
@@ -421,7 +456,7 @@ export default function Networks() {
                 <label>Kind<select value={state().network.kind} onChange={e => patch({ kind: e.currentTarget.value as Network['kind'], ...(e.currentTarget.value === 'wan' ? { dhcp: null } : {}) })}><option value="lan">Local network</option><option value="wan">Upstream (WAN)</option></select></label>
                 <label>Physical interface
                   <input required list="lignite-nics" placeholder="e.g. enp1s0f1" value={state().network.interface} onInput={e => patch({ interface: e.currentTarget.value })} />
-                  <datalist id="lignite-nics"><For each={nics.data()?.interfaces || []}>{i => <option value={i.name}>{[i.driver, speed(i.speedMbps), i.up ? 'link up' : 'no link', i.mac].filter(Boolean).join(' · ')}</option>}</For></datalist>
+                  <datalist id="lignite-nics"><For each={nics.data()?.interfaces || []}>{i => <option value={i.name}>{[i.wireless && 'Wi-Fi', i.driver, speed(i.speedMbps), i.up ? 'link up' : 'no link', i.mac].filter(Boolean).join(' · ')}</option>}</For></datalist>
                 </label>
                 <label>VLAN id<input inputmode="numeric" placeholder="untagged" value={state().vlan} onInput={e => setEditing({ ...state(), vlan: e.currentTarget.value })} /></label>
                 <label>{state().network.kind === 'wan' ? 'Address (empty = DHCP client)' : 'Router address'}<input placeholder={state().network.kind === 'wan' ? 'DHCP client' : '192.168.10.1/24'} value={state().network.address || ''} onInput={e => patch({ address: e.currentTarget.value })} /></label>
@@ -429,7 +464,14 @@ export default function Networks() {
                   <label>Gateway<input disabled={!state().network.address?.trim()} placeholder={state().network.address?.trim() ? '203.0.113.1' : 'from DHCP'} value={state().network.gateway || ''} onInput={e => patch({ gateway: e.currentTarget.value })} /></label>
                 </Show>
               </div>
-              <Show when={state().network.kind === 'wan'}><Field label="MTU"><input inputmode="numeric" placeholder="default" value={state().mtu} onInput={e => setEditing({ ...state(), mtu: e.currentTarget.value })} /></Field></Show>
+              <Show when={state().network.kind === 'wan'}>
+                <div class="form-grid">
+                  <label>MTU<input inputmode="numeric" placeholder="default" value={state().mtu} onInput={e => setEditing({ ...state(), mtu: e.currentTarget.value })} /></label>
+                  <label>Metric<input inputmode="numeric" placeholder={`system’s own (${state().network.address?.trim() ? 0 : 1024})`} value={state().metric} onInput={e => setEditing({ ...state(), metric: e.currentTarget.value })} /></label>
+                </div>
+                <p class="muted-note">The metric is this network’s place among several upstream networks: the one with the lowest number carries the traffic while its link is up, and the next takes over when that link goes down.</p>
+                <Show when={wireless(state().network.interface)}><p class="muted-note">{state().network.interface} is a Wi-Fi interface. Lignite gives it its address and its place among the upstream networks; joining the Wi-Fi network (its name and passphrase) stays with iwd or wpa_supplicant on the router.</p></Show>
+              </Show>
               <Show when={nics.error()}><p class="muted-note">The router’s interface list is unavailable; type the interface name.</p></Show>
               <Show when={state().network.kind === 'lan'}>
                 <label class="inspector-check"><input type="checkbox" checked={!!state().network.dhcp} onChange={e => patch({ dhcp: e.currentTarget.checked ? suggestPool(state().network.address) : null })} />Run a DHCP server on this network</label>

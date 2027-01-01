@@ -134,6 +134,10 @@ c["media"] = {"enabled": True, "name": "Lignite", "networks": ["LAN"], "folders"
 c["devices"] = {"identify": True}
 c["dns"]["records"] = [{"name": "nas.lan", "address": "192.168.10.9"}]
 c["plugins"] = {"tor": {"enabled": True, "settings": {"scope": "all", "networks": [], "routerTraffic": "tor", "directNtp": True}}}
+# A second upstream network, over a port this machine does not have, each with its metric.
+wan = next(n for n in c["networks"] if n["kind"] == "wan")
+wan["metric"] = 100
+c["networks"].append({**wan, "name": "WIFI", "interface": "wlan9", "metric": 600})
 json.dump(c, open(path, "w"))
 PY
 check "Lignite accepts it" lignite check
@@ -174,8 +178,17 @@ if [ "$FAMILY" = arch ]; then
   check "wsdd takes the arguments Lignite gives it" sh -c ". '$OUT/etc/conf.d/wsdd'; for a in --workgroup --ipv4only --interface; do case \" \$WSDD_PARAMS \" in *\" \$a \"*) wsdd --help 2>&1 | grep -q -- \"\$a\" || exit 1 ;; *) exit 1 ;; esac; done"
 fi
 check "the firewall rules name Tor's account on this system" grep -q "meta skuid \"$(value accounts.tor)\"" "$OUT/etc/nftables.conf"
+check "each upstream network's file carries its metric" sh -c "grep -qx 'RouteMetric=100' '$OUT/etc/systemd/network/10-lignite-eth0.network' && grep -qx 'RouteMetric=600' '$OUT/etc/systemd/network/10-lignite-wlan9.network'"
+WAIT_ONLINE="$(sed -n 's/^ExecStart=\(\/[^ ]*\) --any$/\1/p' "$OUT/etc/systemd/system/systemd-networkd-wait-online.service.d/10-lignite.conf")"
+check "with two upstream networks, start-up is told that one of them online is enough" test -n "$WAIT_ONLINE"
+check "the program that waits is where Lignite says it is, and knows --any" sh -c "'$WAIT_ONLINE' --help 2>&1 | grep -q -- '--any'"
 if unshare -n true 2>/dev/null; then
   check "the kernel accepts the firewall rules" unshare -n nft -c -f "$OUT/etc/nftables.conf"
+  # The lines about where a packet may come from, loaded the way apply loads the file, with one
+  # upstream port there and the other (wlan9) missing. Only those lines: the rest of the file
+  # is about the whole machine and not for a private name space.
+  grep rp_filter "$OUT/etc/sysctl.d/90-lignite.conf" > "$WORK/rp.conf"
+  check "the kernel settings load with an upstream port missing, and loosen the check on the one that is there" unshare -n sh -c "ip link add eth0 type dummy && ip link add eth1 type dummy && echo 1 > /proc/sys/net/ipv4/conf/eth0/rp_filter && echo 1 > /proc/sys/net/ipv4/conf/eth1/rp_filter && sysctl -e -q -p '$WORK/rp.conf' && test \"\$(cat /proc/sys/net/ipv4/conf/eth0/rp_filter)\" = 2 && test \"\$(cat /proc/sys/net/ipv4/conf/eth1/rp_filter)\" = 1"
 else
   note "the firewall rules were not given to the kernel: no private network namespace here"
 fi

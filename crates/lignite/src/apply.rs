@@ -663,7 +663,9 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
     // 2. Kernel settings and the firewall come first, so nothing below is ever
     //    reachable unfiltered.
     if changed.contains(&Subsystem::Sysctl) {
-        run.step("loading kernel settings", "sysctl", &["-q", "-p", render::SYSCTL_CONF]);
+        // `-e`: a setting for a port that is not there right now (an upstream
+        // USB adapter that is unplugged) is passed over, not an error.
+        run.step("loading kernel settings", "sysctl", &["-e", "-q", "-p", render::SYSCTL_CONF]);
     }
     if unit_files_changed {
         run.step("reloading systemd units", "systemctl", &["daemon-reload"]);

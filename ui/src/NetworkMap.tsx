@@ -7,7 +7,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ArrowRight } from 'lucide-solid';
 import type { ZoneInfo } from './topology';
 import { SCHEME_INFO, zoneColor } from './schemes';
-import { scheme } from './store';
+import { cfg, scheme, status } from './store';
+import { upstreamCaption, upstreamMark, upstreamSentence, upstreams } from './upstreams';
 import type { Rule } from './policy';
 import { connectionCurve } from './topologyGeometry';
 import { ANY_RADIUS, NODE_BASE, NODE_TOP, areaCaption, areaLabelPoint, connectionEnds, mapLayout, nodeShape, nodeStatus, ruleDestination, ruleLines, ruleSource, ruleTouches, type MapNode, type NodeShape } from './map';
@@ -315,6 +316,9 @@ export default function NetworkMap(props: {
     return { left: `${p?.x || 0}px`, top: `${p?.y || 0}px`, visibility: (p?.visible ? 'visible' : 'hidden') as 'visible' | 'hidden' };
   };
   const members = (zone: string) => props.nodes.filter(n => n.zone === zone);
+  // The upstream networks in the order they are used, and which one the router is using now.
+  const ways = createMemo(() => upstreams(cfg().networks, status()?.interfaces));
+  const way = (zone: string) => ways().find(u => u.name === zone);
   const hovered = () => node(hover()?.id);
   const now = () => Date.now() / 1000;
 
@@ -328,8 +332,13 @@ export default function NetworkMap(props: {
         <div class="map-caption">{dragging() ? 'DROP TO CREATE RULE' : props.connecting ? 'CHOOSE A DESTINATION' : props.caption}</div>
         <For each={props.zones}>
           {z => (
-            <button class="map-area-label" classList={{ selected: props.selected === `zone:${z.name}`, outside: z.kind !== 'lan' }} data-endpoint={`zone:${z.name}`} style={at(`zone:${z.name}`)} onClick={() => props.onEndpoint(`zone:${z.name}`)} aria-label={`Select network ${z.name}`}>
-              <i style={{ background: colorOf(z.name) }} /><strong>{z.name}</strong><small>{areaCaption(z.kind, members(z.name))}</small>
+            <button class="map-area-label" classList={{ selected: props.selected === `zone:${z.name}`, outside: z.kind !== 'lan', ranked: !!way(z.name) && ways().length > 1 }} data-endpoint={`zone:${z.name}`} style={at(`zone:${z.name}`)} onClick={() => props.onEndpoint(`zone:${z.name}`)}
+              aria-label={`Select network ${z.name}${way(z.name) ? `. ${upstreamSentence(way(z.name)!, ways().length)}` : ''}`} title={way(z.name) ? upstreamSentence(way(z.name)!, ways().length) : undefined}>
+              <i style={{ background: colorOf(z.name) }} /><strong>{z.name}</strong>
+              {/* Where an upstream network stands among several, and whether it is the one in use. */}
+              <Show when={way(z.name) && upstreamMark(way(z.name)!, ways().length)}><em class="map-upstream" classList={{ 'in-use': way(z.name)!.inUse, away: way(z.name)!.route === false, tied: way(z.name)!.tied }}>{upstreamMark(way(z.name)!, ways().length)}</em></Show>
+              {/* Among several upstream networks the metric is what the label has room for; the rest is in its tooltip. */}
+              <small>{way(z.name) && ways().length > 1 ? upstreamCaption(way(z.name)!, ways().length) : [areaCaption(z.kind, members(z.name)), way(z.name) && upstreamCaption(way(z.name)!, ways().length)].filter(Boolean).join(' · ')}</small>
             </button>
           )}
         </For>
@@ -362,6 +371,7 @@ export default function NetworkMap(props: {
         <div class="map-legend">
           <span><i class="key-online" />Online</span><span><i class="key-offline" />Seen before</span><span><i class="key-unseen" />Not observed</span>
           <span><i class="key-allow" />Allow rule</span><span><i class="key-block" />Block rule</span>
+          <Show when={ways().length > 1}><span><em class="map-upstream in-use">1st</em>Upstream in use</span><span><em class="map-upstream">2nd</em>Standing by</span><span><em class="map-upstream away">3rd</em>No route now</span></Show>
           <span class="map-hint">Drag to orbit · scroll to zoom</span>
         </div>
       </Show>

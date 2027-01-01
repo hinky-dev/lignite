@@ -230,6 +230,12 @@ nav .nav-child svg{width:15px;height:15px}
 .map-area-label small{font-size:8px;color:var(--d-9f8878)}
 .map-area-label:hover,.map-area-label:focus-visible,.map-area-label.selected{outline:1px solid var(--d-d4a280);background:var(--d-4b3425)}
 .map-area-label.any strong{font-size:8px;color:var(--d-b19b84)}
+.map-upstream{font-style:normal;font-size:8px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;padding:1px 5px;border-radius:3px;border:1px solid var(--d-93684c);color:var(--d-dbbeaa)}
+.map-upstream.in-use{background:var(--allow);border-color:var(--allow);color:var(--d-301a0dce)}
+.map-upstream.away{border-style:dashed;color:var(--d-9f8878)}
+.map-upstream.tied{border-color:var(--pending);color:var(--pending)}
+.map-area-label.ranked{flex-wrap:wrap;justify-content:center;row-gap:2px;max-width:150px}
+.map-area-label.ranked small{flex-basis:100%;text-align:center}
 .map-area-label.rule-drop-target,.network-map.connecting .map-area-label:hover{outline:2px solid var(--d-f0dfd3);background:var(--d-7f4f2c);color:var(--d-fbf2dd)}
 .map-router-label,.map-node-label{position:absolute;transform:translate(-50%,-100%);pointer-events:none;white-space:nowrap;z-index:3;font-size:9px;color:var(--d-e2ceb7);text-shadow:0 1px 3px #000000cc}
 .map-router-label{font-size:9px;letter-spacing:1.6px;text-transform:uppercase;color:var(--d-f0ebdf);font-weight:600}

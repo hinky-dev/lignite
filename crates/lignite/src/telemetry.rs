@@ -218,6 +218,10 @@ pub struct InterfaceStatus {
     pub tx_bytes: u64,
     pub rx_bps: f64,
     pub tx_bps: f64,
+    /// The metric of the default route through this interface right now, when
+    /// there is one. Among upstream networks the lowest carries the traffic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_metric: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -296,6 +300,25 @@ fn addresses6(sys: &Sys) -> HashMap<String, Vec<String>> {
     parse_addresses(&sys.run("ip", &["-j", "-6", "addr", "show", "scope", "global", "-temporary", "-deprecated"]).stdout)
 }
 
+/// The metric of the default route through each interface that has one. Where
+/// an interface has several, the lowest: that is the one the kernel uses.
+fn default_routes(sys: &Sys) -> HashMap<String, u32> {
+    parse_default_routes(&sys.run("ip", &["-j", "-4", "route", "show", "default"]).stdout)
+}
+
+fn parse_default_routes(json: &str) -> HashMap<String, u32> {
+    let mut map: HashMap<String, u32> = HashMap::new();
+    if let Ok(Value::Array(routes)) = serde_json::from_str::<Value>(json) {
+        for route in routes {
+            let Some(dev) = route["dev"].as_str() else { continue };
+            // No metric given means 0, the most preferred there is.
+            let metric = route["metric"].as_u64().unwrap_or(0) as u32;
+            map.entry(dev.to_string()).and_modify(|m| *m = (*m).min(metric)).or_insert(metric);
+        }
+    }
+    map
+}
+
 fn parse_addresses(json: &str) -> HashMap<String, Vec<String>> {
     let mut map = HashMap::new();
     if let Ok(Value::Array(links)) = serde_json::from_str::<Value>(json) {
@@ -331,6 +354,9 @@ pub fn status(sys: &Sys, cfg: &lignite_core::Resolved, telemetry: &Telemetry) ->
     };
 
     let addrs = addresses(sys);
+    let defaults = default_routes(sys);
+    // The demo's upstream networks are all there, each with the metric it was given.
+    let demo_metric = |name: &str| cfg.networks.iter().find(|n| n.name == name && n.default_route()).map(|n| n.route_metric());
     let addrs6 = if cfg.ipv6_active() { addresses6(sys) } else { HashMap::new() };
     // Demo mode shows what a provider's block looks like once handed on.
     let demo6: Vec<&str> = if demo { cfg.ipv6_networks().iter().map(|n| n.name.as_str()).collect() } else { vec![] };
@@ -367,6 +393,7 @@ pub fn status(sys: &Sys, cfg: &lignite_core::Resolved, telemetry: &Telemetry) ->
                 tx_bytes: s.tx,
                 rx_bps: s.rx_bps,
                 tx_bps: s.tx_bps,
+                default_metric: if demo { demo_metric(&z.name) } else { defaults.get(&z.ifname).copied() },
             }
         })
         .collect();
@@ -435,6 +462,8 @@ pub struct Nic {
     /// The interface is switched on. A port no network uses stays off, and
     /// then nothing can be said about its cable or module.
     pub enabled: bool,
+    /// A Wi-Fi interface: it can be an upstream network, nothing else.
+    pub wireless: bool,
 }
 
 /// Physical network cards (those backed by a device, so no VLANs or tunnels).
@@ -452,6 +481,7 @@ pub fn physical_interfaces(sys: &Sys) -> Vec<Nic> {
                 speed_mbps: sysfs(sys, &name, "speed").and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).map(|v| v as u32),
                 up: sysfs(sys, &name, "operstate").as_deref() == Some("up"),
                 enabled,
+                wireless: crate::wifi::is_wireless(sys, &name),
                 name,
             }
         })
@@ -641,6 +671,21 @@ fn read_alerts(sys: &Sys, limit: usize) -> Vec<Alert> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_route_through_each_interface() {
+        // As `ip -j -4 route show default` prints it: a tethered phone, Wi-Fi, and a route with no metric.
+        let json = r#"[{"dst":"default","gateway":"10.81.0.1","dev":"enp0s20f0u8","protocol":"dhcp","prefsrc":"10.81.0.7","metric":100,"flags":[]},
+                       {"dst":"default","gateway":"192.168.11.1","dev":"wlan0","protocol":"dhcp","prefsrc":"192.168.11.198","metric":600,"flags":[]},
+                       {"dst":"default","gateway":"192.168.11.1","dev":"wlan0","protocol":"static","metric":2048,"flags":[]},
+                       {"dst":"default","gateway":"203.0.113.1","dev":"eno1","flags":[]}]"#;
+        let routes = parse_default_routes(json);
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes["enp0s20f0u8"], 100);
+        assert_eq!(routes["wlan0"], 600, "of two through one interface, the one the kernel uses");
+        assert_eq!(routes["eno1"], 0, "no metric is the most preferred there is");
+        assert!(parse_default_routes("").is_empty() && parse_default_routes("[]").is_empty());
+    }
 
     #[test]
     fn the_last_hour_is_kept_as_half_minutes() {

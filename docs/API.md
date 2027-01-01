@@ -52,7 +52,7 @@ the API at all proves the change did not lock them out.
 |---|---|---|
 | GET | `/api/status` | see `Status` |
 | GET | `/api/history` | `{stepSecs, points: HourPoint[]}` — the last hour of upstream traffic, load and memory, one point per `stepSecs` (30); kept in memory, so it starts afresh with the service. `HourPoint`: `{time, rxBps, txBps, rxPeakBps, txPeakBps, load1, memUsedKb, swapUsedKb}`, where `time` is when its half minute began, the rates are its average and its highest two-second reading, and the rest are averages |
-| GET | `/api/interfaces` | `{interfaces:[{name, driver, mac, speedMbps, up, enabled}]}` — every hardware network port, used or not. `enabled` is false for a port no network uses (it is switched off, so `up` says nothing about its cable). VLANs and tunnels are not listed. |
+| GET | `/api/interfaces` | `{interfaces:[{name, driver, mac, speedMbps, up, enabled, wireless}]}` — every hardware network port, used or not. `wireless` marks a Wi-Fi interface, which can only be an upstream network. `enabled` is false for a port no network uses (it is switched off, so `up` says nothing about its cable). VLANs and tunnels are not listed. |
 | GET | `/api/firewall/counters` | `{rules:{[ruleId]:{packets, bytes}}}` |
 | GET | `/api/firewall/ruleset` | `{text}` — the live `nft list table inet lignite` |
 | GET | `/api/dns/stats` | see `DnsStats` |
@@ -74,7 +74,8 @@ type Status = {
            addresses: string[];
            addresses6: string[];                // public IPv6 addresses; empty when off or none yet
            rxBytes: number; txBytes: number;
-           rxBps: number; txBps: number}>;      // Bps = bits per second
+           rxBps: number; txBps: number;        // Bps = bits per second
+           defaultMetric?: number}>;            // metric of the default route through it now, when there is one
   services: Array<{unit: string; wanted: boolean; active: boolean}>;
   leases: Array<{mac: string; address: string; hostname: string|null;
            expires: number; zone: string|null}>; // expires = unix seconds
@@ -571,6 +572,8 @@ type Network = {
   ping: boolean;
   ipv6: boolean;               // takes part when IPv6 is on (default true): an upstream network
                                // asks the provider, a local one hands addresses to its devices
+  metric?: number;             // upstream networks only, 1–65535: its place among several; the lowest
+                               // carries the traffic while its link is up (left out: the system's own)
 };
 
 type Host = {id: string; name: string; address: string; zone: string;

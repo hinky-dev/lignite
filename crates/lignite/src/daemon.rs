@@ -739,8 +739,8 @@ async fn get_interfaces(State(app): State<Arc<App>>) -> Api {
         let mut nics = if a.demo { vec![] } else { telemetry::physical_interfaces(&a.sys) };
         if a.demo {
             // The demo box has the two ports its sample networks use, plus an
-            // onboard port and a second card nobody has assigned yet.
-            for (i, (name, driver, in_use)) in [("enp1s0f0", "ixgbe", true), ("enp1s0f1", "ixgbe", true), ("eno1", "e1000e", false), ("enp2s0f0np0", "i40e", false), ("enp2s0f1np1", "i40e", false)].into_iter().enumerate() {
+            // onboard port, a second card nobody has assigned yet, and Wi-Fi.
+            for (i, (name, driver, in_use)) in [("enp1s0f0", "ixgbe", true), ("enp1s0f1", "ixgbe", true), ("eno1", "e1000e", false), ("enp2s0f0np0", "i40e", false), ("enp2s0f1np1", "i40e", false), ("wlan0", "iwlwifi", false)].into_iter().enumerate() {
                 nics.push(telemetry::Nic {
                     name: name.into(),
                     driver: Some(driver.into()),
@@ -748,6 +748,7 @@ async fn get_interfaces(State(app): State<Arc<App>>) -> Api {
                     speed_mbps: in_use.then_some(10_000),
                     up: in_use,
                     enabled: in_use,
+                    wireless: name.starts_with("wl"),
                 });
             }
         }

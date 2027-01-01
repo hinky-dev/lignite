@@ -407,6 +407,75 @@ def main():
     answered, seen = knock(22, 51007)
     check("taken off the list, it is closed again", not answered, str(seen["wifi0"]))
 
+    print("== a second upstream network, and which one carries the traffic")
+    wifi_gateway4, router_wifi4 = "198.18.0.1", "198.18.0.2"
+    sh("ip", "addr", "add", f"{router_wifi4}/24", "dev", "wifi0")
+    sh("ip", "neigh", "add", wifi_gateway4, "lladdr", MAC["wifi"], "dev", "wifi0", "nud", "permanent")
+
+    def second(cfg):
+        first = next(n for n in cfg["networks"] if n["name"] == "WAN")
+        first["metric"] = 100
+        cfg["networks"].append({**first, "name": "WIFI", "interface": "wifi0", "metric": 600})
+
+    warnings = configure(second)
+    check("the configuration check says which one goes first, and what it does not do yet", "WAN carries the traffic; WIFI takes over only when the link before it goes down" in warnings and "does not yet test whether the internet can be reached" in warnings, warnings)
+    check("and that no rule lets anything out through the new one", "No rule allows anything out through WIFI" in warnings, warnings)
+    load_ruleset()
+
+    def metric(port):
+        """The metric Lignite wrote for the routes systemd-networkd learns on a port."""
+        text = open(os.path.join(ROOT, f"etc/systemd/network/10-lignite-{port}.network")).read()
+        return next(line.split("=")[1] for line in text.splitlines() if line.startswith("RouteMetric="))
+
+    # The routes systemd-networkd would install from those two files.
+    check("each upstream network's file carries its metric", (metric("wan0"), metric("wifi0")) == ("100", "600"), f"{metric('wan0')} {metric('wifi0')}")
+    sh("ip", "route", "del", "default")
+    sh("ip", "route", "add", "default", "via", UPSTREAM4, "dev", "wan0", "metric", metric("wan0"))
+    sh("ip", "route", "add", "default", "via", wifi_gateway4, "dev", "wifi0", "metric", metric("wifi0"))
+    # The kernel settings Lignite wrote about where a packet may come from, loaded as apply loads them.
+    rp = os.path.join(WORK, "rp.conf")
+    open(rp, "w").write("".join(line + "\n" for line in open(os.path.join(ROOT, "etc/sysctl.d/90-lignite.conf")).read().splitlines() if "rp_filter" in line))
+    # Every port starts strict here, whatever this machine's own defaults gave it.
+    for port in ("wan0", "wifi0", "lan0"):
+        open(f"/proc/sys/net/ipv4/conf/{port}/rp_filter", "w").write("1")
+    sh("sysctl", "-e", "-q", "-p", rp)
+    check("the check of where a packet came from is loosened on both upstream ports and on no local one", [open(f"/proc/sys/net/ipv4/conf/{port}/rp_filter").read().strip() for port in ("wan0", "wifi0", "lan0")] == ["2", "2", "1"])
+
+    def out4(sport):
+        """Which port a new connection from the local network to the internet leaves by, and as whom."""
+        clear()
+        lan.send(udp4(LAN_DEV4, INTERNET4, sport, 53), MAC["lan"], ethertype=b"\x08\x00")
+        settle()
+        seen = {name: port.take() for name, port in PORTS.items()}
+        return [(name, f["src"]) for name in ("wan0", "wifi0") for f in seen[name] if f.get("v") == 4 and f.get("dst") == INTERNET4 and f.get("dport") == 53]
+
+    check("with both up, the one with the lower metric carries the traffic, behind its own address", out4(42001) == [("wan0", ROUTER_WAN4)], str(out4(42002)))
+    # The first upstream's link goes down: systemd-networkd takes its route away.
+    sh("ip", "route", "del", "default", "via", UPSTREAM4, "dev", "wan0")
+    check("when it goes, nothing leaves through the other until a rule names that one", out4(42003) == [], str(out4(42004)))
+
+    def let_out(cfg):
+        cfg["rules"].append({**cfg["rules"][0], "id": "lan-wifi", "name": "LAN internet access (WIFI)", "source": "LAN", "destination": "WIFI"})
+
+    warnings = configure(let_out)
+    check("with such a rule the configuration check has nothing more to say about it", "No rule allows anything out through WIFI" not in warnings, warnings)
+    load_ruleset()
+    check("and the traffic takes the second upstream, behind that one's address", out4(42005) == [("wifi0", router_wifi4)], str(out4(42006)))
+    # The link comes back, and its route with it.
+    sh("ip", "route", "add", "default", "via", UPSTREAM4, "dev", "wan0", "metric", metric("wan0"))
+    check("when the first comes back, new connections go through it again", out4(42007) == [("wan0", ROUTER_WAN4)], str(out4(42008)))
+
+    def one_again(cfg):
+        cfg["networks"] = [n for n in cfg["networks"] if n["name"] != "WIFI"]
+        cfg["rules"] = [r for r in cfg["rules"] if r["id"] != "lan-wifi"]
+        next(n for n in cfg["networks"] if n["name"] == "WAN").pop("metric")
+
+    configure(one_again)
+    load_ruleset()
+    sh("ip", "route", "del", "default", "dev", "wifi0")
+    sh("ip", "route", "replace", "default", "via", UPSTREAM4, "dev", "wan0")
+    sh("ip", "addr", "del", f"{router_wifi4}/24", "dev", "wifi0")
+
     print("== IPv6 switched off")
 
     def off(cfg):

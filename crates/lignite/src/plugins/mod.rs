@@ -322,6 +322,8 @@ pub fn resolve<'a>(sys: &Sys, cfg: &'a Config) -> Resolved<'a> {
             ext.fail(id, "it is not installed on this router");
         }
     }
+    // What the system itself has to say about this configuration.
+    ext.issues.extend(crate::wifi::issues(sys, cfg));
     Resolved { cfg, ext, platform: platform(sys) }
 }
 
