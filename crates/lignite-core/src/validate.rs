@@ -317,7 +317,7 @@ fn networks(cfg: &Config, r: &mut Report) {
             }
         }
         if n.kind == NetworkKind::Wan && n.management {
-            r.warn(format!("{p}.management"), "The console and SSH will be reachable from the internet.");
+            r.warn(format!("{p}.management"), "The console and SSH will be reachable from this network's side: from the internet, when that is where it leads.");
         }
     }
 }

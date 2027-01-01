@@ -237,6 +237,8 @@ curl_https() {
       5|6|7|18|28|35|52|55|56|92) ;;   # lookup, connect or transfer trouble: worth a new connection
       *) return "$rc" ;;               # the server said no: final
     esac
+    # curl has just said why it gave up; say that this is not the end.
+    echo "    That try did not get through; trying again on a new connection." >&2
   done
   curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --retry 2 "$@"
 }
@@ -536,12 +538,21 @@ write_configuration() {
   if [ -n "$WAN_MANAGEMENT" ]; then extra+=(--wan-management); also="${also:+$also and }the WAN side"; fi
   if [ -n "$WIFI_NAME" ]; then extra+=(--wifi-name "$WIFI_NAME" --wifi-country "$WIFI_COUNTRY"); fi
   say "Writing a starter configuration (WAN=$WAN, LAN=$LAN, $LAN_ADDR${WIFI_NAME:+, as the Wi-Fi network $WIFI_NAME}${also:+, SSH and the console also from $also})"
-  "$BIN" init --wan "$WAN" --lan "$LAN" --lan-address "$LAN_ADDR" "${extra[@]}"
-  if [ -n "$WIFI_PASSPHRASE" ]; then
-    # Straight to the router's own store, where only root can read it; never on a command line.
+  if [ -n "$WIFI_PASSPHRASE" ] && "$BIN" init --help 2>/dev/null | grep -q -- --wifi-passphrase-stdin; then
+    # Straight to the router's own store, where only root can read it; never
+    # on a command line. It goes in with the configuration, so that nothing
+    # reports it missing in between.
+    printf '%s\n' "$WIFI_PASSPHRASE" | "$BIN" init --wan "$WAN" --lan "$LAN" --lan-address "$LAN_ADDR" "${extra[@]}" --wifi-passphrase-stdin
+    WIFI_PASSPHRASE=""
+    say "Stored the passphrase of the Wi-Fi network $WIFI_NAME"
+  elif [ -n "$WIFI_PASSPHRASE" ]; then
+    # A release from before init took the passphrase itself.
+    "$BIN" init --wan "$WAN" --lan "$LAN" --lan-address "$LAN_ADDR" "${extra[@]}"
     printf '%s\n' "$WIFI_PASSPHRASE" | "$BIN" wifi passphrase LAN --stdin >/dev/null
     WIFI_PASSPHRASE=""
     say "Stored the passphrase of the Wi-Fi network $WIFI_NAME"
+  else
+    "$BIN" init --wan "$WAN" --lan "$LAN" --lan-address "$LAN_ADDR" "${extra[@]}"
   fi
 }
 
@@ -559,6 +570,30 @@ set_password() {
   fi
 }
 
+# How to activate. Someone who set this machine up from its WAN side may lose
+# the session at that moment and has to find the machine again first, so they
+# get a longer wait and the command that works from a new session.
+activation_help() {
+  if [ -n "$WAN_MANAGEMENT" ]; then
+    cat <<HELP
+  Activate from a root terminal:   lignite apply --confirm 600
+      Interfaces, firewall, DHCP and DNS switch to the Lignite configuration.
+      Press Enter within 10 minutes to keep it. $WAN may come back with another
+      address than it has now, and this session then stops answering: look the
+      machine up on the router it gets its address from, sign in again at the
+      new address and run 'lignite confirm' there. If nobody confirms in time,
+      the previous setup is restored.
+HELP
+  else
+    cat <<HELP
+  Activate from a root terminal:   lignite apply
+      Interfaces, firewall, DHCP and DNS switch to the Lignite configuration.
+      Press Enter within 90 seconds to keep it. If you cannot (for example the
+      change cut off your SSH session), the previous setup is restored.
+HELP
+  fi
+}
+
 finish() {
   systemctl enable --quiet lignite.service
   systemctl restart lignite.service
@@ -571,15 +606,11 @@ Lignite is installed. Nothing on your network has changed yet.
   Console (staged configuration):  https://${addr:-<this machine>}:8443
       The certificate is self-signed; your browser will ask you to accept it.
 
-  Activate from a root terminal:   lignite apply
-      Interfaces, firewall, DHCP and DNS switch to the Lignite configuration.
-      Press Enter within 90 seconds to keep it. If you cannot (for example the
-      change cut off your SSH session), the previous setup is restored.
+$(activation_help)
 
-  After activation the console and SSH are reachable from the LAN side${MANAGE_FROM:+ and through $MANAGE_FROM}${WAN_MANAGEMENT:+ and the WAN side} only:
+  After activation the console and SSH are reachable only from the LAN side${MANAGE_FROM:+ and through $MANAGE_FROM}${WAN_MANAGEMENT:+ and from the WAN side}:
       https://$(printf '%s' "${LAN_ADDR:-192.168.10.1/24}" | cut -d/ -f1):8443${WAN_MANAGEMENT:+
-      From the WAN side: at the address $WAN has then. It may not be the one it has
-      now; the router it gets it from lists it. Find it and confirm within the wait.}
+      From the WAN side: at the address $WAN has then.}
 
   Update later with:               lignite update   (or System → Software in the console)
 

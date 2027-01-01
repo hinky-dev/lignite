@@ -19,6 +19,8 @@ use std::net::Ipv4Addr;
 
 pub const CONFIG_PATH: &str = "/etc/lignite/config.json";
 pub const STATE_PATH: &str = "/var/lib/lignite/state.json";
+/// The services that ran this machine's network before the first activation.
+const TAKEN_OVER_PATH: &str = "/var/lib/lignite/taken-over.json";
 pub const GENERATIONS_DIR: &str = "/var/lib/lignite/generations";
 pub const PORTAL_SESSIONS_PATH: &str = "/var/lib/lignite/portal-sessions.json";
 const LOCK_PATH: &str = "/run/lignite/apply.lock";
@@ -933,11 +935,68 @@ fn take_over_networking(run: &mut Run) {
         }
     }
     for unit in ["NetworkManager.service", "dhcpcd.service", "systemd-resolved.service"] {
-        if run.quiet("systemctl", &["is-active", "--quiet", unit]) || run.quiet("systemctl", &["is-enabled", "--quiet", unit]) {
+        let active = run.quiet("systemctl", &["is-active", "--quiet", unit]);
+        let enabled = run.quiet("systemctl", &["is-enabled", "--quiet", unit]);
+        if active || enabled {
+            // Written down first: if this apply is not kept, these are what
+            // gave the machine its network, and they have to come back.
+            if run.sys.exec {
+                remember_taken_over(run.sys, unit, enabled, active);
+            }
             run.step(&format!("disabling {unit}"), "systemctl", &["disable", "--quiet", "--now", unit]);
             run.note(format!("{unit} disabled (Lignite manages this instead)"));
         }
     }
+}
+
+/// A service that ran this machine's network before Lignite, and how
+/// Lignite found it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TakenOver {
+    unit: String,
+    enabled: bool,
+    active: bool,
+}
+
+fn taken_over(sys: &Sys) -> Vec<TakenOver> {
+    sys.read(TAKEN_OVER_PATH).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Keeps the first sighting of a unit: later applies find it already off.
+fn remember_taken_over(sys: &Sys, unit: &str, enabled: bool, active: bool) {
+    let mut list = taken_over(sys);
+    if list.iter().any(|t| t.unit == unit) {
+        return;
+    }
+    list.push(TakenOver { unit: unit.to_string(), enabled, active });
+    if let Ok(text) = serde_json::to_string_pretty(&list) {
+        let _ = sys.write(TAKEN_OVER_PATH, &text, 0o600);
+    }
+}
+
+/// Gives the network back to the services Lignite switched off when it took
+/// over. True when at least one of them is running again.
+fn hand_back_services(run: &mut Run, ifupdown_restored: bool) -> bool {
+    let mut list = taken_over(run.sys);
+    // A machine taken over before this was written down, with nothing else to
+    // return to: a NetworkManager that is installed and switched off is the
+    // likeliest thing to have run its network, and better than no network.
+    const GUESS: &str = "NetworkManager.service";
+    if list.is_empty() && !ifupdown_restored && run.quiet("systemctl", &["cat", GUESS]) && !run.quiet("systemctl", &["is-enabled", "--quiet", GUESS]) {
+        run.note(format!("nothing says what ran this machine's network before Lignite; {GUESS} is installed and switched off, so it is started"));
+        list.push(TakenOver { unit: GUESS.to_string(), enabled: true, active: true });
+    }
+    let mut any = false;
+    for t in &list {
+        let args: &[&str] = if t.enabled { &["enable", "--quiet", "--now", &t.unit] } else { &["start", &t.unit] };
+        if run.step(&format!("starting {} again", t.unit), "systemctl", args) {
+            run.note(format!("{} is running again, as before Lignite", t.unit));
+            any = true;
+        }
+    }
+    let _ = run.sys.remove(TAKEN_OVER_PATH);
+    any
 }
 
 const BACKUP_SUFFIX: &str = ".pre-lignite";
@@ -1029,11 +1088,11 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
     for zone in cfg.iter().flat_map(|c| c.zones()) {
         let _ = sys.run("ip", &["-4", "addr", "flush", "dev", &zone.ifname, "scope", "global"]);
     }
-    if restored {
-        if run.step("restarting ifupdown", "systemctl", &["restart", "networking.service"]) {
-            run.note("previous network configuration restored");
-        }
-    } else {
+    if restored && run.step("restarting ifupdown", "systemctl", &["restart", "networking.service"]) {
+        run.note("previous network configuration restored");
+    }
+    let handed_back = hand_back_services(&mut run, restored);
+    if !restored && !handed_back {
         run.note("no earlier network configuration was saved; interfaces are left unconfigured");
     }
     run.ok
@@ -1109,6 +1168,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Sys::new(Some(dir), false)
+    }
+
+    #[test]
+    fn what_ran_the_network_before_is_written_down_once_and_handed_back() {
+        let sys = scratch("taken-over");
+        assert!(taken_over(&sys).is_empty());
+        remember_taken_over(&sys, "NetworkManager.service", true, true);
+        remember_taken_over(&sys, "systemd-resolved.service", false, true);
+        // A later apply finds it switched off; the first sighting stays.
+        remember_taken_over(&sys, "NetworkManager.service", false, false);
+        assert_eq!(
+            taken_over(&sys),
+            [TakenOver { unit: "NetworkManager.service".into(), enabled: true, active: true }, TakenOver { unit: "systemd-resolved.service".into(), enabled: false, active: true }]
+        );
+        let mut log = vec![];
+        let mut run = Run { sys: &sys, log: &mut log, ok: true };
+        assert!(hand_back_services(&mut run, false));
+        assert!(run.ok);
+        assert_eq!(log, ["NetworkManager.service is running again, as before Lignite", "systemd-resolved.service is running again, as before Lignite"]);
+        // Handed back once: the note goes with it.
+        assert!(taken_over(&sys).is_empty());
     }
 
     #[test]

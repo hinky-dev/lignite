@@ -116,6 +116,10 @@ enum Command {
         /// with `lignite wifi passphrase LAN` before applying.
         #[arg(long, requires = "wifi_name")]
         wifi_open: bool,
+        /// Read the Wi-Fi network's passphrase as one line from standard
+        /// input and store it with the configuration.
+        #[arg(long, requires = "wifi_name", conflicts_with = "wifi_open")]
+        wifi_passphrase_stdin: bool,
         /// Replace an existing configuration.
         #[arg(long)]
         force: bool,
@@ -522,7 +526,7 @@ fn run(cli: Cli) -> Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             runtime.block_on(daemon::run(daemon::Options { sys, demo, http, listen }))
         }
-        Command::Init { wan, lan, lan_address, manage_from, wan_management, wifi_name, wifi_country, wifi_open, force } => {
+        Command::Init { wan, lan, lan_address, manage_from, wan_management, wifi_name, wifi_country, wifi_open, wifi_passphrase_stdin, force } => {
             require_root(&sys)?;
             if sys.exists(apply::CONFIG_PATH) && !force {
                 bail!("a configuration already exists; pass --force to replace it");
@@ -546,6 +550,13 @@ fn run(cli: Cli) -> Result<()> {
                 let ap = AccessPoint { id: format!("ap-{:08x}", rand::random::<u32>()), ssid, band, channel, width, country: country.to_ascii_uppercase(), security: if wifi_open { WifiSecurity::Open } else { WifiSecurity::Wpa2 }, hidden: false, isolate: false };
                 if let Some(n) = cfg.networks.iter_mut().find(|n| n.kind == lignite_core::config::NetworkKind::Lan) {
                     n.access_point = Some(ap.clone());
+                }
+                if wifi_passphrase_stdin {
+                    // Stored before the configuration is looked over, so that
+                    // nothing below says it is missing.
+                    let mut line = String::new();
+                    std::io::stdin().lock().read_line(&mut line)?;
+                    wifi::set_passphrase(&sys, &ap.id, line.trim_end_matches(['\r', '\n']))?;
                 }
                 access_point = Some(ap);
             }
