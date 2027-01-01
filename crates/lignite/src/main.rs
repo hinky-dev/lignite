@@ -99,6 +99,23 @@ enum Command {
         /// console, such as the Wi-Fi link the machine is being set up over. May be given more than once.
         #[arg(long = "manage-from", value_name = "INTERFACE")]
         manage_from: Vec<String>,
+        /// Let SSH and the console in from the internet-facing side as well.
+        /// For a machine that is set up and looked after from there, such as
+        /// one whose only cable goes to the network it sits behind.
+        #[arg(long)]
+        wan_management: bool,
+        /// The local network is a Wi-Fi network this machine offers (an
+        /// access point) under this name. For a LAN interface that is a radio.
+        #[arg(long, value_name = "NAME", requires = "wifi_country")]
+        wifi_name: Option<String>,
+        /// The country the radio is in, as its two-letter code: it decides
+        /// which channels may be used.
+        #[arg(long, value_name = "CODE", requires = "wifi_name")]
+        wifi_country: Option<String>,
+        /// The Wi-Fi network takes no passphrase. Without this, store one
+        /// with `lignite wifi passphrase LAN` before applying.
+        #[arg(long, requires = "wifi_name")]
+        wifi_open: bool,
         /// Replace an existing configuration.
         #[arg(long)]
         force: bool,
@@ -505,13 +522,33 @@ fn run(cli: Cli) -> Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             runtime.block_on(daemon::run(daemon::Options { sys, demo, http, listen }))
         }
-        Command::Init { wan, lan, lan_address, manage_from, force } => {
+        Command::Init { wan, lan, lan_address, manage_from, wan_management, wifi_name, wifi_country, wifi_open, force } => {
             require_root(&sys)?;
             if sys.exists(apply::CONFIG_PATH) && !force {
                 bail!("a configuration already exists; pass --force to replace it");
             }
             let mut cfg = Config::starter(&wan, &lan, &lan_address);
             cfg.system.management_interfaces = manage_from;
+            if wan_management {
+                for n in cfg.networks.iter_mut().filter(|n| n.kind == lignite_core::config::NetworkKind::Wan) {
+                    n.management = true;
+                }
+            }
+            if wifi_name.is_none() && wifi::is_wireless(&sys, &lan) {
+                bail!("{lan} is a Wi-Fi interface, so the local network on it is a Wi-Fi network this machine offers. Give it a name and the country it is in: --wifi-name NAME --wifi-country CODE");
+            }
+            let mut access_point = None;
+            if let (Some(ssid), Some(country)) = (wifi_name, wifi_country) {
+                use lignite_core::config::{AccessPoint, WifiBand, WifiSecurity};
+                // 5 GHz on a channel every country allows, unless the radio is known to have only 2.4.
+                let only_24 = wifi::radio(&sys, &lan).is_some_and(|r| !r.has_band(WifiBand::Band5));
+                let (band, channel, width) = if only_24 { (WifiBand::Band24, 6, 20) } else { (WifiBand::Band5, 36, 80) };
+                let ap = AccessPoint { id: format!("ap-{:08x}", rand::random::<u32>()), ssid, band, channel, width, country: country.to_ascii_uppercase(), security: if wifi_open { WifiSecurity::Open } else { WifiSecurity::Wpa2 }, hidden: false, isolate: false };
+                if let Some(n) = cfg.networks.iter_mut().find(|n| n.kind == lignite_core::config::NetworkKind::Lan) {
+                    n.access_point = Some(ap.clone());
+                }
+                access_point = Some(ap);
+            }
             if let Some(name) = std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()).filter(|h| lignite_core::net::valid_hostname(h)) {
                 cfg.system.hostname = name;
             }
@@ -522,6 +559,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             let generation = apply::stage(&sys, &cfg)?;
             out!("Wrote {} (generation {generation}). Nothing is active yet: run `lignite apply`.", apply::CONFIG_PATH);
+            if let Some(ap) = access_point.filter(|ap| !wifi::ready(&sys, ap)) {
+                out!("The Wi-Fi network {} has no passphrase stored yet, and is not started without one: run `lignite wifi passphrase LAN` first.", ap.ssid);
+            }
             Ok(())
         }
         Command::Check { file } => {

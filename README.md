@@ -249,6 +249,24 @@ The configuration check asks the radio what it can do (with `iw`): a driver
 that cannot run an access point, or a band the radio does not have, is an
 error before anything is applied.
 
+**Installing onto a machine whose local network is Wi-Fi** (a Raspberry Pi
+with its one cable to the network it sits behind): name the Wi-Fi interface
+as the LAN, and the installer asks for the Wi-Fi name, the country and the
+passphrase, and stores the passphrase apart from the configuration. If you
+are connected through what will be the WAN side, it also asks whether SSH
+and the console should stay reachable from there, and proposes yes; without
+that, the only way in afterwards is the new Wi-Fi network. Say yes when that
+side is your own network, not when it is the internet. From a shell the same
+is `lignite init --wan eth0 --lan wlan0 --wifi-name NAME --wifi-country US
+--wan-management`.
+
+The WAN side asks for its address again when Lignite takes the interface
+over, and may be given a different one than it had: the session you applied
+from then hangs. Apply with a longer wait (`lignite apply --confirm 600`),
+look the new address up on the router that handed it out, and confirm there
+(`lignite confirm`, or in the console). If you do not, the previous setup
+comes back.
+
 What it does not do yet: WPA3, the radar-detection channels, several Wi-Fi
 names on one radio, and bridging (an access point is a network of its own,
 not an extension of a cabled one; a firewall rule lets the two talk). One
@@ -262,6 +280,11 @@ it off the access point's radio, and the check reminds you.
 ```bash
 LIGNITE_WAN=enp1s0f0 LIGNITE_LAN=enp1s0f1 LIGNITE_LAN_ADDR=192.168.10.1/24 LIGNITE_PASSWORD='…' bash install.sh
 ```
+
+For a Wi-Fi LAN: `LIGNITE_WIFI_NAME`, `LIGNITE_WIFI_COUNTRY` (two letters) and
+`LIGNITE_WIFI_PASSPHRASE`. `LIGNITE_WAN_MANAGEMENT=1` keeps SSH and the
+console reachable from the WAN side, and `LIGNITE_MANAGE_FROM="wlan0"` from
+an interface that is neither.
 
 Other settings: `LIGNITE_VERSION=v0.1.0` installs a specific release,
 `LIGNITE_BINARY=/path/to/lignite` installs a binary you copied over yourself,

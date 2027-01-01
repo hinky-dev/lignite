@@ -28,6 +28,15 @@
 #   LIGNITE_LAN_ADDR   router address on the LAN         (default: 192.168.10.1/24)
 #   LIGNITE_MANAGE_FROM  other interfaces that may reach SSH and the console, e.g. the
 #                      Wi-Fi link this machine is set up over (default: ask, else none)
+#   LIGNITE_WAN_MANAGEMENT=1  let SSH and the console in from the WAN side too, for a
+#                      machine that is set up from there (default: ask if you are
+#                      connected through it, else no)
+#   When the LAN interface is a Wi-Fi radio, the local network is a Wi-Fi network
+#   this machine offers (an access point):
+#   LIGNITE_WIFI_NAME        its name                    (default: ask)
+#   LIGNITE_WIFI_COUNTRY     two-letter country code     (default: ask)
+#   LIGNITE_WIFI_PASSPHRASE  its passphrase, 8 to 63 characters (default: ask; it is
+#                      stored where only root can read it, not in the configuration)
 #   LIGNITE_PASSWORD   console password                  (default: ask)
 #   LIGNITE_FORCE=1    continue on an unsupported system
 
@@ -376,6 +385,91 @@ choose_interfaces() {
   done
 }
 
+is_radio() { [ -e "/sys/class/net/$1/wireless" ] || [ -e "/sys/class/net/$1/phy80211" ]; }
+# Whether a passphrase is one WPA2 takes: 8 to 63 characters of plain ASCII, no space at either end.
+good_passphrase() {
+  local LC_ALL=C
+  [ "${#1}" -ge 8 ] && [ "${#1}" -le 63 ] && [[ "$1" != *[![:print:]]* ]] && [[ "$1" != " "* ]] && [[ "$1" != *" " ]]
+}
+
+# A LAN interface that is a Wi-Fi radio: the local network is a Wi-Fi network
+# this machine offers. It needs a name, the country the radio is in, and a
+# passphrase, which is stored apart from the configuration.
+WIFI_NAME=""; WIFI_COUNTRY=""; WIFI_PASSPHRASE=""
+choose_wifi() {
+  is_radio "$LAN" || return 0
+  WIFI_NAME="${LIGNITE_WIFI_NAME:-}"
+  WIFI_COUNTRY="${LIGNITE_WIFI_COUNTRY:-}"
+  WIFI_PASSPHRASE="${LIGNITE_WIFI_PASSPHRASE:-}"
+  local now again
+  if [ -z "$WIFI_NAME" ] || [ -z "$WIFI_COUNTRY" ]; then
+    echo
+    echo "$LAN is a Wi-Fi interface: your local network will be a Wi-Fi network"
+    echo "this machine offers (an access point)."
+  fi
+  [ -n "$WIFI_NAME" ] || WIFI_NAME="$(ask "Name of the Wi-Fi network" "$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo Lignite)")"
+  if [ -z "$WIFI_COUNTRY" ]; then
+    # The country whose radio rules are in force now, if one is set.
+    now="$(iw reg get 2>/dev/null | sed -n 's/^country \([A-Z][A-Z]\):.*/\1/p' | head -n1)"
+    have_tty || die "the country for the Wi-Fi network on $LAN was not given and there is no terminal to ask on. Set LIGNITE_WIFI_COUNTRY to its two-letter code."
+    while :; do
+      read -r -p "Country this machine is in, as its two-letter code, such as US or GB${now:+ [$now]}: " WIFI_COUNTRY </dev/tty || true
+      WIFI_COUNTRY="$(printf '%s' "${WIFI_COUNTRY:-$now}" | tr '[:lower:]' '[:upper:]')"
+      [[ "$WIFI_COUNTRY" =~ ^[A-Z][A-Z]$ ]] && break
+      echo "That is not a two-letter country code. It decides which channels the radio may use."
+    done
+  fi
+  WIFI_COUNTRY="$(printf '%s' "$WIFI_COUNTRY" | tr '[:lower:]' '[:upper:]')"
+  if [ -n "$WIFI_PASSPHRASE" ]; then
+    good_passphrase "$WIFI_PASSPHRASE" || die "LIGNITE_WIFI_PASSPHRASE is not a passphrase Wi-Fi takes: 8 to 63 characters, without accents, and with no space at either end"
+  elif have_tty; then
+    while :; do
+      read -r -s -p "Passphrase for the Wi-Fi network $WIFI_NAME (8 to 63 characters): " WIFI_PASSPHRASE </dev/tty || true; echo >/dev/tty
+      if ! good_passphrase "$WIFI_PASSPHRASE"; then echo "A Wi-Fi passphrase is 8 to 63 characters, without accents, and with no space at either end."; continue; fi
+      read -r -s -p "Repeat: " again </dev/tty || true; echo >/dev/tty
+      [ "$WIFI_PASSPHRASE" = "$again" ] && break
+      echo "The two are not the same."
+    done
+  else
+    warn "no passphrase was given for the Wi-Fi network $WIFI_NAME; it is not started until one is stored with 'lignite wifi passphrase LAN'"
+  fi
+}
+
+# This machine's address in each SSH session open right now.
+ssh_session_addresses() {
+  ss -Htnp state established 2>/dev/null | awk '/"sshd/ { a = $3; sub(/:[0-9]+$/, "", a); gsub(/^\[::ffff:|^\[|\]$/, "", a); print a }' || true
+}
+
+# Someone who is setting the machine up through what will be its WAN side
+# (a Pi whose one cable goes to the network it will sit behind) is cut off at
+# the next connection: the starter configuration lets SSH and the console in
+# from the LAN side only. Lignite can be told to let them in from the WAN
+# side as well.
+WAN_MANAGEMENT=""
+choose_wan_management() {
+  WAN_MANAGEMENT="${LIGNITE_WAN_MANAGEMENT:-}"
+  [ -z "$WAN_MANAGEMENT" ] || { [ "$WAN_MANAGEMENT" = 1 ] || WAN_MANAGEMENT=""; return 0; }
+  local address via="" sessions reply
+  sessions="$(ssh_session_addresses)"
+  while read -r address; do
+    [ -n "$address" ] || continue
+    if printf '%s\n' "$sessions" | grep -qxF "$address"; then via="$address"; fi
+  done < <(ip -o -4 addr show dev "$WAN" scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }' || true)
+  [ -n "$via" ] || return 0
+  if ! have_tty; then
+    warn "an SSH session comes in through $WAN ($via), which will be the WAN side: once the firewall is up, new connections through it are refused. Set LIGNITE_WAN_MANAGEMENT=1 to keep SSH and the console reachable there."
+    return 0
+  fi
+  echo
+  echo "You are connected through $WAN ($via), which will be the WAN side."
+  echo "Once the firewall is up, new connections from there are refused, unless"
+  echo "Lignite is told to let SSH and the console in from the WAN side. Whoever"
+  echo "is on that side can then try to sign in: say yes when it is your own"
+  echo "network, not when it is the internet."
+  reply="$(ask "Keep SSH and the console reachable through $WAN? (yes/no)" "yes")"
+  case "$reply" in [Yy]|[Yy][Ee][Ss]) WAN_MANAGEMENT=1 ;; esac
+}
+
 # Interfaces that have an address but will be neither WAN nor LAN. Once the
 # firewall is up nothing reaches the router through them, which cuts off
 # whoever is setting the machine up over one (Wi-Fi, usually) at the next
@@ -388,8 +482,7 @@ choose_management() {
   # "name address" of every other interface that has an address.
   others="$(ip -o -4 addr show scope global 2>/dev/null | awk -v wan="$WAN" -v lan="$LAN" '$2 != wan && $2 != lan && $2 != "lo" { sub(/\/.*/, "", $4); print $2, $4 }' || true)"
   [ -n "$others" ] || return 0
-  # This machine's address in each SSH session open right now.
-  sessions="$(ss -Htnp state established 2>/dev/null | awk '/"sshd/ { a = $3; sub(/:[0-9]+$/, "", a); gsub(/^\[::ffff:|^\[|\]$/, "", a); print a }' || true)"
+  sessions="$(ssh_session_addresses)"
   while read -r nic address; do
     [ -n "$nic" ] || continue
     via=no
@@ -435,11 +528,21 @@ write_configuration() {
     return
   fi
   choose_interfaces
+  choose_wifi
+  choose_wan_management
   choose_management
-  local nic extra=()
+  local nic extra=() also="$MANAGE_FROM"
   for nic in $MANAGE_FROM; do extra+=(--manage-from "$nic"); done
-  say "Writing a starter configuration (WAN=$WAN, LAN=$LAN, $LAN_ADDR${MANAGE_FROM:+, SSH and the console also from $MANAGE_FROM})"
+  if [ -n "$WAN_MANAGEMENT" ]; then extra+=(--wan-management); also="${also:+$also and }the WAN side"; fi
+  if [ -n "$WIFI_NAME" ]; then extra+=(--wifi-name "$WIFI_NAME" --wifi-country "$WIFI_COUNTRY"); fi
+  say "Writing a starter configuration (WAN=$WAN, LAN=$LAN, $LAN_ADDR${WIFI_NAME:+, as the Wi-Fi network $WIFI_NAME}${also:+, SSH and the console also from $also})"
   "$BIN" init --wan "$WAN" --lan "$LAN" --lan-address "$LAN_ADDR" "${extra[@]}"
+  if [ -n "$WIFI_PASSPHRASE" ]; then
+    # Straight to the router's own store, where only root can read it; never on a command line.
+    printf '%s\n' "$WIFI_PASSPHRASE" | "$BIN" wifi passphrase LAN --stdin >/dev/null
+    WIFI_PASSPHRASE=""
+    say "Stored the passphrase of the Wi-Fi network $WIFI_NAME"
+  fi
 }
 
 set_password() {
@@ -473,8 +576,10 @@ Lignite is installed. Nothing on your network has changed yet.
       Press Enter within 90 seconds to keep it. If you cannot (for example the
       change cut off your SSH session), the previous setup is restored.
 
-  After activation the console and SSH are reachable from the LAN side${MANAGE_FROM:+ and through $MANAGE_FROM} only:
-      https://$(printf '%s' "${LAN_ADDR:-192.168.10.1/24}" | cut -d/ -f1):8443
+  After activation the console and SSH are reachable from the LAN side${MANAGE_FROM:+ and through $MANAGE_FROM}${WAN_MANAGEMENT:+ and the WAN side} only:
+      https://$(printf '%s' "${LAN_ADDR:-192.168.10.1/24}" | cut -d/ -f1):8443${WAN_MANAGEMENT:+
+      From the WAN side: at the address $WAN has then. It may not be the one it has
+      now; the router it gets it from lists it. Find it and confirm within the wait.}
 
   Update later with:               lignite update   (or System → Software in the console)
 
