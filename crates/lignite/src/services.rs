@@ -69,6 +69,9 @@ pub fn in_use(resolved: &Resolved) -> Vec<Managed> {
         list.push(managed("unbound.service", "Resolver", "Looks names up on the internet for the DNS server.", Some("Names stop resolving for a second or two.")));
     }
     list.push(managed(platform.unit(Unit::Ssh), "SSH server", "Remote login to the router. Sessions that are open carry on.", None));
+    for (n, ap) in lignite_core::wifi::access_points(cfg) {
+        list.push(managed(&lignite_core::wifi::unit(&n.interface), &format!("Wi-Fi access point for {}", n.name), &format!("The Wi-Fi network {} on {}.", lignite_core::net::safe_text(&ap.ssid, 32), n.interface), Some("Devices on this Wi-Fi network are disconnected for a few seconds and join again by themselves.")));
+    }
     if cfg.samba.enabled {
         list.push(managed(platform.unit(Unit::Smb), "File sharing", "The shares on this router.", Some("Files that are open on a share are closed.")));
         for share in cfg.samba.shares.iter().filter(|s| s.s3.is_some()) {

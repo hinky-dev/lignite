@@ -14,7 +14,7 @@
 #     is every package the installer lists for this system;
 #   - the files it generates for a configuration with most features switched
 #     on are accepted by the programs that will read them: dnsmasq, Unbound,
-#     Samba, Tor and nftables.
+#     Samba, Tor, hostapd and nftables.
 #
 #   tests/sandbox/platform.sh [path/to/lignite]
 #
@@ -35,7 +35,7 @@ annotate() {  # annotate <level> <title> <text> — readable without signing in 
 }
 skip() { echo "skipped: $1"; annotate error "platform sandbox" "skipped: $1"; [ "${SANDBOX_REQUIRED:-0}" = 1 ] && exit 1; exit 77; }
 
-for tool in python3 dnsmasq unbound-checkconf testparm tor nft; do
+for tool in python3 dnsmasq unbound-checkconf testparm tor nft hostapd; do
   command -v "$tool" >/dev/null || [ -x "/usr/sbin/$tool" ] || skip "$tool is not installed"
 done
 export PATH="$PATH:/usr/sbin:/sbin"
@@ -138,6 +138,14 @@ c["plugins"] = {"tor": {"enabled": True, "settings": {"scope": "all", "networks"
 wan = next(n for n in c["networks"] if n["kind"] == "wan")
 wan["metric"] = 100
 c["networks"].append({**wan, "name": "WIFI", "interface": "wlan9", "metric": 600})
+# Three Wi-Fi access points, on radios this machine does not have: between them every setting Lignite writes.
+lan = next(n for n in c["networks"] if n["kind"] == "lan")
+def ap(name, port, third, **settings):
+    base = {"id": "ap-" + port, "ssid": name + " Wi-Fi", "band": "5", "channel": 36, "width": 80, "country": "US", "security": "wpa2", "hidden": False, "isolate": False}
+    return {**lan, "name": name, "interface": port, "address": f"192.168.{third}.1/24", "dhcp": None, "management": False, "accessPoint": {**base, **settings}}
+c["networks"].append(ap("Home", "wlan6", 60))
+c["networks"].append(ap("Attic", "wlan7", 70, band="2.4", channel=11, width=20, isolate=True))
+c["networks"].append(ap("Guests", "wlan8", 80, channel=157, width=40, security="open", hidden=True))
 json.dump(c, open(path, "w"))
 PY
 check "Lignite accepts it" lignite check
@@ -182,6 +190,26 @@ check "each upstream network's file carries its metric" sh -c "grep -qx 'RouteMe
 WAIT_ONLINE="$(sed -n 's/^ExecStart=\(\/[^ ]*\) --any$/\1/p' "$OUT/etc/systemd/system/systemd-networkd-wait-online.service.d/10-lignite.conf")"
 check "with two upstream networks, start-up is told that one of them online is enough" test -n "$WAIT_ONLINE"
 check "the program that waits is where Lignite says it is, and knows --any" sh -c "'$WAIT_ONLINE' --help 2>&1 | grep -q -- '--any'"
+# hostapd has no way of only checking its settings: it is started on each file, against a radio that
+# is not there. It reads the whole file first and says what it does not understand; failing to find
+# the radio afterwards is the expected end.
+hostapd_reads() {
+  local said; said="$(timeout 20 hostapd "$1" 2>&1)"
+  printf '%s\n' "$said"
+  printf '%s\n' "$said" | grep -q 'Configuration file' || return 1
+  ! printf '%s\n' "$said" | grep -Eqi 'errors? found in configuration|unknown configuration item|^Line [0-9]+:'
+}
+for port in wlan6 wlan7 wlan8; do
+  check "hostapd understands the settings of the access point on $port" hostapd_reads "$OUT/etc/lignite/hostapd/$port.conf"
+done
+check "the settings name the file a passphrase is kept in, and hold none themselves" sh -c "grep -qx 'wpa_psk_file=/etc/lignite/secrets/wifi/ap-wlan6.psk' '$OUT/etc/lignite/hostapd/wlan6.conf' && ! grep -rqE '^(wpa_passphrase|wpa_psk)=' '$OUT/etc/lignite/hostapd'"
+check "the open one asks for no passphrase" sh -c "grep -qx 'wpa=0' '$OUT/etc/lignite/hostapd/wlan8.conf' && ! grep -q wpa_psk_file '$OUT/etc/lignite/hostapd/wlan8.conf'"
+AP_UNIT="$OUT/etc/systemd/system/lignite-ap@.service"
+check "the access points' service names programs that are where it says" sh -c "for program in \$(sed -n 's/^ExecStart\(Pre\)\?=-\?\(\/[^ ]*\).*/\2/p' '$AP_UNIT'); do test -x \"\$program\" || { echo \"\$program is missing\"; exit 1; }; done; grep -q '^ExecStart=/' '$AP_UNIT'"
+if command -v systemd-analyze >/dev/null; then
+  cp "$AP_UNIT" "$WORK/lignite-ap@.service"
+  check "systemd finds nothing wrong with that service" sh -c "systemd-analyze verify '$WORK/lignite-ap@wlan6.service' 2>&1 | tee /dev/stderr | { ! grep -Ei 'lignite-ap@.*(unknown|invalid|failed to parse|not absolute|not executable|ignoring)'; }"
+fi
 if unshare -n true 2>/dev/null; then
   check "the kernel accepts the firewall rules" unshare -n nft -c -f "$OUT/etc/nftables.conf"
   # The lines about where a packet may come from, loaded the way apply loads the file, with one

@@ -15,8 +15,9 @@ import { internetOffer, internetRule } from '../newnet';
 import { parseMetric, rulesForNewUpstream, upstreamCaption, upstreamMark, upstreamState, upstreams } from '../upstreams';
 import { RuleLink } from '../QuickRule';
 import { handOver, handOverDone, handOverNote } from '../management';
+import { apProblem, apStateWords, apSummary, channelLabel, channels, newAccessPoint, newApId, onBand, onChannel, passphraseProblem, radioProblem, widths, type AccessPoint, type WifiBand, type WifiSecurity } from '../wifi';
 
-type Editing = { original: string | null; network: Network; vlan: string; mtu: string; lease: string; metric: string };
+type Editing = { original: string | null; network: Network; vlan: string; mtu: string; lease: string; metric: string; passphrase: string; busy: boolean };
 
 const blank = (): Network => ({ name: '', kind: 'lan', interface: '', vlan: null, address: '', gateway: null, mtu: null, dhcp: null, management: false, ping: true, ipv6: true });
 
@@ -45,14 +46,29 @@ export default function Networks() {
   // The upstream networks in the order they are used, and which one is carrying the traffic now.
   const ways = createMemo(() => upstreams(cfg().networks, status()?.interfaces));
   const wireless = (name: string) => !!nics.data()?.interfaces.find(i => i.name === name.trim())?.wireless;
+  // The router's radios and access points, and which access points have a passphrase stored there.
+  const wifi = useLive('wifiStatus');
+  // An interface the router does not have right now may be a radio that is unplugged; one it has and knows as cabled is not.
+  const mayBeRadio = (name: string) => !!name.trim() && (wireless(name) || !nics.data()?.interfaces.some(i => i.name === name.trim()));
+  const radioOf = (name: string) => wifi.data()?.radios.find(r => r.interface === name.trim()) ?? null;
+  const [justStored, setJustStored] = createSignal<string[]>([]);
+  const hasPassphrase = (id: string) => !!wifi.data()?.stored.includes(id) || justStored().includes(id);
+  const apIds = () => cfg().networks.flatMap(n => (n.accessPoint ? [n.accessPoint.id] : []));
+  const apLive = (n: Network) => wifi.data()?.accessPoints.find(a => a.network === n.name && a.id === n.accessPoint?.id);
   // Mirrors the router: Linux interface names stop at 15 characters, so a VLAN on a long parent name is vlan<id>.
   const ifname = (n: Network) => (!n.vlan ? n.interface : `${n.interface}.${n.vlan}`.length <= 15 ? `${n.interface}.${n.vlan}` : `vlan${n.vlan}`);
   const open = (n: Network | null) => {
     const network = structuredClone(n || blank());
-    setEditing({ original: n?.name ?? null, network, vlan: network.vlan ? String(network.vlan) : '', mtu: network.mtu ? String(network.mtu) : '', lease: String(network.dhcp?.leaseHours ?? 12), metric: network.metric ? String(network.metric) : '' });
+    setEditing({ original: n?.name ?? null, network, vlan: network.vlan ? String(network.vlan) : '', mtu: network.mtu ? String(network.mtu) : '', lease: String(network.dhcp?.leaseHours ?? 12), metric: network.metric ? String(network.metric) : '', passphrase: '', busy: false });
     setError('');
   };
   const patch = (p: Partial<Network>) => setEditing({ ...editing()!, network: { ...editing()!.network, ...p } });
+  const patchAp = (p: Partial<AccessPoint>) => patch({ accessPoint: { ...editing()!.network.accessPoint!, ...p } });
+  // A local network on a radio is a Wi-Fi network of the router's own: choosing a Wi-Fi interface starts one, with settings to look over.
+  const startAp = () => patch({ accessPoint: newAccessPoint(newApId(apIds()), editing()!.network.name, wifi.data()?.country, radioOf(editing()!.network.interface)) });
+  createEffect(on(() => { const s = editing(); return !!s && s.network.kind === 'lan' && wireless(s.network.interface); }, (now, before) => {
+    if (now && !before && editing() && !editing()!.network.accessPoint) startAp();
+  }));
   // The interfaces on the System page's list ("Also let in from these interfaces") that the network being edited takes for itself.
   const moving = createMemo(() => {
     const state = editing();
@@ -73,9 +89,10 @@ export default function Networks() {
     return { start: `${base}.100`, end: `${base}.249`, leaseHours: 12 };
   }
 
-  function save(e: SubmitEvent) {
+  async function save(e: SubmitEvent) {
     e.preventDefault();
     const state = editing()!;
+    if (state.busy) return;
     const n: Network = { ...state.network, name: state.network.name.trim(), interface: state.network.interface.trim() };
     const others = cfg().networks.filter(x => x.name !== state.original);
     if (!/^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(n.name) || n.name.toLowerCase() === 'any') return setError('Name the network with a letter followed by letters, digits, - or _ (24 characters at most). “Any” is reserved.');
@@ -106,13 +123,37 @@ export default function Networks() {
       if ('problem' in metric) return setError(metric.problem);
       if (metric.metric !== null) n.metric = metric.metric;
     }
-    if (wireless(n.interface) && n.kind === 'lan') return setError(`${n.interface} is a Wi-Fi interface. Lignite cannot run an access point yet, so a Wi-Fi interface can only be an upstream network.`);
+    // An access point is a local network on a radio of its own; its passphrase goes to the router, never into the draft.
+    if (n.kind !== 'lan') delete n.accessPoint;
+    if (wireless(n.interface) && n.kind === 'lan' && !n.accessPoint) return setError(`${n.interface} is a Wi-Fi interface. A local network on it has to be a Wi-Fi access point: tick “Offer this network as Wi-Fi”. To join someone else’s Wi-Fi network with it instead, make it an upstream network.`);
+    if (n.accessPoint) {
+      const ap: AccessPoint = { ...n.accessPoint, ssid: n.accessPoint.ssid.trim(), country: n.accessPoint.country.trim().toUpperCase() };
+      n.accessPoint = ap;
+      if (n.vlan) return setError('A Wi-Fi access point has no VLANs: the devices that join are all on this one network.');
+      if (!/^[A-Za-z0-9_]+$/.test(n.interface)) return setError(`An access point’s interface is named with letters, digits and _ only; ${n.interface} has something else in it.`);
+      const problem = apProblem(ap) || radioProblem(ap, radioOf(n.interface));
+      if (problem) return setError(problem);
+      if (ap.security === 'wpa2' && (state.passphrase || !hasPassphrase(ap.id))) {
+        const bad = passphraseProblem(state.passphrase);
+        if (bad) return setError(bad);
+      }
+    }
     if (n.dhcp) {
       const lease = toNumber(state.lease);
       if (!validIPv4(n.dhcp.start) || !validIPv4(n.dhcp.end)) return setError('Enter the first and last address of the DHCP pool.');
       if (!cidrContains(n.address, n.dhcp.start) || !cidrContains(n.address, n.dhcp.end)) return setError('The DHCP pool must lie inside this network’s subnet.');
       if (lease === null || lease < 1 || lease > 8760) return setError('Lease time must be between 1 and 8760 hours.');
       n.dhcp = { start: n.dhcp.start.trim(), end: n.dhcp.end.trim(), leaseHours: lease };
+    }
+    if (n.accessPoint && n.accessPoint.security === 'wpa2' && state.passphrase) {
+      setEditing({ ...state, busy: true });
+      try {
+        await api.wifiSetPassphrase(n.accessPoint.id, state.passphrase);
+        setJustStored([...justStored(), n.accessPoint.id]);
+      } catch (err) {
+        setEditing({ ...state, busy: false, passphrase: '' });
+        return setError(`The router did not store the passphrase: ${message(err)}`);
+      }
     }
     // An interface that was let in without being a network is one now: it leaves that list, and the network's own switch decides.
     const handed = handOver(cfg().system.managementInterfaces, [n.interface, ifname(n)]);
@@ -296,7 +337,7 @@ export default function Networks() {
                   <tr>
                     <td><button class="rule-name" onClick={() => open(n)}>{n.name}</button></td>
                     <td><span class="zone-chip">{n.kind === 'wan' ? 'Upstream (WAN)' : 'Local'}</span><Show when={ways().find(u => u.name === n.name)}>{u => <small class="host-address">{[upstreamMark(u(), ways().length), upstreamCaption(u(), ways().length), upstreamState(u(), ways().length)].filter(Boolean).join(' · ')}</small>}</Show></td>
-                    <td><code>{ifname(n)}</code><Show when={n.vlan}><small class="host-address">VLAN {n.vlan} on {n.interface}</small></Show></td>
+                    <td><code>{ifname(n)}</code><Show when={n.vlan}><small class="host-address">VLAN {n.vlan} on {n.interface}</small></Show><Show when={n.accessPoint}>{ap => <small class="host-address">{apSummary(ap())} · {apStateWords(apLive(n)?.state, apLive(n)?.stations).text}</small>}</Show></td>
                     <td><code>{n.address || 'DHCP client'}</code><small class="host-address">{live(n.name)?.addresses[0] && live(n.name)!.addresses[0] !== n.address ? `now ${live(n.name)!.addresses[0]}` : n.gateway ? `gateway ${n.gateway}` : ''}</small><Show when={live(n.name)?.addresses6?.[0]}><small class="host-address">{live(n.name)!.addresses6[0]}</small></Show></td>
                     <td>{n.dhcp ? <><code>{n.dhcp.start} – {n.dhcp.end}</code><small class="host-address">{n.dhcp.leaseHours} h leases</small></> : <span class="muted-note">Off</span>}</td>
                     <td>{[n.management && 'Console & SSH', n.ping && 'Ping'].filter(Boolean).join(' · ') || <span class="muted-note">None</span>}</td>
@@ -472,7 +513,7 @@ export default function Networks() {
             <form onSubmit={save}>
               <div class="form-grid">
                 <label>Name<input required maxlength={24} placeholder="e.g. Guest" value={state().network.name} onInput={e => patch({ name: e.currentTarget.value })} /></label>
-                <label>Kind<select value={state().network.kind} onChange={e => patch({ kind: e.currentTarget.value as Network['kind'], ...(e.currentTarget.value === 'wan' ? { dhcp: null } : {}) })}><option value="lan">Local network</option><option value="wan">Upstream (WAN)</option></select></label>
+                <label>Kind<select value={state().network.kind} onChange={e => patch({ kind: e.currentTarget.value as Network['kind'], ...(e.currentTarget.value === 'wan' ? { dhcp: null, accessPoint: undefined } : {}) })}><option value="lan">Local network</option><option value="wan">Upstream (WAN)</option></select></label>
                 <label>Physical interface
                   <input required list="lignite-nics" placeholder="e.g. enp1s0f1" value={state().network.interface} onInput={e => patch({ interface: e.currentTarget.value })} />
                   <datalist id="lignite-nics"><For each={nics.data()?.interfaces || []}>{i => <option value={i.name}>{[i.wireless && 'Wi-Fi', i.driver, speed(i.speedMbps), i.up ? 'link up' : 'no link', i.mac].filter(Boolean).join(' · ')}</option>}</For></datalist>
@@ -492,6 +533,35 @@ export default function Networks() {
                 <Show when={wireless(state().network.interface)}><p class="muted-note">{state().network.interface} is a Wi-Fi interface. Lignite gives it its address and its place among the upstream networks; joining the Wi-Fi network (its name and passphrase) stays with iwd or wpa_supplicant on the router.</p></Show>
               </Show>
               <Show when={nics.error()}><p class="muted-note">The router’s interface list is unavailable; type the interface name.</p></Show>
+              <Show when={state().network.kind === 'lan' && (state().network.accessPoint || mayBeRadio(state().network.interface))}>
+                <label class="inspector-check"><input type="checkbox" checked={!!state().network.accessPoint} onChange={e => (e.currentTarget.checked ? startAp() : patch({ accessPoint: undefined }))} />Offer this network as Wi-Fi (access point on {state().network.interface.trim() || 'this interface'})</label>
+                <Show when={state().network.accessPoint}>
+                  {ap => (
+                    <>
+                      <div class="form-grid">
+                        <label>Wi-Fi name<input maxlength={32} placeholder="e.g. Home" value={ap().ssid} onInput={e => patchAp({ ssid: e.currentTarget.value })} /></label>
+                        <label>Security<select value={ap().security} onChange={e => patchAp({ security: e.currentTarget.value as WifiSecurity })}><option value="wpa2">WPA2, with a passphrase</option><option value="open">Open, no passphrase</option></select></label>
+                        <Show when={ap().security === 'wpa2'}>
+                          <label>Passphrase<input type="password" autocomplete="new-password" maxlength={63} placeholder={hasPassphrase(ap().id) ? 'Stored on the router. Leave empty to keep it.' : '8 to 63 characters'} value={state().passphrase} onInput={e => setEditing({ ...state(), passphrase: e.currentTarget.value })} /></label>
+                        </Show>
+                        <label>Country<input maxlength={2} placeholder="e.g. US" autocapitalize="characters" spellcheck={false} value={ap().country} onInput={e => patchAp({ country: e.currentTarget.value.toUpperCase() })} /></label>
+                        <label>Band<select value={ap().band} onChange={e => setEditing({ ...state(), network: { ...state().network, accessPoint: onBand(ap(), e.currentTarget.value as WifiBand) } })}><option value="5">5 GHz: faster, shorter reach</option><option value="2.4">2.4 GHz: slower, reaches further</option></select></label>
+                        <label>Channel<select value={String(ap().channel)} onChange={e => setEditing({ ...state(), network: { ...state().network, accessPoint: onChannel(ap(), Number(e.currentTarget.value)) } })}><For each={channels(ap().band)}>{c => <option value={String(c)}>{channelLabel(ap().band, c)}</option>}</For></select></label>
+                        <Show when={widths(ap().band, ap().channel).length > 1}>
+                          <label>Channel width<select value={String(ap().width)} onChange={e => patchAp({ width: Number(e.currentTarget.value) })}><For each={widths(ap().band, ap().channel)}>{w => <option value={String(w)}>{w} MHz{w === 80 ? ' (fastest)' : w === 20 ? ' (most compatible)' : ''}</option>}</For></select></label>
+                        </Show>
+                      </div>
+                      <label class="inspector-check"><input type="checkbox" checked={ap().isolate} onChange={e => patchAp({ isolate: e.currentTarget.checked })} />Keep the devices that join from reaching each other directly</label>
+                      <label class="inspector-check"><input type="checkbox" checked={ap().hidden} onChange={e => patchAp({ hidden: e.currentTarget.checked })} />Do not announce the Wi-Fi name (devices have to be given it by hand)</label>
+                      <Show when={ap().security === 'wpa2'} fallback={<div class="connection-warning">Without a passphrase anyone in range can join, and nothing sent over this Wi-Fi network is encrypted. It suits a guest network behind the guest portal, and little else.</div>}>
+                        <p class="muted-note">The passphrase is sent to the router once, stored there where only root can read it, and never shown again. It is not part of the configuration or its exports.</p>
+                      </Show>
+                      <Show when={radioProblem(ap(), radioOf(state().network.interface))}>{problem => <div class="connection-warning">{problem()}</div>}</Show>
+                      <p class="muted-note">The country decides which channels the radio may use. The devices that join get their addresses from the DHCP server below, and reach other networks only where a firewall rule allows it. Channels that need radar detection (52 to 144) are not offered.</p>
+                    </>
+                  )}
+                </Show>
+              </Show>
               <Show when={state().network.kind === 'lan'}>
                 <label class="inspector-check"><input type="checkbox" checked={!!state().network.dhcp} onChange={e => patch({ dhcp: e.currentTarget.checked ? suggestPool(state().network.address) : null })} />Run a DHCP server on this network</label>
                 <Show when={state().network.dhcp}>
@@ -511,7 +581,7 @@ export default function Networks() {
               <div class="modal-actions">
                 <Show when={state().original}><button type="button" class="button danger" onClick={remove}>Remove network</button></Show>
                 <button type="button" class="button" onClick={() => setEditing(null)}>Cancel</button>
-                <button type="submit" class="button primary">{state().original ? 'Update draft' : 'Add to draft'}</button>
+                <button type="submit" class="button primary" disabled={state().busy}>{state().busy ? 'Storing the passphrase…' : state().original ? 'Update draft' : 'Add to draft'}</button>
               </div>
             </form>
           </Modal>

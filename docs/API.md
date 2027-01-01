@@ -182,6 +182,9 @@ each account is stored apart from it on the router
 | GET | `/api/ddns/status` | | `{installed, active, interface, stored: string[], hosts: [{host, entry, ipv4, ipv6, result, updated}]}` — `stored`: ids of accounts with a password or token; `result`: ddclient's word for the last attempt (`good`, `badauth`, `nohost`, …); `updated`: Unix seconds of the last accepted update |
 | POST | `/api/ddns/secret` | `{id, secret}` | `{ok, restarted}` — stored at once, independent of any draft; `400` if it is empty, over 256 characters, or contains a space, `'` or `\` |
 | POST | `/api/ddns/secret/delete` | `{id}` | `{ok, removed}` |
+| GET | `/api/wifi/status` | | `{installed, radios: [{interface, accessPoint, band24, band5}], accessPoints: [{network, interface, id, ssid, state, stations}], stored: [id], country}` — `radios`: the machine's Wi-Fi interfaces and whether each can run an access point (`null` when it could not be asked); `state`: `running`, `starting`, `stopped`, `failed`, `no-passphrase` or `no-interface`; `stations`: devices joined now; `stored`: the ids that have a passphrase stored, never the passphrases; `country`: the radio rules in force now. Also the live topic `wifiStatus` |
+| POST | `/api/wifi/passphrase` | `{id, passphrase}` | `{ok, restarted}` — stored at once, independent of any draft, and never returned; a running access point is restarted with it; `400` unless it is 8 to 63 characters of plain ASCII with no space at either end |
+| POST | `/api/wifi/passphrase/delete` | `{id}` | `{ok, removed}` — the access point stops |
 | POST | `/api/ddns/refresh` | | `{ok}` or `409 {error}` — restarts the updater, which checks every name at once |
 
 A stored secret that no account names is removed at the first apply more than
@@ -574,6 +577,17 @@ type Network = {
                                // asks the provider, a local one hands addresses to its devices
   metric?: number;             // upstream networks only, 1–65535: its place among several; the lowest
                                // carries the traffic while its link is up (left out: the system's own)
+  accessPoint?: {              // local networks on a Wi-Fi interface: the Wi-Fi network offered there
+    id: string;                //   names the stored passphrase (see /api/wifi/passphrase); never shown
+    ssid: string;              //   1–32 bytes
+    band: "2.4" | "5";
+    channel: number;           //   2.4: 1–13; 5: 36, 40, 44, 48, 149, 153, 157, 161, 165
+    width: number;             //   MHz: 20, or on 5 GHz also 40 or 80 (channel 165: 20 only)
+    country: string;           //   two letters, e.g. "US"
+    security: "wpa2" | "open";
+    hidden: boolean;           //   do not announce the name
+    isolate: boolean;          //   devices that join cannot reach each other directly
+  };
 };
 
 type Host = {id: string; name: string; address: string; zone: string;

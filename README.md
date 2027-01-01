@@ -127,10 +127,11 @@ itself on (`lignite platform` prints what it uses). What that changes:
 * **A Raspberry Pi needs the 64-bit Raspberry Pi OS.** There is no 32-bit
   build. Raspberry Pi OS manages the network with NetworkManager; the first
   apply hands the interfaces over to `systemd-networkd`, as it does from
-  Debian's `ifupdown`, and a rollback hands them back. Lignite cannot run a
-  Wi-Fi access point, so a Pi needs wired ports for its local networks (its
-  own, plus a USB adapter or VLANs on a managed switch); its Wi-Fi can be an
-  upstream network, see below.
+  Debian's `ifupdown`, and a rollback hands them back. A Pi has one wired
+  port; its other networks are a USB adapter, VLANs on a managed switch, or
+  its Wi-Fi, as an upstream network or as an access point (see below). Do
+  not install over the Pi's own Wi-Fi: NetworkManager is what joined that
+  network, and the first apply switches it off.
 
 ### Setting a machine up over Wi-Fi
 
@@ -186,11 +187,12 @@ network of its own, with a **metric** that gives its place among them
   rules name it. Adding an upstream network offers to copy the rules that
   let traffic out through the existing one, and the configuration check
   warns while an upstream network has none.
-* **A Wi-Fi interface can be an upstream network**, and nothing else: Lignite
-  cannot run an access point. Lignite gives the interface its address and
-  its metric. Joining the Wi-Fi network, its name and passphrase, stays with
-  the program that does it on the router, `iwd` or `wpa_supplicant`; Lignite
-  keeps no Wi-Fi passphrases. The configuration check says so when nothing
+* **A Wi-Fi interface can be an upstream network**, joined to someone else's
+  Wi-Fi (or an access point of the router's own; see the next section).
+  Lignite gives the interface its address and its metric. Joining the Wi-Fi
+  network, its name and passphrase, stays with the program that does it on
+  the router, `iwd` or `wpa_supplicant`; Lignite keeps no passphrases of
+  networks it joins. The configuration check says so when nothing
   is joining a network on that interface, when `iwd` is set to hand out the
   address itself (two programs would then ask for one), and when
   NetworkManager is the one running, because Lignite switches that off.
@@ -209,6 +211,51 @@ networks: the one with the lower metric carries them behind its own address,
 nothing leaves through the other until a rule names it, it takes over when
 the first one's route goes, and the first gets new connections back when it
 returns.
+
+### A Wi-Fi access point
+
+A local network on a Wi-Fi interface is a Wi-Fi network of the router's own:
+devices join it and are on that network, with its DHCP, its DNS and its
+firewall rules like any other local network's. **Networks → Add network**,
+choose the Wi-Fi interface, and the access point's settings appear:
+
+* **Wi-Fi name and passphrase.** The passphrase (8 to 63 characters) is sent
+  to the router once and stored there in a file only root can read. It is
+  not part of the configuration, its exports or its previews, and no request
+  returns it; the console only knows whether one is stored. From the
+  router's own keyboard: `lignite wifi passphrase NETWORK`. Changing it
+  restarts the access point, and devices have to be given the new one.
+  An access point with no passphrase stored is not started. *Open, no
+  passphrase* is there for a guest network behind the guest portal.
+* **Country, band, channel and width.** The country (two letters, such as
+  `US`) decides which channels the radio may use. 5 GHz is faster and
+  reaches less far than 2.4 GHz. On 5 GHz the channels offered are the ones
+  that need no radar detection (36 to 48, 149 to 165), 20, 40 or 80 MHz
+  wide; on 2.4 GHz channels 1 to 13, 20 MHz wide. If an access point does
+  not start on 80 MHz with a particular radio, try 20.
+* **Keep devices apart**, so that those that join cannot reach each other
+  directly, and **do not announce the name**.
+
+`hostapd`, the system's own access-point program, runs it; Lignite installs
+it at the first apply that needs it, writes its settings under
+`/etc/lignite/hostapd`, and runs it under a service of its own for each
+radio (`lignite-ap@wlan1.service`). That service starts when its interface
+appears and stops when it goes, so a USB adapter can be unplugged and
+plugged back in. **System → Services** lists each access point and can
+restart it; the Networks table and `lignite wifi` say whether it is on the
+air and how many devices have joined.
+
+The configuration check asks the radio what it can do (with `iw`): a driver
+that cannot run an access point, or a band the radio does not have, is an
+error before anything is applied.
+
+What it does not do yet: WPA3, the radar-detection channels, several Wi-Fi
+names on one radio, and bridging (an access point is a network of its own,
+not an extension of a cabled one; a firewall rule lets the two talk). One
+radio is either an upstream network or an access point, not both. `iwd`
+takes every Wi-Fi interface for itself unless it is started with
+`--nointerfaces wlan1`; where `iwd` joins the upstream Wi-Fi network, keep
+it off the access point's radio, and the check reminds you.
 
 ### Non-interactive install
 
@@ -1085,6 +1132,8 @@ lignite smb-user list          the accounts that sign in to the file shares
 lignite smb-user add NAME      create one (also: password NAME, remove NAME)
 lignite s3-key set SHARE       store the access key of an S3-backed share
 lignite ddns status            what dynamic DNS last published for each name
+lignite wifi                   each Wi-Fi access point, whether it is on the air, and how many devices have joined
+sudo lignite wifi passphrase NETWORK   store an access point's passphrase (prompted for; --remove takes it away)
 lignite ddns secret NAME       store (or --remove) the password or token of NAME's account
 lignite share-owners           who each share that acts as its folder's owner acts as
 lignite drives                 list attached drives; mount DEVICE [FOLDER], unmount DEVICE, start-arrays
@@ -1163,7 +1212,11 @@ first boot there. Known gaps:
   hairpin NAT, no UPnP.
 * **Wi-Fi as an upstream network** has been tried with real packets in a
   sandbox and in the console, not yet on a real Wi-Fi link. Lignite does not
-  join Wi-Fi networks and cannot run an access point.
+  join Wi-Fi networks itself.
+* **A Wi-Fi access point** has not yet run on a real radio. Its settings are
+  read by a real `hostapd` on Debian and Arch in the tests, and on simulated
+  radios a device joins it with the passphrase, where the test machine's
+  kernel has them. No WPA3, no radar-detection channels, no bridging.
 * **Tor** has been tested against a stand-in, not by carrying real traffic
   through the Tor network from a router. Bridges and pluggable transports for
   censored networks are not configurable yet.

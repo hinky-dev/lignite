@@ -51,6 +51,7 @@ pub const TOPICS: &[(&str, u64)] = &[
     ("accounts", 60),
     ("s3Status", 5),
     ("ddnsStatus", 10),
+    ("wifiStatus", 10),
     ("mediaStatus", 10),
     ("shareOwners", 10),
     ("devices", 5),

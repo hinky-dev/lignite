@@ -198,6 +198,9 @@ pub async fn run(opts: Options) -> Result<()> {
         .route("/api/ddns/secret", post(ddns_set_secret))
         .route("/api/ddns/secret/delete", post(ddns_delete_secret))
         .route("/api/ddns/refresh", post(ddns_refresh))
+        .route("/api/wifi/status", get(wifi_status))
+        .route("/api/wifi/passphrase", post(wifi_set_passphrase))
+        .route("/api/wifi/passphrase/delete", post(wifi_delete_passphrase))
         .route("/api/media/status", get(media_status))
         .route("/api/samba/owners", get(share_owners))
         .route("/api/media/rescan", post(media_rescan))
@@ -525,7 +528,7 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
 
 /// The live topics a change made through `path` can alter.
 fn topics_touched(path: &str) -> Vec<&'static str> {
-    let groups: [(&str, &[&'static str]); 12] = [
+    let groups: [(&str, &[&'static str]); 13] = [
         ("/api/system/services/", &["services"]),
         ("/api/traffic/", &["trafficStatus"]),
         ("/api/system/ports/", &["systemPorts"]),
@@ -534,6 +537,7 @@ fn topics_touched(path: &str) -> Vec<&'static str> {
         ("/api/portal/", &["portalSessions"]),
         ("/api/s3/", &["s3Status"]),
         ("/api/ddns/", &["ddnsStatus"]),
+        ("/api/wifi/", &["wifiStatus", "services"]),
         ("/api/media/", &["mediaStatus"]),
         ("/api/plugins/", &["pluginStatus"]),
         ("/api/dns/", &["dnsStats"]),
@@ -563,6 +567,7 @@ pub(crate) async fn topic(app: &Arc<App>, name: &str) -> Result<Value, (u16, Str
         "accounts" => Ok(get_accounts(state).await),
         "s3Status" => s3_status(state).await,
         "ddnsStatus" => ddns_status(state).await,
+        "wifiStatus" => wifi_status(state).await,
         "mediaStatus" => media_status(state).await,
         "shareOwners" => share_owners(state).await,
         "devices" => get_devices(state).await,
@@ -1648,6 +1653,62 @@ async fn ddns_refresh(State(app): State<Arc<App>>) -> Api {
     })
     .await?
     .map(Json)
+}
+
+/// The radios of this machine, the access points it runs, and which of
+/// them have a passphrase stored. Never the passphrases themselves.
+async fn wifi_status(State(app): State<Arc<App>>) -> Api {
+    blocking(&app, |a| -> Result<Value, ApiError> {
+        let cfg = apply::load_config(&a.sys)?;
+        Ok(json!(crate::wifi::status(&a.sys, &cfg, a.demo)))
+    })
+    .await?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct WifiPassphrase {
+    id: String,
+    #[serde(default)]
+    passphrase: String,
+}
+
+/// The configuration the router is running, if it is running one: only then
+/// does a change of passphrase need bringing into effect.
+fn wifi_applied(app: &App) -> Option<lignite_core::config::Config> {
+    let cfg = apply::load_config(&app.sys).ok()?;
+    (apply::load_state(&app.sys).applied && !app.demo).then_some(cfg)
+}
+
+/// Stores the passphrase of one access point. It is never sent back.
+async fn wifi_set_passphrase(State(app): State<Arc<App>>, Json(body): Json<WifiPassphrase>) -> Api {
+    let restarted = blocking(&app, move |a| -> anyhow::Result<bool> {
+        if a.demo {
+            anyhow::ensure!(lignite_core::net::valid_id(&body.id) && lignite_core::wifi::valid_passphrase(&body.passphrase), "a Wi-Fi passphrase is 8 to 63 characters, without accents or emoji, and with no space at either end");
+            return Ok(false);
+        }
+        crate::wifi::set_passphrase(&a.sys, &body.id, &body.passphrase)?;
+        Ok(wifi_applied(a).is_some_and(|c| crate::wifi::restart_for(&a.sys, &c, &body.id)))
+    })
+    .await?
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "restarted": restarted })))
+}
+
+async fn wifi_delete_passphrase(State(app): State<Arc<App>>, Json(body): Json<WifiPassphrase>) -> Api {
+    let removed = blocking(&app, move |a| -> anyhow::Result<bool> {
+        if a.demo {
+            return Ok(true);
+        }
+        let removed = crate::wifi::remove_passphrase(&a.sys, &body.id)?;
+        if let Some(cfg) = wifi_applied(a) {
+            crate::wifi::restart_for(&a.sys, &cfg, &body.id);
+        }
+        Ok(removed)
+    })
+    .await?
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
 }
 
 async fn media_status(State(app): State<Arc<App>>) -> Api {

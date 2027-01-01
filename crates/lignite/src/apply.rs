@@ -321,6 +321,24 @@ fn precheck(sys: &Sys, cfg: &Resolved) -> Result<()> {
     if cfg.ddns.enabled {
         held(crate::ddns::PROGRAM, crate::ddns::PACKAGE, lignite_core::ddns::DDCLIENT_UNIT)?;
     }
+    // A Wi-Fi access point: hostapd runs it, iw tells what the radio can do,
+    // and the radio rules of each country come in a package of their own,
+    // without which the kernel allows little on 5 GHz. Debian would start
+    // hostapd with its own (empty) settings; Lignite runs it under a service
+    // of its own instead, so the package's is held back.
+    if lignite_core::wifi::access_points(cfg).next().is_some() {
+        held(lignite_core::wifi::PROGRAM, lignite_core::wifi::PACKAGE, "hostapd.service")?;
+        ensure_packages(sys, platform, "iw", &["iw"])?;
+        ensure_packages(sys, platform, "rfkill", &["rfkill"])?;
+        if sys.exec && !["/lib/firmware", "/usr/lib/firmware"].iter().any(|dir| sys.list(dir).iter().any(|f| f.starts_with("regulatory.db"))) {
+            // Nothing to find it by but its file, so it is asked for outright.
+            let (installer, args) = platform.install_command(&["wireless-regdb"]);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            if !sys.run(installer, &args).ok {
+                err!("apply: the radio rules (wireless-regdb) could not be installed; 5 GHz channels may be refused until `{}` succeeds", platform.install_hint(&["wireless-regdb"]));
+            }
+        }
+    }
     if cfg.samba.enabled && cfg.samba.discovery {
         ensure_packages(sys, platform, "avahi-daemon", &["avahi-daemon"])?;
         ensure_packages(sys, platform, platform.ws_discovery_program(), &["wsdd2"])?;
@@ -624,6 +642,25 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
             }
         }
     }
+    // Access points that are gone: each is stopped, and its settings removed.
+    // The service they all ran under goes with the last of them.
+    for name in sys.list(lignite_core::wifi::HOSTAPD_DIR) {
+        let path = format!("{}/{name}", lignite_core::wifi::HOSTAPD_DIR);
+        let Some(ifname) = name.strip_suffix(".conf") else { continue };
+        if !wanted.contains(path.as_str()) {
+            let _ = sys.run("systemctl", &["disable", "--quiet", "--now", &lignite_core::wifi::unit(ifname)]);
+            if sys.remove(&path).unwrap_or(false) {
+                run.note(format!("removed {path}: {ifname} is no longer an access point"));
+            }
+        }
+    }
+    let ap_template = format!("{}/{}", render::UNIT_DIR, lignite_core::wifi::UNIT_TEMPLATE);
+    if !wanted.contains(ap_template.as_str()) && sys.remove(&ap_template).unwrap_or(false) {
+        unit_files_changed = true;
+    }
+    for id in crate::wifi::forget_orphans(sys, cfg) {
+        run.note(format!("Wi-Fi: removed the stored passphrase of the deleted access point {id}"));
+    }
     // Dynamic DNS: ddclient's settings hold the passwords and tokens, so they
     // are written here rather than rendered with the other files.
     let mut ddns_changed = false;
@@ -684,6 +721,23 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
 
     // 3. Interfaces.
     take_over_networking(&mut run);
+    // Access points first: a radio has no link, and so gets no address,
+    // until its access point is running. Each needs its passphrase, and its
+    // radio to be there; one whose radio is unplugged starts when it appears.
+    for (n, ap) in lignite_core::wifi::access_points(cfg) {
+        let unit = lignite_core::wifi::unit(&n.interface);
+        if !crate::wifi::ready(sys, ap) {
+            run.note(format!("Wi-Fi: no passphrase is stored for {}, so its access point is not started. Enter it on the Networks page", ap.ssid));
+            run.unit(&unit, false, false);
+        } else if sys.exists(&format!("/sys/class/net/{}", n.interface)) {
+            run.unit(&unit, true, changed.contains(&Subsystem::AccessPoint));
+        } else {
+            if !run.quiet("systemctl", &["is-enabled", "--quiet", &unit]) {
+                run.step(&format!("enabling {unit}"), "systemctl", &["enable", "--quiet", &unit]);
+            }
+            run.note(format!("Wi-Fi: {} is not there right now; the access point {} starts when it is plugged in", n.interface, ap.ssid));
+        }
+    }
     let networkd_active = run.quiet("systemctl", &["is-active", "--quiet", "systemd-networkd.service"]);
     run.unit("systemd-networkd.service", true, false);
     if networkd_active && changed.contains(&Subsystem::Networkd) {
@@ -947,6 +1001,11 @@ fn deactivate(sys: &Sys, log: &mut Vec<String>) -> bool {
     for name in sys.list(render::UNIT_DIR) {
         if name.starts_with(render::S3_UNIT_PREFIX) && name.ends_with(".service") {
             run.unit(&name, false, false);
+        }
+    }
+    for name in sys.list(lignite_core::wifi::HOSTAPD_DIR) {
+        if let Some(ifname) = name.strip_suffix(".conf") {
+            run.unit(&lignite_core::wifi::unit(ifname), false, false);
         }
     }
     for unit in ["suricata.service", platform.unit(Unit::Smb), render::MINIDLNA_UNIT, lignite_core::ddns::DDCLIENT_UNIT, "dnsmasq.service", "unbound.service"] {

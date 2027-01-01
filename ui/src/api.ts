@@ -4,6 +4,7 @@ import type { Ports } from './ports';
 import type { Summary, TrafficStatus } from './traffic';
 import type { Service } from './services';
 import type { ShareOwner } from './shares';
+import type { AccessPoint, ApState, Radio } from './wifi';
 
 import type { PluginInfo, PluginState, PluginSummary } from './plugins';
 export type { PluginInfo, PluginState, PluginSummary } from './plugins';
@@ -25,6 +26,17 @@ export type Network = {
   ipv6: boolean;
   /** Upstream networks only: its place among several. The lowest carries the traffic while its link is up. */
   metric?: number | null;
+  /** Local networks on a Wi-Fi interface: the Wi-Fi network the router offers there. Its passphrase is stored apart. */
+  accessPoint?: AccessPoint;
+};
+
+/** The radios of the router, its access points as it runs them, and which ids have a passphrase stored. */
+export type WifiStatus = {
+  installed: boolean;
+  radios: Radio[];
+  accessPoints: Array<{ network: string; interface: string; id: string; ssid: string; state: ApState; stations: number | null }>;
+  stored: string[];
+  country: string | null;
 };
 
 export type Host = {
@@ -314,6 +326,9 @@ export const api = {
   ddnsSetSecret: (id: string, secret: string) => post<{ ok: boolean; restarted: boolean }>('/api/ddns/secret', { id, secret }),
   ddnsDeleteSecret: (id: string) => post<{ ok: boolean; removed: boolean }>('/api/ddns/secret/delete', { id }),
   ddnsRefresh: () => post<{ ok: boolean }>('/api/ddns/refresh', {}),
+  wifiStatus: () => get<WifiStatus>('/api/wifi/status'),
+  wifiSetPassphrase: (id: string, passphrase: string) => post<{ ok: boolean; restarted: boolean }>('/api/wifi/passphrase', { id, passphrase }),
+  wifiDeletePassphrase: (id: string) => post<{ ok: boolean; removed: boolean }>('/api/wifi/passphrase/delete', { id }),
   drives: () => get<{ volumes: Volume[]; roots: string[] }>('/api/drives'),
   mountDrive: (device: string, destination: string, passphrase?: string, readOnly?: boolean) => post<{ ok: boolean; volume: Volume; restarted?: string[]; problems?: string[] }>('/api/drives/mount', { device, destination, passphrase, readOnly }),
   unmountDrive: (device: string) => post<{ ok: boolean; volume: Volume; stopped?: string[] }>('/api/drives/unmount', { device }),

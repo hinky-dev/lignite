@@ -47,6 +47,9 @@ pub enum Subsystem {
     /// SSH keys added in the console, and the setting that makes the SSH
     /// server read them.
     Ssh,
+    /// A Wi-Fi access point: hostapd's settings and the service it runs under.
+    #[serde(rename = "accesspoint")]
+    AccessPoint,
     System,
 }
 
@@ -183,6 +186,15 @@ pub fn render(resolved: &Resolved, rt: &Runtime) -> Vec<RenderedFile> {
     }
     if cfg.media.enabled {
         files.push(file(MINIDLNA_CONF, minidlna(cfg), Subsystem::Media));
+    }
+    // A Wi-Fi access point on each radio that is one: the service all of them
+    // run under, and hostapd's settings for each. The passphrases are not here.
+    let mut radios = crate::wifi::access_points(cfg).peekable();
+    if radios.peek().is_some() {
+        files.push(file(&format!("{UNIT_DIR}/{}", crate::wifi::UNIT_TEMPLATE), crate::wifi::unit_template(HEADER), Subsystem::AccessPoint));
+    }
+    for (n, ap) in radios {
+        files.push(file(&crate::wifi::conf_path(&n.interface), crate::wifi::hostapd_conf(HEADER, &n.interface, ap), Subsystem::AccessPoint));
     }
     if cfg.ids.enabled {
         files.push(file(SURICATA_DROPIN, suricata_dropin(cfg), Subsystem::Suricata));
@@ -896,6 +908,28 @@ mod tests {
         tagged.networks.last_mut().unwrap().interface = "enp1s0f0".into();
         tagged.networks.last_mut().unwrap().vlan = Some(7);
         assert!(get(&render(&tagged), SYSCTL_CONF).contains("-net/ipv4/conf/enp1s0f0.7/rp_filter = 2\n"));
+    }
+
+    #[test]
+    fn a_wifi_access_point_gets_its_settings_and_its_service() {
+        use crate::config::{AccessPoint, WifiBand, WifiSecurity};
+        let mut c = Config::starter("eth0", "wlan1", "192.168.10.1/24");
+        let paths = |c: &Config| -> Vec<String> { super::render(&Resolved::without_plugins(c), &Runtime::default()).into_iter().filter(|f| f.subsystem == Subsystem::AccessPoint).map(|f| f.path).collect() };
+        assert!(paths(&c).is_empty(), "nothing of it without an access point");
+        c.networks[1].access_point = Some(AccessPoint { id: "ap1".into(), ssid: "Home".into(), band: WifiBand::Band24, channel: 6, width: 20, country: "US".into(), security: WifiSecurity::Wpa2, hidden: false, isolate: false });
+        assert_eq!(paths(&c), ["/etc/systemd/system/lignite-ap@.service", "/etc/lignite/hostapd/wlan1.conf"]);
+        let files = super::render(&Resolved::without_plugins(&c), &Runtime::default());
+        let conf = get(&files, "/etc/lignite/hostapd/wlan1.conf");
+        assert!(conf.starts_with(HEADER) && conf.contains("interface=wlan1
+") && conf.contains("ssid2=486f6d65
+"), "{conf}");
+        // The interface is a local network like any other: its address, its DNS and DHCP.
+        assert!(get(&files, &unit_path("wlan1", "network")).contains("Address=192.168.10.1/24"));
+        assert!(get(&files, DNSMASQ_CONF).contains("interface=wlan1
+"));
+        // No passphrase is among the generated files, only where it is kept.
+        assert!(conf.contains("wpa_psk_file=/etc/lignite/secrets/wifi/ap1.psk"));
+        assert!(!files.iter().any(|f| f.path.starts_with("/etc/lignite/secrets")));
     }
 
     #[test]

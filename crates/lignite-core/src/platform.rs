@@ -129,6 +129,8 @@ impl Platform {
             "ieee-data" => "hwdata",
             "dns-root-data" => "dnssec-anchors",
             "openssh-server" => "openssh",
+            // The switch for radios comes with the system's basic tools.
+            "rfkill" => "util-linux",
             other => leak(other),
         })
     }

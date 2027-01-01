@@ -202,6 +202,11 @@ enum Command {
         #[command(subcommand)]
         action: DdnsCommand,
     },
+    /// Wi-Fi access points: whether each is running, and their passphrases.
+    Wifi {
+        #[command(subcommand)]
+        action: Option<WifiCommand>,
+    },
     /// Plugins: which are installed, and switching one on or off.
     Plugins {
         #[command(subcommand)]
@@ -340,6 +345,24 @@ enum DdnsCommand {
         #[arg(long)]
         stdin: bool,
         /// Remove the stored password or token instead.
+        #[arg(long, conflicts_with = "stdin")]
+        remove: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WifiCommand {
+    /// Show each access point, whether it is running, and how many devices have joined it.
+    Status,
+    /// Store the passphrase of the access point on NETWORK. It is prompted
+    /// for, never taken from the command line.
+    Passphrase {
+        /// The network the access point is on, or its Wi-Fi name.
+        network: String,
+        /// Read it from standard input instead of prompting.
+        #[arg(long)]
+        stdin: bool,
+        /// Remove the stored passphrase instead. The access point stops.
         #[arg(long, conflicts_with = "stdin")]
         remove: bool,
     },
@@ -704,7 +727,7 @@ fn run(cli: Cli) -> Result<()> {
             use lignite_core::platform::Unit;
             let p = plugins::platform(&sys);
             // Every package Lignite may install, by Debian's name and by this system's (null: it has none).
-            let packages: serde_json::Map<String, serde_json::Value> = ["nftables", "dnsmasq", "unbound", "dns-root-data", "suricata", "samba", "wireguard-tools", "tor", "rclone", "fuse3", "cryptsetup-bin", "avahi-daemon", "wsdd2", "ethtool", "irqbalance", "conntrack", "iproute2", "tcpdump", "ieee-data", "chrony", "minidlna", "ddclient"]
+            let packages: serde_json::Map<String, serde_json::Value> = ["nftables", "dnsmasq", "unbound", "dns-root-data", "suricata", "samba", "wireguard-tools", "tor", "rclone", "fuse3", "cryptsetup-bin", "avahi-daemon", "wsdd2", "hostapd", "iw", "wireless-regdb", "rfkill", "ethtool", "irqbalance", "conntrack", "iproute2", "tcpdump", "ieee-data", "chrony", "minidlna", "ddclient"]
                 .iter()
                 .map(|name| (name.to_string(), serde_json::json!(p.package(name))))
                 .collect();
@@ -930,6 +953,49 @@ fn run(cli: Cli) -> Result<()> {
                     // On the router itself, a running updater takes the change at once.
                     if sys.root == *"/" && apply::load_state(&sys).applied && cfg.ddns.enabled {
                         ddns::refresh(&sys, &cfg);
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Command::Wifi { action } => {
+            let cfg = apply::load_config(&sys)?;
+            match action.unwrap_or(WifiCommand::Status) {
+                WifiCommand::Status => {
+                    let status = wifi::status(&sys, &cfg, false);
+                    if status.access_points.is_empty() {
+                        out!("No network is a Wi-Fi access point. Make one on the Networks page: a local network on a Wi-Fi interface.");
+                    }
+                    for ap in &status.access_points {
+                        let state = match ap.state.as_str() {
+                            "no-passphrase" => "no passphrase stored".to_string(),
+                            "no-interface" => "radio not plugged in".to_string(),
+                            other => other.to_string(),
+                        };
+                        let joined = ap.stations.map(|n| format!("{n} joined")).unwrap_or_default();
+                        out!("{:<16} {:<16} {:<34} {:<22} {joined}", ap.network, ap.interface, ap.ssid, state);
+                    }
+                    Ok(())
+                }
+                WifiCommand::Passphrase { network, stdin, remove } => {
+                    require_root(&sys)?;
+                    let (n, ap) = lignite_core::wifi::access_points(&cfg).find(|(n, ap)| n.name.eq_ignore_ascii_case(&network) || ap.ssid == network).ok_or_else(|| anyhow::anyhow!("no network named {network} is a Wi-Fi access point; make it one in the console first"))?;
+                    if remove {
+                        out!("{}", if wifi::remove_passphrase(&sys, &ap.id)? { "Removed." } else { "Nothing was stored." });
+                    } else {
+                        let passphrase = if stdin {
+                            let mut line = String::new();
+                            std::io::stdin().lock().read_line(&mut line)?;
+                            line.trim_end_matches(['\r', '\n']).to_string()
+                        } else {
+                            rpassword::prompt_password(format!("Passphrase for {} (the Wi-Fi network of {}): ", ap.ssid, n.name))?
+                        };
+                        wifi::set_passphrase(&sys, &ap.id, &passphrase)?;
+                        out!("Stored.");
+                    }
+                    // On the router itself, a running access point takes the change at once.
+                    if sys.root == *"/" && apply::load_state(&sys).applied && wifi::restart_for(&sys, &cfg, &ap.id) {
+                        out!("The access point {} was restarted with it.", ap.ssid);
                     }
                     Ok(())
                 }

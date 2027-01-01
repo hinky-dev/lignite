@@ -5,7 +5,9 @@
 # test needs a real SSH server; the attached drives test needs loop devices,
 # disk encryption and systemd to mount with; the router name test runs a real
 # dnsmasq between network namespaces, and the share owner test a real Samba
-# server, signing in to it and checking who owns what was saved.
+# server, signing in to it and checking who owns what was saved. The Wi-Fi
+# access point test needs the kernel's simulated radios, a real hostapd and a
+# real wpa_supplicant to join it.
 name: ci
 
 on:
@@ -164,6 +166,22 @@ jobs:
   # packages it names really called that there, and do the system's own
   # programs accept the files it generates? The ARM job also proves the build
   # and the unit tests on that processor.
+  ap-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hostapd wpasupplicant iw wireless-regdb python3
+          # The simulated radios are among the kernel's extra modules, which a runner may not have.
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+      - name: Build lignite
+        run: cargo build --locked -p lignite
+      - name: Wi-Fi access point test
+        # Where the kernel has no simulated radios, the test says so and is passed over.
+        run: sudo GITHUB_ACTIONS=true tests/sandbox/ap.sh target/debug/lignite || [ "$?" -eq 77 ]
+
   platform:
     name: platform-${{ matrix.name }}
     strategy:
@@ -191,12 +209,12 @@ jobs:
           # The installer's own package list for this system; its last line, which runs it, is left off.
           list() { bash -c 'source <(sed "\$d" install/install.sh) >/dev/null 2>&1; trap - EXIT; declare -n l="$1"; printf "%s\n" "${l[@]}"' _ "$1"; }
           if command -v pacman >/dev/null; then
-            pacman -Syu --noconfirm --needed base-devel rust python git openssh minidlna ddclient $(list PACKAGES_ARCH)
+            pacman -Syu --noconfirm --needed base-devel rust python git openssh minidlna ddclient hostapd iw wireless-regdb $(list PACKAGES_ARCH)
           else
             # Keep the packages from trying to start their services in a container.
             printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod 755 /usr/sbin/policy-rc.d
             apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential python3 systemd openssh-server minidlna ddclient $(list PACKAGES)
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential python3 systemd openssh-server minidlna ddclient hostapd iw wireless-regdb rfkill $(list PACKAGES)
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi

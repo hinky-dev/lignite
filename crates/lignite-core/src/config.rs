@@ -269,6 +269,60 @@ pub struct Network {
     /// Upstream networks only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<u32>,
+    /// A Wi-Fi network this router offers itself, on a wireless interface.
+    /// Local networks only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_point: Option<AccessPoint>,
+}
+
+/// A Wi-Fi network offered by the router on one of its own radios. The
+/// passphrase is not part of the configuration: it is stored apart from it,
+/// under `id`, and never leaves the router.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessPoint {
+    /// Names the stored passphrase. Never shown.
+    pub id: String,
+    /// The network's name as devices see it.
+    pub ssid: String,
+    pub band: WifiBand,
+    pub channel: u16,
+    /// Channel width in MHz: 20, 40 or 80.
+    #[serde(default = "width_20")]
+    pub width: u16,
+    /// Where the radio is, as a two-letter country code: it decides which
+    /// channels and how much power the law there allows.
+    pub country: String,
+    #[serde(default)]
+    pub security: WifiSecurity,
+    /// Leave the name out of what the access point announces.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Keep the devices that join from talking to each other directly.
+    #[serde(default)]
+    pub isolate: bool,
+}
+
+fn width_20() -> u16 {
+    20
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WifiBand {
+    #[serde(rename = "2.4")]
+    Band24,
+    #[serde(rename = "5")]
+    Band5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WifiSecurity {
+    /// WPA2 with a passphrase everyone who joins shares.
+    #[default]
+    Wpa2,
+    /// No passphrase and no encryption.
+    Open,
 }
 
 /// The metric a default route gets when none is asked for: what
@@ -971,6 +1025,7 @@ impl Config {
                     ping: false,
                     ipv6: true,
                     metric: None,
+                    access_point: None,
                 },
                 Network {
                     name: "LAN".into(),
@@ -985,6 +1040,7 @@ impl Config {
                     ping: true,
                     ipv6: true,
                     metric: None,
+                    access_point: None,
                 },
             ],
             rules: vec![Rule {
@@ -1028,6 +1084,7 @@ impl Config {
             ping: true,
             ipv6: true,
             metric: None,
+            access_point: None,
         };
         c.networks.push(vlan("Guest", 20, 20));
         c.networks.push(vlan("IoT", 30, 30));

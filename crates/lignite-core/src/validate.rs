@@ -248,6 +248,9 @@ fn networks(cfg: &Config, r: &mut Report) {
                 r.error(format!("{p}.mtu"), "MTU must be between 576 and 9216.");
             }
         }
+        if let Some(ap) = &n.access_point {
+            access_point(cfg, i, n, ap, r);
+        }
 
         match (&n.address, n.kind) {
             (None, NetworkKind::Lan) => r.error(format!("{p}.address"), "A local network needs a static address, such as 192.168.10.1/24."),
@@ -316,6 +319,54 @@ fn networks(cfg: &Config, r: &mut Report) {
         if n.kind == NetworkKind::Wan && n.management {
             r.warn(format!("{p}.management"), "The console and SSH will be reachable from the internet.");
         }
+    }
+}
+
+/// A Wi-Fi network the router offers on one of its own radios.
+fn access_point(cfg: &Config, i: usize, n: &Network, ap: &AccessPoint, r: &mut Report) {
+    use crate::wifi;
+    let p = format!("networks[{i}].accessPoint");
+    if n.kind != NetworkKind::Lan {
+        r.error(&p, "Only a local network can be a Wi-Fi access point. An upstream network on a Wi-Fi interface joins someone else's Wi-Fi network instead.");
+        return;
+    }
+    if n.vlan.is_some() {
+        r.error(format!("networks[{i}].vlan"), "A Wi-Fi access point has no VLANs: the devices that join are all on this one network.");
+    }
+    if !wifi::plain_ifname(&n.interface) {
+        r.error(format!("networks[{i}].interface"), format!("An access point's interface is named with letters, digits and _ only; {} has something else in it.", n.interface));
+    }
+    if let Some(other) = cfg.networks.iter().find(|o| o.name != n.name && o.interface == n.interface) {
+        r.error(format!("networks[{i}].interface"), format!("{} is the access point's radio and cannot carry {} as well.", n.interface, other.name));
+    }
+    if !valid_id(&ap.id) {
+        r.error(format!("{p}.id"), "Invalid access point id.");
+    } else if cfg.networks.iter().take(i).filter_map(|o| o.access_point.as_ref()).any(|o| o.id == ap.id) {
+        r.error(format!("{p}.id"), "Two access points share an id, and with it their passphrase. Give each its own.");
+    }
+    if !wifi::valid_ssid(&ap.ssid) {
+        r.error(format!("{p}.ssid"), "Give the Wi-Fi network a name of 1 to 32 characters (fewer with accents or emoji, which take more room), with no space at either end.");
+    }
+    if !wifi::valid_country(&ap.country) {
+        r.error(format!("{p}.country"), "Give the country the router is in as its two-letter code, such as US, GB or NL. It decides which channels the radio may use.");
+    }
+    if !wifi::valid_channel(ap.band, ap.channel) {
+        let offered = match ap.band {
+            WifiBand::Band24 => "1 to 13".to_string(),
+            WifiBand::Band5 => wifi::CHANNELS_5.iter().map(u16::to_string).collect::<Vec<_>>().join(", "),
+        };
+        r.error(format!("{p}.channel"), format!("Channel {} is not one Lignite offers on this band. Choose from {offered}.", ap.channel));
+    } else if !wifi::valid_width(ap.band, ap.channel, ap.width) {
+        let why = match (ap.band, ap.channel) {
+            (WifiBand::Band24, _) => "On 2.4 GHz a channel is 20 MHz wide: a wider one would cover most of the band and the neighbours' networks with it.",
+            (_, 165) => "Channel 165 stands alone and can only be 20 MHz wide.",
+            _ => "A channel is 20, 40 or 80 MHz wide.",
+        };
+        r.error(format!("{p}.width"), why);
+    }
+    if ap.security == WifiSecurity::Open {
+        let also = if n.management { " It also allows the console and SSH, so anyone in range can try to sign in to the router." } else { "" };
+        r.warn(format!("{p}.security"), format!("{} has no passphrase: anyone in range can join {}, and nothing sent over it is encrypted.{also}", ap.ssid, n.name));
     }
 }
 
@@ -1072,7 +1123,7 @@ mod tests {
     fn long_interface_names_still_take_vlans() {
         // X710 ports (i40e) carry a port suffix: enp1s0f0np0 is 11 characters.
         let mut c = Config::starter("enp1s0f0np0", "enp1s0f1np1", "192.168.10.1/24");
-        let vlan = |name: &str, id: u16, third: u8| Network { name: name.into(), kind: NetworkKind::Lan, interface: "enp1s0f1np1".into(), vlan: Some(id), address: Some(format!("192.168.{third}.1/24")), gateway: None, mtu: None, dhcp: None, management: false, ping: true, ipv6: true, metric: None };
+        let vlan = |name: &str, id: u16, third: u8| Network { name: name.into(), kind: NetworkKind::Lan, interface: "enp1s0f1np1".into(), vlan: Some(id), address: Some(format!("192.168.{third}.1/24")), gateway: None, mtu: None, dhcp: None, management: false, ping: true, ipv6: true, metric: None, access_point: None };
         c.networks.push(vlan("Guest", 20, 20));
         c.networks.push(vlan("Cameras", 1000, 30));
         assert_eq!(c.networks[2].ifname(), "enp1s0f1np1.20");
@@ -1368,6 +1419,85 @@ mod tests {
         // Versions this Lignite does not know are refused.
         let future: Config = serde_json::from_str(r#"{"version":3}"#).unwrap();
         assert!(errors(&future).iter().any(|e| e.starts_with("version")));
+    }
+
+    #[test]
+    fn a_wifi_access_point_is_checked() {
+        let warnings = |c: &Config| -> Vec<String> { validate(c).into_iter().filter(|i| i.severity == Severity::Warning && i.path.contains("accessPoint")).map(|i| format!("{}: {}", i.path, i.message)).collect() };
+        let ap = || AccessPoint { id: "ap1".into(), ssid: "Home".into(), band: WifiBand::Band5, channel: 36, width: 80, country: "US".into(), security: WifiSecurity::Wpa2, hidden: false, isolate: false };
+        let with = |change: &dyn Fn(&mut Config)| {
+            let mut c = Config::starter("eth0", "wlan1", "192.168.10.1/24");
+            c.networks[1].access_point = Some(ap());
+            change(&mut c);
+            c
+        };
+        let has = |c: &Config, start: &str| errors(c).iter().any(|e| e.starts_with(start));
+        // As it should be: a local network on its own radio.
+        let good = with(&|_| {});
+        assert_eq!(errors(&good), Vec::<String>::new());
+        assert!(warnings(&good).is_empty());
+        // What is stored leaves the passphrase out, and reads back the same.
+        let text = serde_json::to_string(&good).unwrap();
+        assert!(text.contains(r#""accessPoint":{"id":"ap1","ssid":"Home","band":"5","channel":36,"width":80,"country":"US","security":"wpa2","hidden":false,"isolate":false}"#), "{text}");
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), good);
+        assert!(!serde_json::to_string(&Config::demo()).unwrap().contains("accessPoint"), "a network without one says nothing of it");
+
+        // Not on an upstream network, a VLAN, or a radio that carries another network too.
+        assert!(has(&with(&|c| { c.networks[0].access_point = Some(AccessPoint { id: "ap2".into(), ..ap() }); }), "networks[0].accessPoint: Only a local network"));
+        assert!(has(&with(&|c| c.networks[1].vlan = Some(20)), "networks[1].vlan: A Wi-Fi access point has no VLANs"));
+        let shared = with(&|c| {
+            let mut guest = c.networks[1].clone();
+            guest.name = "Guest".into();
+            guest.vlan = Some(30);
+            guest.address = Some("192.168.30.1/24".into());
+            guest.dhcp = None;
+            guest.access_point = None;
+            c.networks.push(guest);
+        });
+        assert!(has(&shared, "networks[1].interface: wlan1 is the access point's radio and cannot carry Guest as well."), "{:?}", errors(&shared));
+        assert!(has(&with(&|c| c.networks[1].interface = "wl-ap".into()), "networks[1].interface: An access point's interface is named with letters, digits and _ only"));
+
+        // Each setting.
+        let set = |change: &dyn Fn(&mut AccessPoint)| with(&|c| change(c.networks[1].access_point.as_mut().unwrap()));
+        assert!(has(&set(&|a| a.id = "no/slash".into()), "networks[1].accessPoint.id: Invalid"));
+        assert!(has(&set(&|a| a.ssid = String::new()), "networks[1].accessPoint.ssid:"));
+        assert!(has(&set(&|a| a.ssid = "x".repeat(33)), "networks[1].accessPoint.ssid:"));
+        assert!(has(&set(&|a| a.country = "usa".into()), "networks[1].accessPoint.country:"));
+        assert!(has(&set(&|a| a.channel = 52), "networks[1].accessPoint.channel: Channel 52 is not one Lignite offers on this band. Choose from 36, 40, 44, 48, 149, 153, 157, 161, 165."));
+        assert!(has(&set(&|a| { a.band = WifiBand::Band24; a.channel = 14; a.width = 20; }), "networks[1].accessPoint.channel: Channel 14 is not one Lignite offers on this band. Choose from 1 to 13."));
+        assert!(has(&set(&|a| { a.band = WifiBand::Band24; a.channel = 6; a.width = 40; }), "networks[1].accessPoint.width: On 2.4 GHz"));
+        assert!(has(&set(&|a| a.channel = 165), "networks[1].accessPoint.width: Channel 165 stands alone"));
+        assert!(has(&set(&|a| a.width = 160), "networks[1].accessPoint.width: A channel is 20, 40 or 80 MHz wide."));
+        assert_eq!(errors(&set(&|a| { a.channel = 165; a.width = 20; })), Vec::<String>::new());
+
+        // Two access points cannot share an id, since the id names the passphrase.
+        let twice = with(&|c| {
+            let mut second = c.networks[1].clone();
+            second.name = "Guest".into();
+            second.interface = "wlan2".into();
+            second.address = Some("192.168.30.1/24".into());
+            second.dhcp = None;
+            second.management = false;
+            c.networks.push(second);
+        });
+        assert!(has(&twice, "networks[2].accessPoint.id: Two access points share an id"), "{:?}", errors(&twice));
+
+        // Without a passphrase it is allowed, and said; more so when the router can be managed from it.
+        let open = set(&|a| a.security = WifiSecurity::Open);
+        assert_eq!(errors(&open), Vec::<String>::new());
+        assert_eq!(warnings(&open).len(), 1);
+        assert!(warnings(&open)[0].contains("Home has no passphrase: anyone in range can join LAN") && warnings(&open)[0].contains("anyone in range can try to sign in to the router"), "{:?}", warnings(&open));
+        let guest = with(&|c| {
+            let mut second = c.networks[1].clone();
+            second.name = "Guest".into();
+            second.interface = "wlan2".into();
+            second.address = Some("192.168.30.1/24".into());
+            second.dhcp = None;
+            second.management = false;
+            second.access_point = Some(AccessPoint { id: "ap2".into(), ssid: "Visitors".into(), security: WifiSecurity::Open, ..ap() });
+            c.networks.push(second);
+        });
+        assert!(warnings(&guest).iter().any(|w| w.contains("Visitors has no passphrase") && !w.contains("sign in to the router")), "{:?}", warnings(&guest));
     }
 
     #[test]

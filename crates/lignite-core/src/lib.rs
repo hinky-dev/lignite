@@ -13,6 +13,7 @@ pub mod plugin;
 pub mod render;
 pub mod sshkey;
 pub mod validate;
+pub mod wifi;
 
 pub use config::Config;
 pub use platform::Platform;

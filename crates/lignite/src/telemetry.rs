@@ -462,7 +462,7 @@ pub struct Nic {
     /// The interface is switched on. A port no network uses stays off, and
     /// then nothing can be said about its cable or module.
     pub enabled: bool,
-    /// A Wi-Fi interface: it can be an upstream network, nothing else.
+    /// A Wi-Fi interface: an upstream network (joined to someone else's Wi-Fi) or an access point.
     pub wireless: bool,
 }
 
