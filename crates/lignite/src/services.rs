@@ -26,6 +26,9 @@ use serde::Serialize;
 
 pub const OWN_UNIT: &str = "lignite.service";
 const FIREWALL_UNIT: &str = "nftables.service";
+/// Where Lignite notes when it last loaded the firewall's rules. Gone at a
+/// restart of the router, when the system's own loader is what loaded them.
+pub const FIREWALL_LOADED: &str = "/run/lignite/firewall-loaded";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum How {
@@ -114,15 +117,46 @@ pub struct Status {
     pub action: &'static str,
 }
 
-/// What `systemctl show` says of each unit: its load state, active state, and when it became active, in seconds since the system started.
-pub fn parse_show(text: &str) -> Vec<(String, String, String, Option<f64>)> {
+/// What `systemctl show` says of a unit. Times are in seconds since the system started.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    pub id: String,
+    pub load: String,
+    pub active: String,
+    /// When it became active.
+    pub entered: Option<f64>,
+    /// When it last came to rest, for a unit that does its work and ends.
+    pub ended: Option<f64>,
+}
+
+/// What `systemctl show` says of each unit.
+pub fn parse_show(text: &str) -> Vec<Shown> {
     text.split("\n\n")
         .filter_map(|block| {
             let field = |name: &str| block.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('='));
-            let entered = field("ActiveEnterTimestampMonotonic").and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0).map(|v| v / 1e6);
-            Some((field("Id")?.to_string(), field("LoadState").unwrap_or("").to_string(), field("ActiveState").unwrap_or("").to_string(), entered))
+            let time = |name: &str| field(name).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0).map(|v| v / 1e6);
+            Some(Shown { id: field("Id")?.to_string(), load: field("LoadState").unwrap_or("").to_string(), active: field("ActiveState").unwrap_or("").to_string(), entered: time("ActiveEnterTimestampMonotonic"), ended: time("InactiveEnterTimestampMonotonic") })
         })
         .collect()
+}
+
+/// Whether Lignite's rules are among the tables `nft list tables` names.
+pub fn has_table(listing: &str) -> bool {
+    listing.lines().any(|l| l.split_whitespace().eq(["table", "inet", "lignite"]))
+}
+
+/// The firewall's state. Its unit only loads the rules and ends, and on some
+/// systems (Arch) it then counts as stopped while the rules are in force; on
+/// others (Debian) it counts as running even after the rules were flushed by
+/// hand. So the kernel is asked: `loaded` is whether Lignite's rules are in
+/// it, `None` when that could not be asked, and then the unit is all there is.
+fn firewall_state(loaded: Option<bool>, unit: &'static str) -> &'static str {
+    match (loaded, unit) {
+        (Some(true), _) => "running",
+        (Some(false), "failed" | "missing") => unit,
+        (Some(false), _) => "stopped",
+        (None, _) => unit,
+    }
 }
 
 fn state_of(load: &str, active: &str) -> &'static str {
@@ -138,18 +172,26 @@ fn state_of(load: &str, active: &str) -> &'static str {
 /// The state of every service in use.
 pub fn list(sys: &Sys, resolved: &Resolved) -> Vec<Status> {
     let services = in_use(resolved);
-    let mut args = vec!["show", "--property=Id,LoadState,ActiveState,ActiveEnterTimestampMonotonic"];
+    let mut args = vec!["show", "--property=Id,LoadState,ActiveState,ActiveEnterTimestampMonotonic,InactiveEnterTimestampMonotonic"];
     args.extend(services.iter().map(|m| m.unit.as_str()));
     let shown = parse_show(&sys.run("systemctl", &args).stdout);
     let uptime: Option<f64> = sys.read("/proc/uptime").and_then(|t| t.split_whitespace().next()?.parse().ok());
     let time = now();
+    let tables = sys.run("nft", &["list", "tables"]);
+    let rules_loaded = (tables.ok && !tables.skipped).then(|| has_table(&tables.stdout));
+    let loaded_at: Option<u64> = sys.read(FIREWALL_LOADED).and_then(|t| t.trim().parse().ok()).filter(|at| *at <= time);
     services
         .into_iter()
         .map(|m| {
-            let found = shown.iter().find(|(id, _, _, _)| *id == m.unit);
-            let state = found.map_or("stopped", |(_, load, active, _)| state_of(load, active));
-            let since = match (state, found.and_then(|f| f.3), uptime) {
-                ("running", Some(entered), Some(up)) if up >= entered => Some(time.saturating_sub((up - entered) as u64)),
+            let found = shown.iter().find(|s| s.id == m.unit);
+            let unit_state = found.map_or("stopped", |s| state_of(&s.load, &s.active));
+            let firewall = m.how == How::ReloadFirewall;
+            let state = if firewall { firewall_state(rules_loaded, unit_state) } else { unit_state };
+            // The firewall's rules date from when Lignite last loaded them, or else from when the system's loader ran.
+            let began = found.and_then(|s| if firewall { s.entered.or(s.ended) } else { s.entered });
+            let since = match (state, began, uptime) {
+                ("running", _, _) if firewall && loaded_at.is_some() => loaded_at,
+                ("running", Some(began), Some(up)) if up >= began => Some(time.saturating_sub((up - began) as u64)),
                 _ => None,
             };
             Status { state, since, action: if m.how == How::ReloadFirewall { "reload" } else { "restart" }, unit: m.unit, name: m.name, what: m.what, caution: m.caution }
@@ -327,7 +369,7 @@ mod tests {
     #[test]
     fn the_systems_account_of_each_service_is_read() {
         let shown = parse_show("Id=dnsmasq.service\nLoadState=loaded\nActiveState=active\nActiveEnterTimestampMonotonic=5000000\n\nId=smbd.service\nLoadState=loaded\nActiveState=failed\nActiveEnterTimestampMonotonic=0\n\nId=wsdd2.service\nLoadState=not-found\nActiveState=inactive\nActiveEnterTimestampMonotonic=0\n\nId=suricata.service\nLoadState=loaded\nActiveState=activating\nActiveEnterTimestampMonotonic=0\n");
-        assert_eq!(shown.iter().map(|(id, load, active, at)| (id.as_str(), state_of(load, active), *at)).collect::<Vec<_>>(), [("dnsmasq.service", "running", Some(5.0)), ("smbd.service", "failed", None), ("wsdd2.service", "missing", None), ("suricata.service", "starting", None)]);
+        assert_eq!(shown.iter().map(|s| (s.id.as_str(), state_of(&s.load, &s.active), s.entered)).collect::<Vec<_>>(), [("dnsmasq.service", "running", Some(5.0)), ("smbd.service", "failed", None), ("wsdd2.service", "missing", None), ("suricata.service", "starting", None)]);
         assert_eq!([state_of("loaded", "inactive"), state_of("loaded", "deactivating"), state_of("loaded", "reloading"), state_of("", "")], ["stopped", "stopped", "running", "stopped"]);
         assert!(parse_show("").is_empty());
 
@@ -339,6 +381,27 @@ mod tests {
         assert_eq!(listed.iter().filter(|s| s.action == "reload").map(|s| s.unit.as_str()).collect::<Vec<_>>(), ["nftables.service"]);
         let text = table(&[Status { unit: "dnsmasq.service".into(), name: "DNS and DHCP".into(), what: String::new(), state: "running", since: Some(1000), caution: None, action: "restart" }], 1000 + 3 * 3600);
         assert!(text.contains("DNS and DHCP") && text.contains("running") && text.contains("3 h") && text.contains("dnsmasq.service"), "{text}");
+    }
+
+    #[test]
+    fn the_firewall_is_running_when_its_rules_are_in_the_kernel() {
+        // Arch's loader does its work and ends: the unit is at rest, and says when it got there.
+        let arch = parse_show("Id=nftables.service\nLoadState=loaded\nActiveState=inactive\nActiveEnterTimestampMonotonic=0\nInactiveEnterTimestampMonotonic=7000000\n");
+        assert_eq!((state_of(&arch[0].load, &arch[0].active), arch[0].entered, arch[0].ended), ("stopped", None, Some(7.0)));
+        // What the kernel holds decides, whatever the unit says.
+        assert!(has_table("table inet lignite\n"));
+        assert!(has_table("table ip filter\ntable inet lignite\ntable ip6 nat\n"));
+        assert!(!has_table(""));
+        assert!(!has_table("table ip lignite\ntable inet lignite2\ntable inet filter\n"));
+        assert_eq!(firewall_state(Some(true), "stopped"), "running");
+        assert_eq!(firewall_state(Some(true), "failed"), "running");
+        // Debian's unit stays "running" after the rules were flushed by hand.
+        assert_eq!(firewall_state(Some(false), "running"), "stopped");
+        assert_eq!(firewall_state(Some(false), "failed"), "failed");
+        assert_eq!(firewall_state(Some(false), "missing"), "missing");
+        // When the kernel cannot be asked, the unit is all there is.
+        assert_eq!(firewall_state(None, "running"), "running");
+        assert_eq!(firewall_state(None, "stopped"), "stopped");
     }
 
     #[test]

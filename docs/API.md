@@ -241,7 +241,7 @@ named.
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/system/services` | | `{services: [{unit, name, what, state, since, caution, action}]}` — `state`: `running`, `starting`, `stopped`, `failed` or `missing` (the system has no such unit); `since`: when it last started, in seconds since 1970, while running; `caution`: what a restart interrupts, when that is worth asking about first; `action`: `restart`, or `reload` for the firewall |
+| GET | `/api/system/services` | | `{services: [{unit, name, what, state, since, caution, action}]}` — `state`: `running`, `starting`, `stopped`, `failed` or `missing` (the system has no such unit); `since`: when it last started, in seconds since 1970, while running; for the firewall, `state` says whether Lignite's rules are in the kernel (its unit only loads them and ends, and on Arch then counts as stopped), and `since` when they were last loaded; `caution`: what a restart interrupts, when that is worth asking about first; `action`: `restart`, or `reload` for the firewall |
 | POST | `/api/system/services/restart` | `{unit}` | `{ok, unit, done}` — `400` for a unit that is not on the list, `500 {error}` when the system could not restart it. The firewall's rules are loaded again as applying does it. Restarting `lignite.service` answers first and then ends the connection |
 
 ## The sockets on the router's case

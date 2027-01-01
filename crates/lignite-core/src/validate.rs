@@ -110,9 +110,9 @@ fn system(cfg: &Config, r: &mut Report) {
         if !valid_ifname(name) || name == "lo" {
             r.error(p, "Give the interface's name as the system has it, such as wlan0.");
         } else if let Some(n) = cfg.networks.iter().find(|n| n.interface == *name || n.ifname() == *name) {
-            r.error(p, format!("{name} carries the network {}. Switch on management access for that network instead.", n.name));
+            r.error(p, format!("{name} is the interface of the network {0}, so it cannot also be listed under \"Also let in from these interfaces\" on the System page. Take it off that list. To reach SSH and the console through it, tick \"Allow this console and SSH from this network\" on {0}.", n.name));
         } else if cfg.vpn.wireguard.iter().any(|t| t.interface == *name) {
-            r.error(p, format!("{name} is a VPN tunnel here. Switch on management access for the tunnel instead."));
+            r.error(p, format!("{name} is a VPN tunnel here, so it cannot also be listed under \"Also let in from these interfaces\" on the System page. Take it off that list. To reach SSH and the console through it, tick \"Allow this console and SSH through the tunnel\" on the tunnel."));
         } else if let_in.contains(&name.as_str()) {
             r.error(p, format!("{name} is listed twice."));
         } else {
@@ -1443,7 +1443,7 @@ mod tests {
         // Not a way round a network's own switch, and not a name that is none.
         let demo = Config::demo();
         let lan = demo.networks.iter().find(|n| n.name == "LAN").unwrap();
-        assert!(errors(&with(&[&lan.interface])).iter().any(|e| e.starts_with("system.managementInterfaces[0]") && e.contains("carries the network")), "{:?}", errors(&with(&[&lan.interface])));
+        assert!(errors(&with(&[&lan.interface])).iter().any(|e| e.starts_with("system.managementInterfaces[0]") && e.contains("is the interface of the network")), "{:?}", errors(&with(&[&lan.interface])));
         for bad in ["lo", "", "wlan 0", "wlan0\"; drop", "a-name-longer-than-the-kernel-allows"] {
             assert!(errors(&with(&[bad])).iter().any(|e| e.starts_with("system.managementInterfaces[0]")), "{bad:?}");
         }

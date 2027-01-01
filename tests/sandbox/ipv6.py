@@ -495,6 +495,21 @@ def main():
     out, seen = crossed("wan0", v=4, src=ROUTER_WAN4, dst=INTERNET4)
     check("IPv4 carries on as before", out, str(seen["wan0"]))
 
+    print("== what the list of services says of the firewall")
+
+    # The firewall's unit only loads the rules and ends; on Arch it then counts
+    # as stopped. What the list says has to come from the kernel, not from it.
+    def firewall():
+        done = lignite("services")
+        line = next((l for l in done.stdout.splitlines() if l.startswith("Firewall")), "")
+        return line.split()[1] if len(line.split()) > 1 else f"nothing: {done.stdout}{done.stderr}"
+
+    check("with the rules loaded, the firewall is listed as running", firewall() == "running", firewall())
+    sh("nft", "delete", "table", "inet", "lignite")
+    check("and not as running once they are gone", firewall() in ("stopped", "failed", "missing"), firewall())
+    load_ruleset()
+    check("and as running again when they are back", firewall() == "running", firewall())
+
     print()
     print("ipv6 sandbox: all checks passed" if not failed else "ipv6 sandbox: FAILURES above")
     return 1 if failed else 0

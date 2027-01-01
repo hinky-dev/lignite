@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
 import { ArrowDown, ArrowUp, Globe, Plus, Radar, RotateCcw, X } from 'lucide-solid';
 import { api, type Device, type Network } from '../api';
 import { cfg, dropZone, ipv6Effects, message, renameZone, selectedNode, selectedZone, setPage, setSelectedNode, setSelectedZone, status, toast, update, zoneReferences, zones } from '../store';
@@ -14,6 +14,7 @@ import { ipv6Order, ipv6Part, makeFirst, ordinal } from '../ipv6';
 import { internetOffer, internetRule } from '../newnet';
 import { parseMetric, rulesForNewUpstream, upstreamCaption, upstreamMark, upstreamState, upstreams } from '../upstreams';
 import { RuleLink } from '../QuickRule';
+import { handOver, handOverDone, handOverNote } from '../management';
 
 type Editing = { original: string | null; network: Network; vlan: string; mtu: string; lease: string; metric: string };
 
@@ -52,6 +53,18 @@ export default function Networks() {
     setError('');
   };
   const patch = (p: Partial<Network>) => setEditing({ ...editing()!, network: { ...editing()!.network, ...p } });
+  // The interfaces on the System page's list ("Also let in from these interfaces") that the network being edited takes for itself.
+  const moving = createMemo(() => {
+    const state = editing();
+    if (!state) return [];
+    const port = state.network.interface.trim();
+    const vlan = toNumber(state.vlan);
+    return handOver(cfg().system.managementInterfaces, [port, ...(port && vlan ? [ifname({ ...state.network, interface: port, vlan })] : [])]).moved;
+  });
+  // Access through such an interface carries over: the network's own switch is ticked when the interface is chosen, and can be cleared again.
+  createEffect(on(() => moving().join(' '), (now, before) => {
+    if (now && !before && editing() && !editing()!.network.management) patch({ management: true });
+  }));
 
   function suggestPool(address: string | null) {
     const c = parseCidr(address);
@@ -101,11 +114,17 @@ export default function Networks() {
       if (lease === null || lease < 1 || lease > 8760) return setError('Lease time must be between 1 and 8760 hours.');
       n.dhcp = { start: n.dhcp.start.trim(), end: n.dhcp.end.trim(), leaseHours: lease };
     }
+    // An interface that was let in without being a network is one now: it leaves that list, and the network's own switch decides.
+    const handed = handOver(cfg().system.managementInterfaces, [n.interface, ifname(n)]);
     update(c => {
       const index = c.networks.findIndex(x => x.name === state.original);
       if (index >= 0) { c.networks[index] = n; renameZone(c, state.original!, n.name); } else c.networks.push(n);
+      if (handed.moved.length) {
+        if (handed.rest.length) c.system.managementInterfaces = handed.rest; else delete c.system.managementInterfaces;
+      }
     });
     setEditing(null);
+    if (handed.moved.length) toast(handOverDone(handed.moved, n.name, n.management));
     // A new network can reach nothing until a rule allows it. Say so now, and offer the usual one.
     if (!state.original) {
       const wan = internetOffer(cfg(), n.name);
@@ -484,6 +503,7 @@ export default function Networks() {
                 </Show>
               </Show>
               <label class="inspector-check"><input type="checkbox" checked={state().network.management} onChange={e => patch({ management: e.currentTarget.checked })} />Allow this console and SSH from this network</label>
+              <Show when={moving().length}><p classList={{ 'connection-warning': !state().network.management, 'muted-note': state().network.management }}>{handOverNote(moving(), state().network.management)}</p></Show>
               <Show when={state().network.management && state().network.kind === 'wan'}><div class="connection-warning">This exposes the management console and SSH to the upstream network. Prefer a VPN tunnel for remote administration.</div></Show>
               <label class="inspector-check"><input type="checkbox" checked={state().network.ping} onChange={e => patch({ ping: e.currentTarget.checked })} />Answer ping from this network</label>
               <label class="inspector-check"><input type="checkbox" checked={state().network.ipv6} onChange={e => patch({ ipv6: e.currentTarget.checked })} />{state().network.kind === 'wan' ? 'Ask the provider for IPv6 on this network, when IPv6 is on' : 'Give this network IPv6 addresses, when IPv6 is on'}</label>

@@ -677,6 +677,8 @@ fn activate(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
     }
     if !run.step("loading firewall", "nft", &["-f", render::NFTABLES_CONF]) {
         run.note("The firewall was NOT loaded; fix this before trusting the router.");
+    } else if sys.exec {
+        note_firewall_loaded(sys);
     }
     run.unit("nftables.service", true, false);
 
@@ -995,8 +997,15 @@ fn load_live_ruleset(sys: &Sys, cfg: &Resolved, log: &mut Vec<String>) -> bool {
     let out = sys.run_input("nft", &["-f", "-"], Some(&render::live_ruleset(cfg, &rt)));
     if !out.ok {
         log.push(format!("full ruleset not loaded ({}); the boot ruleset stays active, without flow offload", out.reason()));
+    } else if !out.skipped {
+        note_firewall_loaded(sys);
     }
     out.ok
+}
+
+/// Notes when the firewall's rules were loaded, for the list of services.
+fn note_firewall_loaded(sys: &Sys) {
+    let _ = sys.write(crate::services::FIREWALL_LOADED, &now().to_string(), 0o644);
 }
 
 /// Signed-in captive-portal clients and the seconds they have left.

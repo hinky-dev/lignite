@@ -156,6 +156,13 @@ configure the interface and knows nothing about the network behind it, so
 every apply says so in a warning. It does not count as a way in when Lignite
 checks that a configuration cannot lock you out.
 
+An interface on that list that later becomes one of the networks (Wi-Fi as an
+upstream network, say) cannot stay on it: access through a network is that
+network's own switch. The console moves it for you: when you add the network,
+the interface comes off the list and **Allow this console and SSH from this
+network** is ticked. Editing the configuration by hand, do both yourself;
+Lignite refuses a configuration that names the interface in both places.
+
 ### More than one upstream network, and Wi-Fi as one of them
 
 A router can have several upstream (WAN) networks: a provider's line and a

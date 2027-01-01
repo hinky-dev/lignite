@@ -26,7 +26,38 @@ export function interfacesText(names: string[] | undefined): string {
 export function interfaceProblem(name: string, networks: { name: string; interface: string; vlan?: number | null }[], tunnels: { interface: string }[] = []): string | null {
   if (name === 'lo') return 'lo is the router talking to itself; it is always let in.';
   const network = networks.find(n => n.interface === name || (n.vlan != null && `${n.interface}.${n.vlan}` === name));
-  if (network) return `${name} carries the network ${network.name}. Switch on management access for that network instead.`;
-  if (tunnels.some(t => t.interface === name)) return `${name} is a VPN tunnel here. Switch on management access for the tunnel instead.`;
+  if (network) return `${name} is the interface of the network ${network.name}, so it cannot also be listed under "Also let in from these interfaces" on the System page. Take it off that list. To reach SSH and the console through it, tick "Allow this console and SSH from this network" on ${network.name}.`;
+  if (tunnels.some(t => t.interface === name)) return `${name} is a VPN tunnel here, so it cannot also be listed under "Also let in from these interfaces" on the System page. Take it off that list. To reach SSH and the console through it, tick "Allow this console and SSH through the tunnel" on the tunnel.`;
   return null;
+}
+
+/**
+ * An interface on the list that becomes a network's own: access through it is
+ * from then on that network's switch, so it leaves the list. `names` are the
+ * names the network goes by (its interface, and its VLAN's own name).
+ * `moved` is what leaves, `rest` what stays.
+ */
+export function handOver(list: string[] | undefined, names: string[]): { moved: string[]; rest: string[] } {
+  const own = names.map(n => n.trim()).filter(Boolean);
+  const moved = (list || []).filter(n => own.includes(n));
+  return { moved, rest: (list || []).filter(n => !own.includes(n)) };
+}
+
+/** What the network editor says of it, by whether the network's own switch is on. */
+export function handOverNote(moved: string[], allowed: boolean): string {
+  if (!moved.length) return '';
+  const names = moved.join(' and ');
+  const start = `${names} ${moved.length === 1 ? 'is' : 'are'} let in for SSH and the console on the System page, under "Also let in from these interfaces". That list is for interfaces that are not a network, so saving takes ${moved.length === 1 ? 'it' : 'them'} off it.`;
+  return allowed
+    ? `${start} The box above takes over: SSH and the console stay reachable through this network.`
+    : `${start} With the box above left empty, SSH and the console can no longer be reached through ${names}.`;
+}
+
+/** What is said once it is done. */
+export function handOverDone(moved: string[], network: string, allowed: boolean): string {
+  if (!moved.length) return '';
+  const names = moved.join(' and ');
+  return allowed
+    ? `${names} came off the System page's list: ${network} now lets SSH and the console in itself.`
+    : `${names} came off the System page's list, and ${network} does not let SSH or the console in.`;
 }
